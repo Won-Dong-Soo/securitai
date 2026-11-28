@@ -1,0 +1,38 @@
+[
+  {
+    "event_id": "44444444-4444-4444-8444-444444444444",
+    "timestamp": 1704067200000,
+    "source": "endpoint",
+    "event_type": "file_created",
+    "subject": { "process_id": 900, "parent_process_id": 1 },
+    "features": {
+      "path": "/Users/example/Library/LaunchAgents/com.example.updater.plist",
+      "size": 512
+    }
+  },
+  {
+    "event_id": "55555555-5555-4555-8555-555555555555",
+    "timestamp": 1704067200001,
+    "source": "network",
+    "event_type": "dns_query",
+    "subject": { "process_id": 900, "parent_process_id": 1 },
+    "features": {
+      "query": "a3f9c2b7d1e8f4a6c0b5d2e9f7a1c3b8d4e6f0a2c5b9d7e1f3a8c2b6d0e4f9a1.example.top",
+      "query_len": 76,
+      "query_type": "A"
+    }
+  },
+  {
+    "event_id": "66666666-6666-4666-8666-666666666666",
+    "timestamp": 1704067200002,
+    "source": "network",
+    "event_type": "network_connection",
+    "subject": { "process_id": 900, "parent_process_id": 1 },
+    "features": {
+      "remote_address": "203.0.113.9",
+      "remote_port": 4444,
+      "state": "established",
+      "protocol": "tcp"
+    }
+  }
+]

@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "engine/core",
+    "engine/event",
+    "engine/rules",
+    "engine/risk",
+    "engine/ai",
+    "engine/policy",
+    "engine/nexus",
+    "engine/storage",
+    "engine/enforcement",
+    "engine/context",
+    "engine/runtime",
+    "adapters/file",
+    "adapters/network",
+    "web-module/middleware",
+    "web-module/proxy",
+    "agents/platform",
+    "agents/macos",
+    "agents/windows",
+    "agents/linux",
+    "licensing",
+    "update",
+    "apps/cli",
+    "apps/dashboard",
+    "tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Proprietary"
+
+[workspace.dependencies]
+securitai-core = { path = "engine/core" }
+securitai-event = { path = "engine/event" }
+securitai-rules = { path = "engine/rules" }
+securitai-risk = { path = "engine/risk" }
+securitai-ai = { path = "engine/ai" }
+securitai-policy = { path = "engine/policy" }
+securitai-nexus = { path = "engine/nexus" }
+securitai-storage = { path = "engine/storage" }
+securitai-enforcement = { path = "engine/enforcement" }
+securitai-context = { path = "engine/context" }
+securitai-runtime = { path = "engine/runtime" }
+securitai-adapter-file = { path = "adapters/file" }
+securitai-adapter-network = { path = "adapters/network" }
+securitai-waf = { path = "web-module/middleware" }
+securitai-proxy = { path = "web-module/proxy" }
+securitai-agent-macos = { path = "agents/macos" }
+securitai-agent-platform = { path = "agents/platform" }
+securitai-agent-windows = { path = "agents/windows" }
+securitai-agent-linux = { path = "agents/linux" }
+securitai-licensing = { path = "licensing" }
+securitai-update = { path = "update" }
+securitai-dashboard = { path = "apps/dashboard" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+clap = { version = "4", features = ["derive", "env"] }
+notify = "6"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

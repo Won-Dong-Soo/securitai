@@ -1,0 +1,13 @@
+[package]
+name = "securitai-agent-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+securitai-agent-platform.workspace = true
+securitai-adapter-file.workspace = true
+securitai-core.workspace = true
+securitai-runtime.workspace = true
+tokio.workspace = true

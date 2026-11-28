@@ -1,0 +1,26 @@
+[package]
+name = "securitai-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+securitai-core.workspace = true
+securitai-nexus.workspace = true
+securitai-policy.workspace = true
+securitai-runtime.workspace = true
+securitai-waf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+thiserror = "2"
+
+[dev-dependencies]
+securitai-tests = { path = "../../tests" }

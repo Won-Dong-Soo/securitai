@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "generated_at": "2026-11-20T00:00:00+00:00",
+  "sklearn_version": "1.9.1",
+  "model_version": "fixture-tiny-1.0",
+  "trained_at": "2026-11-20T00:00:00+00:00",
+  "source": {
+    "fixture": "scripts/make_test_fixture.py"
+  },
+  "text": {
+    "status": "served",
+    "columns": [
+      "request_http_request",
+      "request_user_agent",
+      "request_referer",
+      "request_host",
+      "request_origin",
+      "request_cookie",
+      "request_content_type",
+      "request_accept",
+      "request_accept_language",
+      "request_accept_encoding",
+      "request_connection",
+      "request_body",
+      "response_http_status_message"
+    ],
+    "ngram_range": [
+      1,
+      2
+    ],
+    "lowercase": true,
+    "sublinear_tf": true,
+    "norm": "l2",
+    "token_pattern": "(?u)\\b\\w\\w+\\b",
+    "terms": 144,
+    "vocab": {
+      "file": "vocab.txt",
+      "sha256": "d00cb2914d24616211440cae48174337a07012c954d60ee2b5ec06f9825a0cd2",
+      "bytes": 1404
+    },
+    "idf": {
+      "file": "idf.f64",
+      "sha256": "e5013ea4e53281eb7da2ff3526430618076d5be0b4c8a530465b48b060786ae5",
+      "bytes": 1152
+    }
+  },
+  "numeric": {
+    "columns": [
+      "src_port",
+      "dst_port",
+      "request_do_not_track",
+      "response_http_status_code",
+      "response_content_length"
+    ],
+    "medians": [
+      50000.0,
+      80.0,
+      1.0,
+      404.0,
+      610.0
+    ],
+    "indicator_columns": [
+      3,
+      4
+    ],
+    "scale": [
+      1.0,
+      1.0,
+      1.0,
+      132.29299868095816,
+      619.8207276100082,
+      0.24206145913796356,
+      0.33071891388307384
+    ],
+    "center": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "with_mean": false,
+    "n_features": 7
+  },
+  "categorical": {
+    "columns": [
+      "timestamp",
+      "src_ip",
+      "dst_ip",
+      "request_http_method",
+      "request_http_protocol",
+      "response_http_protocol"
+    ],
+    "fill": [
+      "01/Nov/2020:12:23:34 +0100",
+      "172.26.0.1",
+      "172.26.0.4",
+      "GET",
+      "HTTP/1.1",
+      "HTTP/1.1"
+    ],
+    "offsets": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      6
+    ],
+    "n_features": 7,
+    "handle_unknown": "ignore",
+    "file": {
+      "file": "categories.json",
+      "sha256": "abbdafbff0485c497d762f7a32af69f29404ecdd86cda0ab38b5e0f21514c8e0",
+      "bytes": 245
+    }
+  },
+  "classifier": {
+    "status": "served",
+    "kind": "one_vs_rest_logistic_regression",
+    "classes": [
+      0,
+      1,
+      2
+    ],
+    "labels": [
+      "000 - Normal",
+      "066 - SQL Injection",
+      "126 - Path Traversal"
+    ],
+    "n_features": 158,
+    "coef": {
+      "file": "coef.f64",
+      "sha256": "39a6fb9e2fa9d4c67f987ce7b47495dbb4082aa7c252a37d95efa5616a5ec5f5",
+      "bytes": 3792
+    },
+    "intercept": {
+      "file": "intercept.f64",
+      "sha256": "e58cafc655669258094f09316afef4786eea48a42193819d779dd7407083168f",
+      "bytes": 24
+    },
+    "label_type": "multiclass",
+    "probability_normalization": "row"
+  },
+  "scoring": {
+    "reliability": 0.65,
+    "note": "fixture only; not a trained security model"
+  },
+  "parity": {
+    "file": "parity.json"
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "securitai-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+securitai-context.workspace = true
+securitai-core.workspace = true
+securitai-event.workspace = true
+securitai-licensing.workspace = true
+securitai-policy.workspace = true
+securitai-risk.workspace = true
+securitai-ai.workspace = true
+securitai-nexus.workspace = true
+securitai-rules.workspace = true
+securitai-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true

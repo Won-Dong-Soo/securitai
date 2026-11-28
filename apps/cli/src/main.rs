@@ -1,0 +1,2325 @@
+//! Seruritai Security CLI.
+//!
+//! Commands implemented in this phase are wired to the real engine. Commands for
+//! later phases exist so the surface is stable, but print an explicit
+//! "not implemented" message and exit with status 3 instead of pretending to
+//! work.
+
+use clap::{Parser, Subcommand};
+use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
+use securitai_core::{time, EngineConfig, SecurityEvent};
+use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
+use securitai_enforcement::{platform_capabilities, QuarantineItem, QuarantineStore};
+use securitai_proxy::{Proxy, ProxyConfig};
+use securitai_rules::{load_rules, Rule};
+use securitai_runtime::{SecurityEngine, StatusSnapshot};
+use securitai_storage::{LicenseCacheEntry, QuarantinedFileRecord};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+const EXIT_OK: u8 = 0;
+const EXIT_ERROR: u8 = 1;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const EXIT_NOT_IMPLEMENTED: u8 = 3;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "seruritai",
+    version,
+    about = "Seruritai Security — local, rule-based security engine",
+    long_about = "Seruritai Security runs a rule-based detection engine over endpoint, web, \
+network and behaviour events. Phase 1 is observe-only: decisions are recorded and shown, \
+never enforced against the operating system."
+)]
+struct Cli {
+    /// Override the database path (default: macOS Application Support).
+    #[arg(long, global = true, env = "SECURITAI_DB", value_name = "PATH")]
+    db: Option<PathBuf>,
+
+    /// Machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Exported model bundle directory (default: $SECURITAI_MODELS_DIR).
+    #[arg(long, global = true, env = "SECURITAI_MODELS_DIR", value_name = "DIR")]
+    models: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Overall security state of this installation.
+    Status,
+    /// Hash a file and run it through the detection pipeline.
+    Scan { path: PathBuf },
+    /// Stored events.
+    Events {
+        #[command(subcommand)]
+        command: EventsCommand,
+    },
+    /// Detection rules.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
+    /// Active policy.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
+    /// Integrity, audit chain, queue and platform report.
+    Diagnostics,
+    /// Long-running observe-only agent (file + process monitoring).
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Grouped incidents (Phase 5).
+    Incidents {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Quarantined files (Phase 2).
+    Quarantine {
+        #[command(subcommand)]
+        command: QuarantineCommand,
+    },
+    /// Local AI model state (Phase 6).
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    /// Licence state (Phase 7).
+    License {
+        #[command(subcommand)]
+        command: LicenseCommand,
+    },
+    /// Inspected HTTP transactions recorded by the gateway.
+    Transactions {
+        #[command(subcommand)]
+        command: TransactionsCommand,
+    },
+    /// The A–E ONNX bundle used by the gateway (NEXUS).
+    Nexus {
+        #[command(subcommand)]
+        command: NexusCommand,
+    },
+    /// HTTP gateway with inline WAF, forward or reverse (Phase 3).
+    Proxy {
+        #[command(subcommand)]
+        command: ProxyCommand,
+    },
+    /// Network observation: local DNS proxy and TCP table sampling (Phase 4).
+    Net {
+        #[command(subcommand)]
+        command: NetCommand,
+    },
+    /// Signed update verification, apply and rollback (Phase 8).
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommand,
+    },
+    /// Local read-only web dashboard (Phase 8).
+    Dashboard {
+        #[command(subcommand)]
+        command: DashboardCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EventsCommand {
+    /// Most recent events first.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Ingest event JSON (one object, an array, or {"events": [...]}).
+    Ingest { file: PathBuf },
+    /// Export the database as JSON.
+    Export {
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+    },
+    /// Apply the retention window.
+    Prune {
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesCommand {
+    /// List installed rules.
+    List,
+    /// Evaluate one event JSON file against the rule set.
+    Test { event: PathBuf },
+    /// Report contradictory rules at equal priority.
+    Conflicts,
+    /// Install or replace rules from a JSON document.
+    Install { file: PathBuf },
+    /// Enable a rule.
+    Enable { id: String },
+    /// Disable a rule.
+    Disable { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Show the active policy.
+    Show,
+}
+
+#[derive(Debug, Subcommand)]
+enum QuarantineCommand {
+    /// List quarantined files.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Copy a file into the quarantine store (never deletes unless asked).
+    Add {
+        path: PathBuf,
+        /// Delete the original after the copy has been hash-verified.
+        #[arg(long)]
+        remove_original: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Restore a quarantined file (verifies its hash first).
+    Restore {
+        id: String,
+        /// Restore somewhere else instead of the original path.
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
+    /// Discard the stored copy of a quarantined file.
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommand {
+    /// Watch files and the process table, evaluating every observation.
+    Run {
+        /// Directory to watch (repeatable). Defaults to Desktop/Documents/Downloads.
+        #[arg(long = "watch", value_name = "PATH")]
+        watch: Vec<PathBuf>,
+        #[arg(long, default_value_t = 2000)]
+        process_poll_ms: u64,
+        /// Stop after N seconds (0 = run until interrupted).
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+        /// Stop after N processed events (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_events: usize,
+        /// Do not poll the process table.
+        #[arg(long, default_value_t = false)]
+        no_processes: bool,
+    },
+    /// Install, remove or inspect the macOS LaunchAgent (user scope).
+    Service {
+        #[command(subcommand)]
+        command: AgentServiceCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentServiceCommand {
+    /// Write ~/Library/LaunchAgents/com.seruritai.agent.plist (does not load it).
+    Install {
+        /// Directory to watch (repeatable). Empty uses the default user folders.
+        #[arg(long = "watch", value_name = "PATH")]
+        watch: Vec<PathBuf>,
+    },
+    /// Remove the LaunchAgent plist.
+    Uninstall,
+    /// Show whether the LaunchAgent is installed.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommand {
+    /// Show the local model bundle and the AI gate state.
+    Status,
+    /// Score one HTTP event JSON file with the bundled model.
+    Score { event: PathBuf },
+    /// Replay the recorded sklearn reference rows against the Rust model.
+    Verify,
+}
+
+#[derive(Debug, Subcommand)]
+enum LicenseCommand {
+    /// Show licence/tier state.
+    Status,
+    /// Verify a signed licence file and store it.
+    Activate { file: PathBuf },
+    /// Remove the stored licence (back to the Free tier).
+    Deactivate,
+    /// Issue a licence with the development key (testing only).
+    Issue {
+        #[arg(long)]
+        user: String,
+        /// Validity in days; 0 means no expiry.
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Bind the licence to this device id.
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Required acknowledgement that the development key is being used.
+        #[arg(long = "dev-key", default_value_t = false)]
+        dev_key: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProxyCommand {
+    /// Run the gateway: forward proxy (client-configured) or reverse proxy.
+    Run {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: std::net::SocketAddr,
+        /// forward: destinations come from the request; reverse: one upstream.
+        #[arg(long, default_value = "forward")]
+        mode: String,
+        /// Upstream for reverse mode.
+        #[arg(long)]
+        upstream: Option<std::net::SocketAddr>,
+        /// Record decisions without blocking (blocks become holds).
+        #[arg(long, default_value_t = false)]
+        observe: bool,
+        /// Hosts whose HTTPS is decrypted for inspection (repeatable).
+        #[arg(long = "mitm-host")]
+        mitm_hosts: Vec<String>,
+        /// Directory holding the inspection CA (defaults to the data dir).
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+        /// Development only: grant a tier without a licence. The bundled A–E
+        /// models need the premium AI gate, so evaluations pass "premium".
+        #[arg(long, value_name = "free|premium")]
+        dev_tier: Option<String>,
+        /// Stop after N seconds (0 = run until interrupted).
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
+    /// Show the inspection CA certificate path (never installed automatically).
+    Ca {
+        #[arg(long)]
+        ca_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TransactionsCommand {
+    /// Recent transactions with both directions' decisions.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        decision: Option<String>,
+    },
+    /// One transaction: messages, bodies and every model's contribution.
+    Show { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum NexusCommand {
+    /// Which models load, their applicability and their limits.
+    Status {
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+    },
+    /// Verify hashes and run every executable model once, reporting latency.
+    Verify {
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NetCommand {
+    /// Run the local DNS forwarder with policy checks.
+    Dns {
+        #[arg(long, default_value = "127.0.0.1:5353")]
+        listen: std::net::SocketAddr,
+        #[arg(long, default_value = "1.1.1.1:53")]
+        upstream: std::net::SocketAddr,
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
+    /// Sample established TCP connections.
+    Connections {
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        /// Evaluate each connection through the engine.
+        #[arg(long, default_value_t = false)]
+        scan: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateCommand {
+    /// Verify a signed update manifest.
+    Check { manifest: PathBuf },
+    /// Verify a staged artefact and swap it in.
+    Apply {
+        manifest: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        artifact: PathBuf,
+        #[arg(long, default_value = "aarch64-apple-darwin")]
+        target: String,
+        #[arg(long, value_name = "PATH")]
+        current: PathBuf,
+    },
+    /// Restore the previous binary.
+    Rollback {
+        #[arg(long, value_name = "PATH")]
+        current: PathBuf,
+    },
+    /// Produce a manifest with the development key (testing only).
+    SignDev {
+        artifact: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value = "aarch64-apple-darwin")]
+        target: String,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        #[arg(long = "dev-key", default_value_t = false)]
+        dev_key: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DashboardCommand {
+    /// Serve the read-only dashboard on loopback.
+    Run {
+        #[arg(long, default_value = "127.0.0.1:8788")]
+        listen: std::net::SocketAddr,
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
+    let json = cli.json;
+    let db = cli.db.clone();
+    let command = cli.command;
+    if let Some(models) = cli.models.clone() {
+        std::env::set_var(securitai_ai::MODELS_ENV, models);
+    }
+
+    match command {
+        Command::Status => {
+            let engine = open_engine(db.as_deref())?;
+            let status = engine.status()?;
+            print_status(&status, json)?;
+            Ok(EXIT_OK)
+        }
+        Command::Scan { path } => {
+            let engine = open_engine(db.as_deref())?;
+            let result = engine.scan_file(&path)?;
+            print_evaluation(&result, json)?;
+            Ok(EXIT_OK)
+        }
+        Command::Events { command } => handle_events(db.as_deref(), command, json).await,
+        Command::Rules { command } => handle_rules(db.as_deref(), command, json),
+        Command::Policy {
+            command: PolicyCommand::Show,
+        } => {
+            let engine = open_engine(db.as_deref())?;
+            let policy = engine
+                .storage()
+                .load_policy(securitai_runtime::DEFAULT_POLICY_ID)?
+                .unwrap_or_default();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&policy)?);
+            } else {
+                println!("policy      {} v{}", policy.id, policy.version);
+                println!("name        {}", policy.name);
+                println!(
+                    "thresholds  allow<={:.0}  log<={:.0}  hold<={:.0}  block>{:.0}",
+                    policy.thresholds.allow_max,
+                    policy.thresholds.log_max,
+                    policy.thresholds.hold_max,
+                    policy.thresholds.hold_max
+                );
+                println!(
+                    "confidence  allow>={:.2}  block>={:.2}",
+                    policy.thresholds.min_confidence_allow,
+                    policy.thresholds.min_confidence_block
+                );
+                println!("tier        {}", engine.entitlement().tier());
+                println!(
+                    "advanced    {}",
+                    match (&policy.advanced, engine.entitlement().allows_advanced_policy()) {
+                        (None, _) => "not configured".to_string(),
+                        (Some(_), true) => "configured and applied".to_string(),
+                        (Some(_), false) => "configured but ignored (Premium only)".to_string(),
+                    }
+                );
+                println!("\nanalysis-failure fallbacks:");
+                for entry in &policy.analysis_failure {
+                    println!(
+                        "  {:<20} {}",
+                        entry.event_type.as_str(),
+                        entry
+                            .on_analysis_failure
+                            .map(|decision| decision.as_str())
+                            .unwrap_or("default")
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Diagnostics => {
+            let engine = open_engine(db.as_deref())?;
+            let diagnostics = engine.diagnostics()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&diagnostics)?);
+            } else {
+                println!("integrity        {}", diagnostics.integrity);
+                println!(
+                    "audit chain      {} entries, {}",
+                    diagnostics.audit.entries,
+                    if diagnostics.audit.valid {
+                        "verified".to_string()
+                    } else {
+                        format!(
+                            "BROKEN at {}",
+                            diagnostics.audit.broken_at.clone().unwrap_or_default()
+                        )
+                    }
+                );
+                println!("audit head pin   {}", diagnostics.audit.pin.summary());
+                println!("schema version   {}", diagnostics.schema_version);
+                println!(
+                    "queue            {}/{} (dropped {}, high-water {})",
+                    diagnostics.queue.depth,
+                    diagnostics.queue.capacity,
+                    diagnostics.queue.dropped,
+                    diagnostics.queue.high_watermark
+                );
+                println!("dead letters     {}", diagnostics.dead_letters.len());
+                println!(
+                    "platform         {} {} / engine {}",
+                    diagnostics.platform.os,
+                    diagnostics.platform.arch,
+                    diagnostics.platform.engine_version
+                );
+                println!(
+                    "redacted keys    {}",
+                    diagnostics.redaction_keys.join(", ")
+                );
+                println!("\nnot implemented in this phase:");
+                for item in &diagnostics.unavailable_capabilities {
+                    println!("  - {item}");
+                }
+                println!("\nnotes:");
+                for note in &diagnostics.notes {
+                    println!("  - {note}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Incidents { limit } => handle_incidents(db.as_deref(), limit, json),
+        Command::Quarantine { command } => handle_quarantine(db.as_deref(), command, json),
+        Command::Agent { command } => handle_agent(db.as_deref(), command, json).await,
+        Command::Model { command } => handle_model(command, json),
+        Command::License { command } => handle_license(db.as_deref(), command, json),
+        Command::Transactions { command } => handle_transactions(db.as_deref(), command, json),
+        Command::Nexus { command } => handle_nexus(command, json),
+        Command::Proxy { command } => handle_proxy(db.as_deref(), command, json).await,
+        Command::Net { command } => handle_net(db.as_deref(), command, json).await,
+        Command::Update { command } => handle_update(command, json),
+        Command::Dashboard { command } => handle_dashboard(db.as_deref(), command, json).await,
+    }
+}
+
+fn open_engine(db: Option<&Path>) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
+    open_engine_with(db, None)
+}
+
+/// Opens the engine, optionally with an explicitly granted tier. The override
+/// exists for development and evaluation only: no licence is verified, so it is
+/// never reachable without an explicit flag on the command line.
+fn open_engine_with(
+    db: Option<&Path>,
+    entitlement: Option<Arc<dyn securitai_policy::Entitlement>>,
+) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
+    let mut config = EngineConfig::resolve_default();
+    if let Some(path) = db {
+        config.database_path = path.to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                config.data_dir = parent.to_path_buf();
+            }
+        }
+    }
+    Ok(match entitlement {
+        Some(entitlement) => SecurityEngine::bootstrap_with_entitlement(config, entitlement)?,
+        None => SecurityEngine::bootstrap(config)?,
+    })
+}
+
+async fn handle_events(
+    db: Option<&Path>,
+    command: EventsCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        EventsCommand::List { limit } => {
+            let engine = open_engine(db)?;
+            let detections = engine.storage().list_detections(limit)?;
+            let events = engine.storage().list_events(limit)?;
+            if json {
+                let payload = serde_json::json!({
+                    "events": events.iter().map(|stored| &stored.event).collect::<Vec<_>>(),
+                    "detections": detections,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if detections.is_empty() {
+                println!("no events recorded yet");
+            } else {
+                for detection in &detections {
+                    println!(
+                        "{}  {:<14} {:<9} risk {:>5.1}  {}",
+                        time::format_rfc3339_millis(detection.decided_at),
+                        detection.decision.as_str(),
+                        detection.analysis_status.as_str(),
+                        detection.risk_score,
+                        detection.reason
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        EventsCommand::Ingest { file } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let events = parse_events(&raw)?;
+            let engine = open_engine(db)?;
+            let summary = engine.ingest_batch(events).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "submitted {}  accepted {}  duplicates {}  rejected {}  queue_full {}",
+                    summary.submitted,
+                    summary.accepted,
+                    summary.duplicates,
+                    summary.rejected,
+                    summary.queue_full
+                );
+                for reason in &summary.rejections {
+                    println!("rejected: {reason}");
+                }
+                println!("processed {}  failed {}", summary.processed, summary.failed);
+                println!(
+                    "note: observe mode — decisions are recorded in the database, not enforced"
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        EventsCommand::Export { output } => {
+            let engine = open_engine(db)?;
+            let summary = engine.storage().export_json(&output)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "exported {} events, {} detections, {} audit entries to {}",
+                    summary.events,
+                    summary.detections,
+                    summary.audit_logs,
+                    summary.path.display()
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        EventsCommand::Prune { days } => {
+            let engine = open_engine(db)?;
+            let removed = engine.storage().purge_older_than(days)?;
+            engine.storage().append_audit(
+                "cli",
+                "events.prune",
+                None,
+                "success",
+                Some(&format!("days={days}; removed={removed}")),
+            )?;
+            if json {
+                println!("{}", serde_json::json!({ "removed": removed, "days": days }));
+            } else {
+                println!("removed {removed} event(s) older than {days} day(s)");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn handle_rules(
+    db: Option<&Path>,
+    command: RulesCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        RulesCommand::List => {
+            let engine = open_engine(db)?;
+            let rules = engine.storage().list_rules()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rules)?);
+            } else {
+                for rule in &rules {
+                    println!(
+                        "{} {:<10} prio {:<4} risk {:<3} {:<10} {}",
+                        if rule.enabled { "on " } else { "off" },
+                        rule.action.as_str(),
+                        rule.priority,
+                        rule.risk_score,
+                        rule.event_types
+                            .iter()
+                            .map(|event_type| event_type.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        rule.id
+                    );
+                }
+                println!("\n{} rule(s)", rules.len());
+            }
+            Ok(EXIT_OK)
+        }
+        RulesCommand::Conflicts => {
+            let engine = open_engine(db)?;
+            let rules = engine.storage().list_rules()?;
+            let set = securitai_rules::RuleSet::new(rules)?;
+            let conflicts = set.conflicts();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&conflicts)?);
+            } else if conflicts.is_empty() {
+                println!("no conflicting rules detected");
+            } else {
+                for conflict in &conflicts {
+                    println!(
+                        "{} <-> {}: {} ({})",
+                        conflict.left_rule, conflict.right_rule, conflict.reason, "shared event types"
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        RulesCommand::Install { file } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let rules: Vec<Rule> = load_rules(&raw)?;
+            let engine = open_engine(db)?;
+            let mut installed = Vec::new();
+            for rule in rules {
+                installed.push(engine.install_rule(rule)?.id);
+            }
+            if json {
+                println!("{}", serde_json::json!({ "installed": installed }));
+            } else {
+                println!("installed {} rule(s):", installed.len());
+                for id in installed {
+                    println!("  {id}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        RulesCommand::Enable { id } => {
+            let engine = open_engine(db)?;
+            engine.set_rule_enabled(&id, true)?;
+            println!("rule '{id}' enabled");
+            Ok(EXIT_OK)
+        }
+        RulesCommand::Disable { id } => {
+            let engine = open_engine(db)?;
+            engine.set_rule_enabled(&id, false)?;
+            println!("rule '{id}' disabled");
+            Ok(EXIT_OK)
+        }
+        RulesCommand::Test { event } => {
+            let raw = std::fs::read_to_string(&event)?;
+            let event: SecurityEvent = serde_json::from_str(&raw)?;
+            let engine = open_engine(db)?;
+            let rules = securitai_rules::RuleSet::new(engine.storage().list_rules()?)?;
+            let evaluation = rules.evaluate(&event);
+            Ok(print_rule_test(&event, &evaluation, json))
+        }
+    }
+}
+
+fn boxed_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(std::io::Error::other(message.into()))
+}
+
+fn handle_quarantine(
+    db: Option<&Path>,
+    command: QuarantineCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let engine = open_engine(db)?;
+    let store = QuarantineStore::open(engine.config().data_dir.join("quarantine"))?;
+
+    match command {
+        QuarantineCommand::List { limit } => {
+            let items = engine.storage().list_quarantined_files(limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("nothing is quarantined");
+            } else {
+                for item in &items {
+                    println!(
+                        "{}  {}  {}{}",
+                        item.quarantine_id,
+                        time::format_rfc3339_millis(item.quarantined_at),
+                        item.original_path,
+                        if item.restored_at.is_some() {
+                            "  [restored]"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        QuarantineCommand::Add {
+            path,
+            remove_original,
+            reason,
+        } => {
+            let item = store.quarantine(&path, reason.clone(), remove_original)?;
+            engine
+                .storage()
+                .insert_quarantine(&QuarantinedFileRecord {
+                    quarantine_id: item.quarantine_id.clone(),
+                    original_path: item.original_path.clone(),
+                    stored_path: item.stored_path.clone(),
+                    sha256: item.sha256.clone(),
+                    size_bytes: item.size_bytes,
+                    reason: item.reason.clone(),
+                    quarantined_at: item.quarantined_at,
+                    restored_at: None,
+                })?;
+            engine.storage().append_audit(
+                "cli",
+                "quarantine.add",
+                Some(&item.quarantine_id),
+                "success",
+                Some(&format!(
+                    "path={}; sha256={}; removed_original={remove_original}",
+                    item.original_path, item.sha256
+                )),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&item)?);
+            } else {
+                println!("quarantined {}", item.original_path);
+                println!("id          {}", item.quarantine_id);
+                println!("stored at   {}", item.stored_path);
+                println!("sha256      {}", item.sha256);
+                println!(
+                    "original    {}",
+                    if remove_original {
+                        "removed (verified copy)"
+                    } else {
+                        "kept"
+                    }
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        QuarantineCommand::Restore { id, target } => {
+            let record = engine
+                .storage()
+                .quarantined_file(&id)?
+                .ok_or_else(|| boxed_error(format!("unknown quarantine id '{id}'")))?;
+            let item = QuarantineItem {
+                quarantine_id: record.quarantine_id.clone(),
+                original_path: record.original_path.clone(),
+                stored_path: record.stored_path.clone(),
+                sha256: record.sha256.clone(),
+                size_bytes: record.size_bytes,
+                reason: record.reason.clone(),
+                quarantined_at: record.quarantined_at,
+                restored_at: record.restored_at,
+            };
+            let destination = store.restore(&item, target.as_deref())?;
+            engine
+                .storage()
+                .mark_quarantine_restored(&id, time::now_millis())?;
+            engine.storage().append_audit(
+                "cli",
+                "quarantine.restore",
+                Some(&id),
+                "success",
+                Some(&format!("restored_to={}", destination.display())),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "restored_to": destination.display().to_string() })
+                );
+            } else {
+                println!("restored to {}", destination.display());
+            }
+            Ok(EXIT_OK)
+        }
+        QuarantineCommand::Delete { id } => {
+            let record = engine
+                .storage()
+                .quarantined_file(&id)?
+                .ok_or_else(|| boxed_error(format!("unknown quarantine id '{id}'")))?;
+            let item = QuarantineItem {
+                quarantine_id: record.quarantine_id.clone(),
+                original_path: record.original_path.clone(),
+                stored_path: record.stored_path.clone(),
+                sha256: record.sha256.clone(),
+                size_bytes: record.size_bytes,
+                reason: record.reason.clone(),
+                quarantined_at: record.quarantined_at,
+                restored_at: record.restored_at,
+            };
+            store.delete(&item)?;
+            engine.storage().delete_quarantine_row(&id)?;
+            engine.storage().append_audit(
+                "cli",
+                "quarantine.delete",
+                Some(&id),
+                "success",
+                None,
+            )?;
+            if json {
+                println!("{}", serde_json::json!({ "deleted": id }));
+            } else {
+                println!("deleted stored copy of {}", record.original_path);
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+async fn handle_agent(
+    db: Option<&Path>,
+    command: AgentCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        AgentCommand::Run {
+            watch,
+            process_poll_ms,
+            duration,
+            max_events,
+            no_processes,
+        } => {
+            let engine = Arc::new(open_engine(db)?);
+            let capabilities = platform_capabilities();
+            if !json {
+                println!("seruritai agent — observe mode (no OS enforcement)");
+                println!("database    {}", engine.config().database_path.display());
+                println!(
+                    "quarantine  {}",
+                    engine.config().data_dir.join("quarantine").display()
+                );
+                println!(
+                    "blocking    unavailable: {}",
+                    capabilities.notes.first().map(String::as_str).unwrap_or("n/a")
+                );
+                println!("watching    {}", if watch.is_empty() { "default user folders".to_string() } else { watch.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ") });
+                println!("policy      decisions are recorded, not enforced\n");
+            }
+
+            let options = securitai_agent_platform::AgentOptions {
+                watch_paths: watch,
+                process_poll: Duration::from_millis(process_poll_ms.max(200)),
+                duration: if duration == 0 {
+                    None
+                } else {
+                    Some(Duration::from_secs(duration))
+                },
+                max_events,
+                observe_processes: !no_processes,
+            };
+
+            #[cfg(target_os = "macos")]
+            let summary = securitai_agent_macos::run(engine.clone(), options, |result| {
+                if !json {
+                    println!(
+                        "{}  {:<14} risk {:>5.1}  {}",
+                        time::format_rfc3339_millis(result.event.timestamp),
+                        result.decision().as_str(),
+                        result.assessment.risk_score,
+                        result.event.summary()
+                    );
+                }
+            })
+            .await;
+            #[cfg(target_os = "linux")]
+            let summary = securitai_agent_linux::run(engine.clone(), options, |result| {
+                if !json {
+                    println!(
+                        "{}  {:<14} risk {:>5.1}  {}",
+                        time::format_rfc3339_millis(result.event.timestamp),
+                        result.decision().as_str(),
+                        result.assessment.risk_score,
+                        result.event.summary()
+                    );
+                }
+            })
+            .await;
+            #[cfg(target_os = "windows")]
+            let summary = securitai_agent_windows::run(engine.clone(), options, |_result| {}).await;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("\nstopped by  {}", summary.stopped_by);
+                println!(
+                    "observed    {} file / {} process events ({} duplicates, {} rejected)",
+                    summary.file_events,
+                    summary.process_events,
+                    summary.duplicates,
+                    summary.rejected
+                );
+                println!(
+                    "decisions   {} block / {} hold / {} allow",
+                    summary.blocked, summary.held, summary.allowed
+                );
+                if let Some(error) = &summary.watcher_error {
+                    println!("watcher     {error}");
+                }
+                if let Some(error) = &summary.process_error {
+                    println!("processes   {error}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        AgentCommand::Service { command } => handle_agent_service(db, command, json),
+    }
+}
+
+fn handle_agent_service(
+    db: Option<&Path>,
+    command: AgentServiceCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    {
+        let engine = open_engine(db)?;
+        match command {
+            AgentServiceCommand::Install { watch } => {
+                let binary = std::env::current_exe()?;
+                let plist = securitai_agent_macos::service::install(
+                    &binary,
+                    &engine.config().database_path,
+                    &watch,
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "plist": plist.display().to_string(),
+                            "loaded": false,
+                            "start_command": securitai_agent_macos::service::load_command(&plist),
+                        })
+                    );
+                } else {
+                    println!("wrote {}", plist.display());
+                    println!("validated with plutil -lint");
+                    println!(
+                        "watching       {}",
+                        if watch.is_empty() {
+                            "default user folders".to_string()
+                        } else {
+                            watch
+                                .iter()
+                                .map(|path| path.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    );
+                    println!(
+                        "start it with  {}",
+                        securitai_agent_macos::service::load_command(&plist)
+                    );
+                    println!(
+                        "stop it with   {}",
+                        securitai_agent_macos::service::unload_command()
+                    );
+                    println!("note: the plist was written but NOT loaded; starting a background");
+                    println!("      agent is your decision, and it runs in observe mode");
+                }
+                Ok(EXIT_OK)
+            }
+            AgentServiceCommand::Uninstall => {
+                let removed = securitai_agent_macos::service::uninstall()?;
+                if json {
+                    println!("{}", serde_json::json!({ "removed": removed }));
+                } else if removed {
+                    println!("removed the LaunchAgent plist");
+                    println!(
+                        "if it is running, stop it with {}",
+                        securitai_agent_macos::service::unload_command()
+                    );
+                } else {
+                    println!("no LaunchAgent plist installed");
+                }
+                Ok(EXIT_OK)
+            }
+            AgentServiceCommand::Status => {
+                let installed = securitai_agent_macos::service::is_installed();
+                let plist = securitai_agent_macos::service::plist_path()?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "installed": installed,
+                            "plist": plist.display().to_string(),
+                            "label": securitai_agent_macos::service::LABEL,
+                        })
+                    );
+                } else {
+                    println!("label            {}", securitai_agent_macos::service::LABEL);
+                    println!("plist            {}", plist.display());
+                    println!("installed        {}", if installed { "yes" } else { "no" });
+                    println!("mode             observe only (no OS enforcement)");
+                }
+                Ok(EXIT_OK)
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (db, command);
+        not_implemented(
+            "agent service",
+            9,
+            "LaunchAgent installation is macOS-only; run the agent in the foreground on this platform",
+            0,
+            json,
+        )
+    }
+}
+
+fn handle_incidents(
+    db: Option<&Path>,
+    limit: usize,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let engine = open_engine(db)?;
+    let incidents = engine.storage().list_incidents(limit)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&incidents)?);
+    } else if incidents.is_empty() {
+        println!("no incidents recorded; a block or repeated holds in one context create them");
+    } else {
+        for incident in &incidents {
+            println!(
+                "{}  {:<8} {:<7} {:>3} events  {}",
+                time::format_rfc3339_millis(incident.last_seen),
+                incident.severity,
+                incident.status,
+                incident.event_count,
+                incident.title
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    let dir = securitai_ai::default_bundle_dir();
+    let bundle = match securitai_ai::Bundle::load(&dir) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "unavailable",
+                        "path": dir.display().to_string(),
+                        "error": error.to_string(),
+                        "build": "scripts/export_models.py",
+                        "env": securitai_ai::MODELS_ENV,
+                        "gate": "AI analysis also requires a licence that allows it",
+                    })
+                );
+            } else {
+                println!("model bundle    not available");
+                println!("looked in       {}", dir.display());
+                println!("reason          {error}");
+                println!("build it with   .venv-models/bin/python scripts/export_models.py");
+                println!(
+                    "then point at it with  --models <dir>  or  {}=<dir>",
+                    securitai_ai::MODELS_ENV
+                );
+            }
+            return Ok(EXIT_ERROR);
+        }
+    };
+
+    match command {
+        ModelCommand::Status => {
+            let summary = securitai_ai::StaticModelAnalyzer::from_bundle(bundle).summary();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("model            {} ({})", summary.model_version, summary.path);
+                println!("trained at       {}", summary.trained_at.as_deref().unwrap_or("unknown"));
+                println!(
+                    "sklearn          {}",
+                    summary.sklearn_version.as_deref().unwrap_or("unknown")
+                );
+                println!("features         {} ({} tf-idf terms, {} classes)", summary.features, summary.text_terms, summary.classes);
+                println!("reliability      {:.2}", summary.reliability);
+                println!("analyser         {} (HTTP request events only)", securitai_ai::ANALYZER_ID);
+                println!();
+                for (name, status) in &summary.artifacts {
+                    println!("  {name:<20} {status}");
+                }
+                println!();
+                println!("gate             the engine loads this bundle only when a licence allows AI");
+                println!(
+                    "                 analysis; pass --models or set {} to enable it",
+                    securitai_ai::MODELS_ENV
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        ModelCommand::Score { event } => {
+            let analyzer = securitai_ai::StaticModelAnalyzer::from_bundle(bundle);
+            let raw = std::fs::read_to_string(&event)?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|error| boxed_error(format!("invalid JSON in {}: {error}", event.display())))?;
+            let value = parsed.get("event").cloned().unwrap_or(parsed);
+            let event: SecurityEvent = serde_json::from_value(value)
+                .map_err(|error| boxed_error(format!("not a security event: {error}")))?;
+            securitai_core::validate_event(&event)?;
+            let score = analyzer.score_event(&event);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "analyzer": securitai_ai::ANALYZER_ID,
+                        "model_version": analyzer.bundle().model_version(),
+                        "predicted": score.label,
+                        "predicted_index": score.predicted,
+                        "risk_score": score.risk_score,
+                        "confidence": score.confidence,
+                        "normal_probability": score.normal_probability,
+                        "probabilities": score.probabilities,
+                    }))?
+                );
+            } else {
+                println!(
+                    "model            {} ({})",
+                    analyzer.bundle().model_version(),
+                    securitai_ai::ANALYZER_ID
+                );
+                println!("event type       {:?}", event.event_type);
+                println!("predicted        {}", score.label);
+                println!("risk score       {:.1}  (100 x (1 - P(normal)))", score.risk_score);
+                println!("confidence       {:.3}", score.confidence);
+                println!("normal prob      {:.4}", score.normal_probability);
+                let mut ranked = score.probabilities.clone();
+                ranked.sort_by(|a, b| {
+                    b.probability
+                        .partial_cmp(&a.probability)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                println!("top classes");
+                for entry in ranked.iter().take(3) {
+                    println!("  {:<32} {:.4}", entry.label, entry.probability);
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        ModelCommand::Verify => {
+            let report = bundle.verify_parity()?;
+            let pass = report.is_pass();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "passed": pass,
+                        "rows": report.rows,
+                        "predicted_matches": report.predicted_matches,
+                        "max_probability_deviation": report.max_probability_deviation,
+                        "preprocessed_matches": report.preprocessed_matches,
+                        "max_preprocessed_deviation": report.max_preprocessed_deviation,
+                    }))?
+                );
+            } else {
+                println!("reference rows   {}", report.rows);
+                println!("predictions      {}/{} match sklearn", report.predicted_matches, report.rows);
+                println!("probabilities    max deviation {:.3e} (limit 1e-6)", report.max_probability_deviation);
+                println!("feature vector   {}", if report.preprocessed_matches { "identical indices" } else { "indices differ" });
+                println!("                 max deviation {:.3e} (limit 1e-9)", report.max_preprocessed_deviation);
+                println!("result           {}", if pass { "PARITY OK" } else { "PARITY FAILED" });
+            }
+            Ok(if pass { EXIT_OK } else { EXIT_ERROR })
+        }
+    }
+}
+
+fn handle_license(
+    db: Option<&Path>,
+    command: LicenseCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        LicenseCommand::Status => {
+            let engine = open_engine(db)?;
+            let state = engine.license_state();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "tier": engine.entitlement().tier(),
+                        "premium": engine.entitlement().has_premium(),
+                        "ai_analysis": engine.entitlement().allows_ai_analysis(),
+                        "advanced_policy": engine.entitlement().allows_advanced_policy(),
+                        "state": state,
+                        "development_signing_key": securitai_licensing::uses_development_key(),
+                        "public_key": securitai_licensing::active_public_key_hex(),
+                    }))?
+                );
+            } else {
+                println!("tier             {}", engine.entitlement().tier());
+                println!("state            {}", state.summary());
+                println!(
+                    "premium          {}",
+                    if engine.entitlement().has_premium() {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                );
+                println!(
+                    "signing key      {}",
+                    if securitai_licensing::uses_development_key() {
+                        "development key (test only; set SECURITAI_LICENSE_PUBKEY for a release)"
+                    } else {
+                        "build key"
+                    }
+                );
+                println!(
+                    "note             the Free tier is fully functional; AI analysis needs a Premium licence and a configured model bundle"
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        LicenseCommand::Activate { file } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let signed: securitai_licensing::SignedLicense = serde_json::from_str(&raw)?;
+            let payload = securitai_licensing::authority::verify(
+                &signed,
+                &securitai_licensing::active_public_key_hex(),
+            )?;
+            let engine = open_engine(db)?;
+            engine
+                .storage()
+                .save_license_cache(&LicenseCacheEntry {
+                    license_id: payload.license_id.clone(),
+                    user_id: Some(payload.user_id.clone()),
+                    tier: payload.tier.as_str().to_string(),
+                    status: "active".to_string(),
+                    issued_at: payload.issued_at,
+                    expires_at: payload.expires_at,
+                    offline_grace_ends_at: if payload.expires_at == i64::MAX {
+                        None
+                    } else {
+                        Some(
+                            payload
+                                .expires_at
+                                .saturating_add(securitai_licensing::DEFAULT_OFFLINE_GRACE_MS),
+                        )
+                    },
+                    payload_json: Some(serde_json::to_string(&payload)?),
+                    signature: Some(signed.signature.clone()),
+                })?;
+            engine.storage().append_audit(
+                "cli",
+                "license.activate",
+                Some(&payload.license_id),
+                "success",
+                Some(&format!(
+                    "tier={}; expires_at={}; device={}",
+                    payload.tier.as_str(),
+                    payload.expires_at,
+                    payload.device_id.as_deref().unwrap_or("unbound")
+                )),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "license_id": payload.license_id,
+                        "tier": payload.tier.as_str(),
+                        "expires_at": payload.expires_at,
+                    })
+                );
+            } else {
+                println!(
+                    "activated {} ({}) until {}",
+                    payload.license_id,
+                    payload.tier.as_str(),
+                    if payload.expires_at == i64::MAX {
+                        "never".to_string()
+                    } else {
+                        time::format_rfc3339_millis(payload.expires_at)
+                    }
+                );
+                println!("restart a running agent or proxy for the new tier to apply");
+            }
+            Ok(EXIT_OK)
+        }
+        LicenseCommand::Deactivate => {
+            let engine = open_engine(db)?;
+            engine.storage().clear_license_cache()?;
+            engine
+                .storage()
+                .append_audit("cli", "license.deactivate", None, "success", None)?;
+            if json {
+                println!("{}", serde_json::json!({ "tier": "free" }));
+            } else {
+                println!("licence removed; this installation is back on the Free tier");
+            }
+            Ok(EXIT_OK)
+        }
+        LicenseCommand::Issue {
+            user,
+            days,
+            device,
+            out,
+            dev_key,
+        } => {
+            if !dev_key {
+                return Err(boxed_error(
+                    "refusing to sign with the development key; pass --dev-key to confirm this licence is for testing only",
+                ));
+            }
+            let expires_at = if days <= 0 {
+                i64::MAX
+            } else {
+                time::now_millis().saturating_add(days.saturating_mul(86_400_000))
+            };
+            let license_id = format!("dev-{}", time::now_millis());
+            let signed = securitai_licensing::state::issue_development_license(
+                &license_id,
+                &user,
+                device,
+                expires_at,
+            );
+            std::fs::write(&out, serde_json::to_string_pretty(&signed)?)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "license_id": license_id, "path": out.display().to_string() })
+                );
+            } else {
+                println!("wrote development licence {license_id} to {}", out.display());
+                println!(
+                    "public key       {}",
+                    securitai_licensing::active_public_key_hex()
+                );
+                println!("warning: anyone with this build can mint a licence; do not ship the development key");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+async fn handle_proxy(
+    db: Option<&Path>,
+    command: ProxyCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        ProxyCommand::Run {
+            listen,
+            mode,
+            upstream,
+            observe,
+            mitm_hosts,
+            ca_dir,
+            dev_tier,
+            duration,
+        } => {
+            let mut config = match mode.as_str() {
+                "forward" => ProxyConfig::forward(listen),
+                "reverse" => {
+                    let upstream = upstream.ok_or("--mode reverse needs --upstream")?;
+                    ProxyConfig::new(listen, upstream)
+                }
+                other => return Err(format!("unknown mode '{other}'").into()),
+            };
+            if observe {
+                config = config.observe();
+            }
+            if !mitm_hosts.is_empty() {
+                config = config.mitm(mitm_hosts);
+            }
+            if let Some(dir) = ca_dir {
+                config = config.with_ca_dir(dir);
+            }
+            let entitlement: Option<Arc<dyn securitai_policy::Entitlement>> =
+                match dev_tier.as_deref() {
+                    Some("premium") => {
+                        eprintln!(
+                            "seruritai: development tier override (premium) — no licence was verified"
+                        );
+                        Some(Arc::new(securitai_policy::StaticEntitlement::premium()))
+                    }
+                    Some("free") | None => None,
+                    Some(other) => return Err(format!("unknown --dev-tier '{other}'").into()),
+                };
+            let engine = Arc::new(open_engine_with(db, entitlement)?);
+            // Fail closed at start-up: a configured bundle that cannot be
+            // verified must not degrade silently into rules-only inspection.
+            if let Some(bundle) = engine.config().nexus_bundle.as_ref() {
+                if engine.nexus_state().is_none() {
+                    return Err(format!(
+                        "the configured model bundle at {} failed verification or could not be loaded; refusing to start",
+                        bundle.display()
+                    )
+                    .into());
+                }
+            }
+            let proxy = Arc::new(Proxy::new(engine, config));
+            let ca = proxy.ca_path();
+            let handle = proxy.bind().await?;
+            if !json {
+                println!(
+                    "gateway listening on http://{} ({mode} mode{})",
+                    handle.local_addr,
+                    if observe { ", observe" } else { ", enforce" }
+                );
+                println!(
+                    "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
+                );
+                match &ca {
+                    Some(path) => println!(
+                        "HTTPS inspection CA: {} (trust it explicitly; it is never installed for you)",
+                        path.display()
+                    ),
+                    None => println!(
+                        "HTTPS is tunnelled without inspection (no --mitm-host configured)"
+                    ),
+                }
+            }
+            if duration == 0 {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(duration)).await;
+            }
+            let stats = handle.stats();
+            handle.shutdown().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "requests {}  forwarded {}  blocked {}  held {}  rejected {}  upstream_errors {}",
+                    stats.requests,
+                    stats.forwarded,
+                    stats.blocked,
+                    stats.held,
+                    stats.rejected,
+                    stats.upstream_errors
+                );
+                println!(
+                    "responses inspected {}  responses blocked {}  tunnels {}  tls_failures {}",
+                    stats.responses_inspected,
+                    stats.responses_blocked,
+                    stats.tunnels,
+                    stats.tls_failures
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        ProxyCommand::Ca { ca_dir } => {
+            let dir = ca_dir.unwrap_or_else(|| {
+                let mut path = EngineConfig::resolve_default().data_dir;
+                path.push("ca");
+                path
+            });
+            let ca = securitai_proxy::tls::CertificateAuthority::load_or_create(&dir)
+                .map_err(|error| error.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ca_certificate": ca.ca_path().display().to_string(),
+                        "trusted": false,
+                    }))?
+                );
+            } else {
+                println!("inspection CA certificate: {}", ca.ca_path().display());
+                println!("it is NOT in the system trust store; add it yourself to decrypt HTTPS:");
+                println!(
+                    "  security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db {}",
+                    ca.ca_path().display()
+                );
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn handle_transactions(
+    db: Option<&Path>,
+    command: TransactionsCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let engine = open_engine(db)?;
+    let storage = engine.storage();
+    match command {
+        TransactionsCommand::List {
+            limit,
+            host,
+            status,
+            decision,
+        } => {
+            let filter = securitai_storage::TransactionFilter {
+                host,
+                status,
+                decision,
+            };
+            let rows = storage.list_transactions(limit, &filter)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!(
+                    "{:<36}  {:<19}  {:<7}  {:<7}  {:<6}  {:<6}  {}",
+                    "TRANSACTION", "STARTED", "REQ", "RESP", "RISK", "STATUS", "DESTINATION"
+                );
+                for row in &rows {
+                    let started = chrono_like(row.started_at);
+                    println!(
+                        "{:<36}  {:<19}  {:<7}  {:<7}  {:>6.1}  {:<6}  {}:{}",
+                        row.transaction_id,
+                        started,
+                        row.request_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                        row.response_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                        row.request_risk.unwrap_or(0.0),
+                        row.status,
+                        row.host,
+                        row.port
+                    );
+                }
+                println!("{} transaction(s)", rows.len());
+            }
+            Ok(EXIT_OK)
+        }
+        TransactionsCommand::Show { id } => {
+            let transaction = storage
+                .transaction(&id)?
+                .ok_or_else(|| format!("no transaction '{id}'"))?;
+            let messages = storage.transaction_messages(&id)?;
+            let inferences = storage.transaction_inferences(&id)?;
+            let bodies: Vec<(String, String)> = ["request", "response"]
+                .iter()
+                .filter_map(|direction| {
+                    storage
+                        .load_transaction_body(&id, direction)
+                        .ok()
+                        .flatten()
+                        .map(|body| {
+                            let preview = String::from_utf8_lossy(&body[..body.len().min(2048)])
+                                .into_owned();
+                            (direction.to_string(), preview)
+                        })
+                })
+                .collect();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "transaction": transaction,
+                        "messages": messages,
+                        "inferences": inferences,
+                        "bodies": bodies.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "{}  {}:{}\n  {} / {}  status {}  latency {}ms",
+                    transaction.transaction_id,
+                    transaction.host,
+                    transaction.port,
+                    transaction.mode,
+                    transaction.tls_mode,
+                    transaction.status,
+                    transaction.latency_ms.unwrap_or(0)
+                );
+                println!(
+                    "  request  decision {}  risk {:.1}",
+                    transaction.request_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                    transaction.request_risk.unwrap_or(0.0)
+                );
+                println!(
+                    "  response decision {}  risk {:.1}",
+                    transaction.response_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                    transaction.response_risk.unwrap_or(0.0)
+                );
+                for message in &messages {
+                    println!(
+                        "  [{}] {}  body {} bytes sha256 {}",
+                        message.direction,
+                        message.head_line,
+                        message.body_size,
+                        message.body_sha256.as_deref().unwrap_or("-")
+                    );
+                }
+                for inference in &inferences {
+                    println!(
+                        "  model {:<28} {:<10} label {:<10} risk {:>5.1} ood {} applicable {} {}us{}",
+                        inference.model_id,
+                        inference.direction,
+                        inference.label.as_deref().unwrap_or("-"),
+                        inference.risk_score.unwrap_or(0.0),
+                        if inference.ood { "yes" } else { "no" },
+                        if inference.applicable { "yes" } else { "no" },
+                        inference.processing_us.unwrap_or(0),
+                        inference
+                            .error
+                            .as_ref()
+                            .map(|error| format!("  error: {error}"))
+                            .unwrap_or_default()
+                    );
+                }
+                for (direction, body) in &bodies {
+                    println!("  {direction} body:\n{body}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn handle_nexus(command: NexusCommand, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    let (bundle, verify) = match command {
+        NexusCommand::Status { bundle } => (bundle, false),
+        NexusCommand::Verify { bundle } => (bundle, true),
+    };
+    let dir = bundle
+        .or_else(|| EngineConfig::resolve_default().nexus_bundle)
+        .or_else(securitai_nexus::default_bundle_dir)
+        .ok_or_else(|| "no NEXUS bundle found; set SECURITAI_NEXUS_BUNDLE".to_string())?;
+    let runner = securitai_nexus::Runner::load(&dir).map_err(|error| error.to_string())?;
+    let mut report = securitai_nexus::availability_report(&runner);
+
+    if verify {
+        let mut runs = Vec::new();
+        for id in runner.model_ids() {
+            if !runner.is_available(&id) {
+                continue;
+            }
+            let Some(feeds) = neutral_feeds(&id) else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let result = runner.infer(&id, &feeds);
+            let elapsed = started.elapsed().as_micros() as u64;
+            runs.push(match result {
+                Ok(output) => serde_json::json!({
+                    "model_id": id,
+                    "ok": true,
+                    "label": output.label,
+                    "risk": output.positive_probability,
+                    "latency_us": output.elapsed_us,
+                }),
+                Err(error) => serde_json::json!({
+                    "model_id": id,
+                    "ok": false,
+                    "error": error.to_string(),
+                    "latency_us": elapsed,
+                }),
+            });
+        }
+        report["runs"] = serde_json::Value::Array(runs);
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(EXIT_OK);
+    }
+
+    println!("bundle: {}", dir.display());
+    println!(
+        "{} of {} models executable, {} unavailable",
+        report["executable"], report["bundle"]["models"], report["unavailable"]
+    );
+    for model in report["models"].as_array().cloned().unwrap_or_default() {
+        println!(
+            "  {:<28} {:<18} {:<9} {}{}",
+            model["model_id"].as_str().unwrap_or("?"),
+            model["role"].as_str().unwrap_or("-"),
+            if model["available"].as_bool().unwrap_or(false) {
+                "available"
+            } else {
+                "unavailable"
+            },
+            model["max_recommendation"].as_str().unwrap_or("-"),
+            model["unavailable_reason"]
+                .as_str()
+                .map(|reason| format!("  ({reason})"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(runs) = report["runs"].as_array() {
+        println!("inference runs:");
+        for run in runs {
+            println!(
+                "  {:<28} {}",
+                run["model_id"].as_str().unwrap_or("?"),
+                if run["ok"].as_bool().unwrap_or(false) {
+                    format!(
+                        "label {}  positive {:.3}  {}us",
+                        run["label"].as_str().unwrap_or("-"),
+                        run["risk"].as_f64().unwrap_or(0.0),
+                        run["latency_us"].as_u64().unwrap_or(0)
+                    )
+                } else {
+                    format!("failed: {}", run["error"].as_str().unwrap_or("unknown"))
+                }
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// A neutral, correctly shaped input for one model, used only to prove it runs.
+fn neutral_feeds(model_id: &str) -> Option<securitai_nexus::Feeds> {
+    let first = model_id.chars().next()?;
+    match first {
+        'A' => Some(securitai_nexus::Feeds::Features {
+            width: 97,
+            values: vec![0.0; 97],
+        }),
+        'B' => Some(securitai_nexus::Feeds::Sequence {
+            time: 16,
+            width: 12,
+            values: vec![0.0; 16 * 12],
+        }),
+        'C' => {
+            let width = if model_id.contains("unsw") { 26 } else { 24 };
+            Some(securitai_nexus::Feeds::Features {
+                width,
+                values: vec![0.0; width],
+            })
+        }
+        'D' => Some(securitai_nexus::Feeds::Tokens {
+            values: vec![0; 32],
+        }),
+        'E' => {
+            let width = if model_id.ends_with("hdfs") { 5 } else { 17 };
+            Some(securitai_nexus::Feeds::Graph {
+            x_width: width,
+            x: vec![0.0; width * 2],
+            src: vec![0, 0],
+            dst: vec![0, 1],
+            weight: vec![1.0, 1.0],
+            })
+        }
+        _ => None,
+    }
+}
+
+/// UTC timestamp without pulling in a date library.
+fn chrono_like(millis: i64) -> String {
+    let seconds = millis.div_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        time / 3600,
+        (time % 3600) / 60,
+        time % 60
+    )
+}
+
+/// Howard Hinnant's days-from-civil, inverted.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+async fn handle_net(
+    db: Option<&Path>,
+    command: NetCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        NetCommand::Dns {
+            listen,
+            upstream,
+            duration,
+        } => {
+            let engine = Arc::new(open_engine(db)?);
+            let handle = DnsProxy::spawn(engine, DnsProxyConfig::new(listen, upstream)).await?;
+            if !json {
+                println!(
+                    "dns proxy listening on {} -> {upstream}",
+                    handle.local_addr
+                );
+                println!("only clients configured to use this resolver are protected");
+            }
+            if duration == 0 {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(duration)).await;
+            }
+            let stats = handle.stats();
+            handle.shutdown().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "queries {}  forwarded {}  blocked {}  failed {}",
+                    stats.queries, stats.forwarded, stats.blocked, stats.failed
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        NetCommand::Connections { limit, scan } => {
+            let connections = collect_connections().map_err(|error| boxed_error(error.to_string()))?;
+            let engine = if scan { Some(open_engine(db)?) } else { None };
+            let mut rows = Vec::new();
+            for connection in connections.iter().take(limit) {
+                let decision = match &engine {
+                    Some(engine) => {
+                        let event = SecurityEvent::new(
+                            securitai_core::EventSource::Network,
+                            securitai_core::EventType::NetworkConnection,
+                        )
+                        .with_feature("protocol", connection.protocol.clone())
+                        .with_feature("local_address", connection.local_address.clone())
+                        .with_feature("local_port", connection.local_port as i64)
+                        .with_feature("remote_address", connection.remote_address.clone())
+                        .with_feature("remote_port", connection.remote_port as i64)
+                        .with_feature("state", connection.state.clone());
+                        let evaluated = engine.evaluate(&event)?;
+                        Some((
+                            evaluated.decision().as_str().to_string(),
+                            evaluated.assessment.risk_score,
+                        ))
+                    }
+                    None => None,
+                };
+                rows.push((connection.clone(), decision));
+            }
+            if json {
+                let payload: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|(connection, decision)| {
+                        serde_json::json!({
+                            "connection": connection,
+                            "decision": decision.as_ref().map(|(decision, _)| decision),
+                            "risk": decision.as_ref().map(|(_, risk)| risk),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if rows.is_empty() {
+                println!("no tcp connections visible");
+            } else {
+                for (connection, decision) in &rows {
+                    let suffix = match decision {
+                        Some((decision, risk)) => format!("  {decision} (risk {risk:.1})"),
+                        None => String::new(),
+                    };
+                    println!(
+                        "{}  {}:{} -> {}:{}  {}{}",
+                        connection.protocol,
+                        connection.local_address,
+                        connection.local_port,
+                        connection.remote_address,
+                        connection.remote_port,
+                        connection.state,
+                        suffix
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn handle_update(command: UpdateCommand, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    let public_key = securitai_update::active_update_public_key_hex();
+    match command {
+        UpdateCommand::Check { manifest } => {
+            let verified = securitai_update::verify_manifest_file(&manifest, &public_key)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&verified)?);
+            } else {
+                println!(
+                    "manifest ok  version {}  channel {}  published {}",
+                    verified.version,
+                    verified.channel,
+                    time::format_rfc3339_millis(verified.published_at)
+                );
+                for artifact in &verified.artifacts {
+                    println!(
+                        "  {:<24} {:<8} {}",
+                        artifact.target, artifact.version, artifact.sha256
+                    );
+                }
+                if securitai_update::uses_development_key() {
+                    println!(
+                        "warning: verified with the development key; set SECURITAI_UPDATE_PUBKEY for a release build"
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        UpdateCommand::Apply {
+            manifest,
+            artifact,
+            target,
+            current,
+        } => {
+            let verified = securitai_update::verify_manifest_file(&manifest, &public_key)?;
+            let entry = securitai_update::artifact_for(&verified, &target)?;
+            securitai_update::verify_staged_file(entry, &artifact)?;
+            let outcome = securitai_update::apply(&artifact, &current)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "applied": verified.version,
+                        "current": outcome.current.display().to_string(),
+                        "backup": outcome.backup.display().to_string(),
+                    })
+                );
+            } else {
+                println!(
+                    "applied {} to {} (previous binary kept at {})",
+                    verified.version,
+                    outcome.current.display(),
+                    outcome.backup.display()
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        UpdateCommand::Rollback { current } => {
+            let restored = securitai_update::rollback(&current)?;
+            if json {
+                println!("{}", serde_json::json!({ "restored": restored.display().to_string() }));
+            } else {
+                println!("restored previous binary at {}", restored.display());
+            }
+            Ok(EXIT_OK)
+        }
+        UpdateCommand::SignDev {
+            artifact,
+            version,
+            target,
+            out,
+            dev_key,
+        } => {
+            if !dev_key {
+                return Err(boxed_error(
+                    "refusing to sign with the development key; pass --dev-key to confirm this manifest is for testing only",
+                ));
+            }
+            let sha256 = securitai_core::hash::sha256_file(&artifact)?;
+            let size_bytes = std::fs::metadata(&artifact)?.len();
+            let manifest = securitai_update::UpdateManifest {
+                manifest_version: securitai_update::MANIFEST_VERSION,
+                version: version.clone(),
+                channel: "dev".to_string(),
+                published_at: time::now_millis(),
+                notes: "development manifest".to_string(),
+                artifacts: vec![securitai_update::Artifact {
+                    target,
+                    version,
+                    sha256,
+                    file_name: artifact
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "seruritai".to_string()),
+                    size_bytes,
+                }],
+            };
+            let signed = securitai_update::UpdateSigner::development().sign(manifest);
+            std::fs::write(&out, serde_json::to_string_pretty(&signed)?)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "path": out.display().to_string(), "public_key": public_key })
+                );
+            } else {
+                println!("wrote development manifest to {}", out.display());
+                println!("warning: the development update key must never sign a real release");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+async fn handle_dashboard(
+    db: Option<&Path>,
+    command: DashboardCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        DashboardCommand::Run { listen, duration } => {
+            let engine = Arc::new(open_engine(db)?);
+            let token = load_or_create_token(&engine.config().data_dir)?;
+            let dashboard = Arc::new(Dashboard::new(
+                engine,
+                DashboardConfig::new(listen, token),
+            ));
+            let handle = dashboard.bind().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "url": handle.url(),
+                        "listen": handle.local_addr.to_string(),
+                    })
+                );
+            } else {
+                println!("dashboard (read-only, loopback only)");
+                println!("open {}", handle.url());
+                println!("the token is in the URL fragment; it is not sent to the server");
+                println!("no endpoint changes state, so there is no CSRF surface");
+            }
+            if duration == 0 {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(duration)).await;
+            }
+            let requests = handle.requests();
+            handle.shutdown().await;
+            if !json {
+                println!("served {requests} requests");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn parse_events(raw: &str) -> Result<Vec<SecurityEvent>, Box<dyn std::error::Error>> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let events = match value {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(serde_json::from_value::<SecurityEvent>)
+            .collect::<Result<Vec<_>, _>>()?,
+        serde_json::Value::Object(map) => match map.get("events") {
+            Some(serde_json::Value::Array(items)) => items
+                .clone()
+                .into_iter()
+                .map(serde_json::from_value::<SecurityEvent>)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => vec![serde_json::from_value(serde_json::Value::Object(map))?],
+        },
+        _ => return Err("event file must contain an object or an array of objects".into()),
+    };
+    if events.is_empty() {
+        return Err("event file contains no events".into());
+    }
+    Ok(events)
+}
+
+fn print_rule_test(
+    event: &SecurityEvent,
+    evaluation: &securitai_rules::RuleEvaluation,
+    json: bool,
+) -> u8 {
+    if json {
+        let payload = serde_json::json!({ "event": event, "evaluation": evaluation });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!("event        {} ({})", event.summary(), event.event_id);
+        println!("inspected    {} rule(s)", evaluation.inspected_rules);
+        if evaluation.is_empty() {
+            println!("result       no rule matched");
+        } else {
+            println!("result       {} rule(s) matched", evaluation.matches.len());
+            for matched in &evaluation.matches {
+                println!(
+                    "  {:<32} risk {:<3} {} ({} condition(s))",
+                    matched.rule_id,
+                    matched.risk_score,
+                    matched.action.as_str(),
+                    matched.matched_conditions
+                );
+                for trace in matched.traces.iter().filter(|trace| trace.matched) {
+                    println!("      {}", trace.detail);
+                }
+            }
+        }
+    }
+    EXIT_OK
+}
+
+fn print_status(status: &StatusSnapshot, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(status)?);
+        return Ok(());
+    }
+    println!("Seruritai Security {}", status.version);
+    println!(
+        "{:<20}{} ({})",
+        "mode", status.enforcement, status.enforcement_note
+    );
+    println!(
+        "{:<20}{} (schema v{})",
+        "database", status.database_path, status.schema_version
+    );
+    println!("{:<20}{}", "tier", status.tier);
+    println!(
+        "{:<20}{} total / {} enabled",
+        "rules", status.rules_total, status.rules_enabled
+    );
+    println!(
+        "{:<20}{} v{}",
+        "policy", status.policy_id, status.policy_version
+    );
+    println!("{:<20}{}", "analysis", status.analysis_sources.join("+"));
+    println!("{:<20}{}", "ai provider", status.ai);
+    println!(
+        "{:<20}{} stored / {} processed this session",
+        "events", status.storage.events, status.metrics.processed
+    );
+    println!(
+        "{:<20}{} block, {} hold, {} allow ({} analysis failures)",
+        "detections",
+        status.storage.blocked,
+        status.storage.held,
+        status.storage.allowed,
+        status.storage.analysis_failures
+    );
+    println!(
+        "{:<20}{}/{} (dropped {}, duplicates {})",
+        "queue",
+        status.metrics.queue_depth,
+        status.metrics.queue_capacity,
+        status.metrics.dropped,
+        status.metrics.duplicates
+    );
+    println!(
+        "{:<20}avg {:.2}ms, p95 {:.2}ms",
+        "latency", status.metrics.avg_processing_ms, status.metrics.p95_processing_ms
+    );
+    println!(
+        "{:<20}{}",
+        "uptime",
+        time::format_duration_millis(status.uptime_ms)
+    );
+    if let Some(device) = &status.device {
+        println!(
+            "{:<20}{} ({})",
+            "device", device.device_id, device.hostname
+        );
+    }
+    println!(
+        "\nsession decisions: {} evaluated, {} block, {} hold, {} allow",
+        status.evaluated, status.blocked, status.held, status.allowed
+    );
+    if !status.unavailable_capabilities.is_empty() {
+        println!("\nnot implemented in this build:");
+        for item in &status.unavailable_capabilities {
+            println!("  - {item}");
+        }
+    }
+    Ok(())
+}
+
+fn print_evaluation(
+    result: &securitai_runtime::EvaluatedEvent,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(result)?);
+        return Ok(());
+    }
+    println!("event        {} ({})", result.event.summary(), result.event.event_id);
+    if let Some(path) = result.event.feature_str("path") {
+        println!("{:<12}{}", "path", path);
+    }
+    if let Some(sha256) = result.event.feature_str("sha256") {
+        println!("{:<12}{}", "sha256", sha256);
+    }
+    println!(
+        "{:<12}{} (risk {:.1}, confidence {:.2}, uncertainty {:.2})",
+        "decision",
+        result.decision().as_str(),
+        result.assessment.risk_score,
+        result.assessment.confidence,
+        result.assessment.uncertainty
+    );
+    println!("{:<12}{}", "analysis", result.assessment.analysis_source);
+    if result.outcome.matched_rule_ids.is_empty() {
+        println!("{:<12}{}", "matched", "none");
+    } else {
+        println!("{:<12}{}", "matched", result.outcome.matched_rule_ids.join(", "));
+    }
+    println!("{:<12}{}", "reason", result.outcome.reason);
+    if result.outcome.analysis_failure {
+        println!("{:<12}analysis failed for this event type", "WARNING");
+    }
+    println!("note         observe mode — decision recorded, nothing blocked");
+    Ok(())
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn not_implemented(
+    command: &str,
+    phase: u8,
+    why: &str,
+    _limit: usize,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "command": command,
+                "status": "not_implemented",
+                "phase": phase,
+                "detail": why,
+            })
+        );
+    } else {
+        println!("{command}: NOT IMPLEMENTED");
+        println!("  {why}");
+        println!("  scheduled for Phase {phase}");
+    }
+    Ok(EXIT_NOT_IMPLEMENTED)
+}

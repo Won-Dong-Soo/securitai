@@ -1,0 +1,208 @@
+//! The shared observe-only agent loop.
+
+use crate::process::{PlatformAgent, ProcessDiff, ProcessInfo};
+use securitai_adapter_file::{FileEventSource, WatchFilter};
+use securitai_core::{EventSource, EventType, SecurityEvent, Subject};
+use securitai_runtime::{EvaluatedEvent, SecurityEngine, PolicyDecision};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    /// Directories to watch. Empty means the platform default roots.
+    pub watch_paths: Vec<PathBuf>,
+    pub process_poll: Duration,
+    pub duration: Option<Duration>,
+    /// 0 means unlimited.
+    pub max_events: usize,
+    pub observe_processes: bool,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            watch_paths: Vec::new(),
+            process_poll: Duration::from_secs(2),
+            duration: None,
+            max_events: 0,
+            observe_processes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct AgentSummary {
+    pub file_events: u64,
+    pub process_events: u64,
+    pub blocked: u64,
+    pub held: u64,
+    pub allowed: u64,
+    pub duplicates: u64,
+    pub rejected: u64,
+    pub watcher_error: Option<String>,
+    pub process_error: Option<String>,
+    pub stopped_by: String,
+}
+
+/// Runs the agent until the duration/max-event limit is reached.
+///
+/// Every observation goes through the real pipeline (validation, de-duplication,
+/// priority queue, rules, risk, policy, SQLite). No OS action is taken for any
+/// decision.
+pub async fn run_agent<A, F>(
+    engine: Arc<SecurityEngine>,
+    agent: A,
+    options: AgentOptions,
+    mut on_result: F,
+) -> AgentSummary
+where
+    A: PlatformAgent,
+    F: FnMut(&EvaluatedEvent),
+{
+    let mut summary = AgentSummary::default();
+    let started = Instant::now();
+
+    let watch_paths = if options.watch_paths.is_empty() {
+        agent.watch_roots()
+    } else {
+        options.watch_paths.clone()
+    };
+    let filter = WatchFilter::default_for(&engine.config().data_dir);
+    let mut source = match FileEventSource::start(&watch_paths, filter) {
+        Ok(source) => Some(source),
+        Err(error) => {
+            summary.watcher_error = Some(error.to_string());
+            None
+        }
+    };
+
+    let mut diff = ProcessDiff::new();
+    let mut next_poll = Instant::now();
+    let mut processed_total = 0u64;
+
+    loop {
+        if let Some(duration) = options.duration {
+            if started.elapsed() >= duration {
+                summary.stopped_by = "duration".to_string();
+                break;
+            }
+        }
+        if options.max_events > 0 && processed_total >= options.max_events as u64 {
+            summary.stopped_by = "max_events".to_string();
+            break;
+        }
+        if source.is_none() && !options.observe_processes {
+            summary.stopped_by = "nothing_to_observe".to_string();
+            break;
+        }
+
+        let mut batch: Vec<SecurityEvent> = Vec::new();
+        if let Some(source) = source.as_mut() {
+            while let Some(event) = source.try_recv() {
+                batch.push(event);
+            }
+        }
+
+        if batch.is_empty() {
+            let poll_wait = next_poll.saturating_duration_since(Instant::now());
+            match source.as_mut() {
+                Some(source) => {
+                    tokio::select! {
+                        maybe = source.recv() => {
+                            if let Some(event) = maybe {
+                                batch.push(event);
+                            }
+                        }
+                        _ = tokio::time::sleep(poll_wait) => {}
+                    }
+                }
+                None => tokio::time::sleep(poll_wait).await,
+            }
+        }
+
+        if options.observe_processes && Instant::now() >= next_poll {
+            next_poll = Instant::now() + options.process_poll;
+            match agent.collect_processes() {
+                Ok(current) => {
+                    // Ignore our own PID and the snapshot tool itself: polling
+                    // `ps` creates short-lived children that would otherwise
+                    // show up as a permanent stream of self-made events.
+                    let current: Vec<ProcessInfo> = current
+                        .into_iter()
+                        .filter(|process| {
+                            process.pid != std::process::id()
+                                && !is_snapshot_tool(&process.command)
+                        })
+                        .collect();
+                    for process in diff.diff(&current) {
+                        batch.push(process_event(&process));
+                    }
+                }
+                Err(error) => summary.process_error = Some(error.to_string()),
+            }
+        }
+
+        for event in batch {
+            match event.event_type {
+                EventType::ProcessCreated | EventType::ProcessExecution => {
+                    summary.process_events += 1
+                }
+                _ => summary.file_events += 1,
+            }
+
+            let outcome = engine.ingest(event).await;
+            if !outcome.accepted() {
+                if matches!(outcome, securitai_event::IngestOutcome::Duplicate { .. }) {
+                    summary.duplicates += 1;
+                } else {
+                    summary.rejected += 1;
+                }
+                continue;
+            }
+
+            let mut blocked = 0u64;
+            let mut held = 0u64;
+            let mut allowed = 0u64;
+            let processed = engine
+                .process_pending_with(1, |result| {
+                    match result.decision() {
+                        PolicyDecision::Block => blocked += 1,
+                        PolicyDecision::Hold => held += 1,
+                        PolicyDecision::Allow | PolicyDecision::AllowAndLog => allowed += 1,
+                    }
+                    on_result(result);
+                })
+                .await;
+            summary.blocked += blocked;
+            summary.held += held;
+            summary.allowed += allowed;
+            processed_total += processed.processed;
+        }
+    }
+
+    if summary.stopped_by.is_empty() {
+        summary.stopped_by = "stopped".to_string();
+    }
+    summary
+}
+
+/// True when the command is the process-table snapshot tool (`ps`).
+fn is_snapshot_tool(command: &str) -> bool {
+    command.rsplit('/').next() == Some("ps")
+}
+
+fn process_event(process: &ProcessInfo) -> SecurityEvent {
+    let mut event = SecurityEvent::new(EventSource::Endpoint, EventType::ProcessCreated)
+        .with_subject(Subject {
+            process_id: Some(process.pid),
+            parent_process_id: Some(process.parent_pid),
+            user: None,
+            executable: Some(process.command.clone()),
+        })
+        .with_feature("mode", "process_poll");
+    if process.command.starts_with('/') {
+        event = event.with_feature("path", process.command.clone());
+    }
+    event
+}

@@ -1,0 +1,18 @@
+[package]
+name = "securitai-nexus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Offline ONNX inference for the five trained NEXUS models (A-E)"
+
+[dependencies]
+securitai-core.workspace = true
+securitai-risk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tract-onnx = "0.21"
+goblin = "0.9"
+prost = "0.11"

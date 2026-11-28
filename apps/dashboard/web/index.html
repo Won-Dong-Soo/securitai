@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Seruritai Security — Dashboard</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1015;
+        --panel: #131b23;
+        --line: #223041;
+        --text: #dfe8f1;
+        --muted: #8fa3b8;
+        --accent: #4ea3ff;
+        --block: #ff5c72;
+        --hold: #ffb454;
+        --allow: #56d38a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      header {
+        padding: 24px 32px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: 0.02em; }
+      .banner { margin: 0; color: var(--muted); font-size: 13px; }
+      .banner.error { color: var(--block); }
+      main { padding: 20px 32px 48px; display: grid; gap: 24px; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+      .card dt { color: var(--muted); font-size: 12px; margin: 0 0 6px; }
+      .card dd { margin: 0; font-size: 22px; font-variant-numeric: tabular-nums; }
+      section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 10px; }
+      table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { color: var(--muted); font-weight: 500; }
+      td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+      .decision-block { color: var(--block); }
+      .decision-hold { color: var(--hold); }
+      .decision-allow, .decision-allow_and_log { color: var(--allow); }
+      pre { margin: 0; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: auto; font-size: 12px; }
+      .empty { color: var(--muted); font-size: 13px; }
+      footer { padding: 0 32px 32px; color: var(--muted); font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Seruritai Security</h1>
+      <p id="banner" class="banner">관찰 모드 · 모든 결정은 기록되지만 운영체제에서 차단되지는 않습니다</p>
+    </header>
+    <main>
+      <dl class="cards" id="cards">
+        <div class="card"><dt>등급</dt><dd id="card-tier">—</dd></div>
+        <div class="card"><dt>차단</dt><dd id="card-blocked">—</dd></div>
+        <div class="card"><dt>보류</dt><dd id="card-held">—</dd></div>
+        <div class="card"><dt>허용</dt><dd id="card-allowed">—</dd></div>
+        <div class="card"><dt>규칙</dt><dd id="card-rules">—</dd></div>
+        <div class="card"><dt>인시던트</dt><dd id="card-incidents">—</dd></div>
+      </dl>
+
+      <section>
+        <h2>최근 탐지</h2>
+        <table>
+          <thead>
+            <tr><th>시각</th><th>결정</th><th>위험도</th><th>신뢰도</th><th>사유</th></tr>
+          </thead>
+          <tbody id="detections"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>인시던트</h2>
+        <table>
+          <thead>
+            <tr><th>제목</th><th>심각도</th><th>상태</th><th>이벤트</th><th>마지막</th></tr>
+          </thead>
+          <tbody id="incidents"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>격리된 파일</h2>
+        <table>
+          <thead>
+            <tr><th>시각</th><th>원본 경로</th><th>SHA-256</th><th>복원</th></tr>
+          </thead>
+          <tbody id="quarantine"><tr><td colspan="4" class="empty">불러오는 중…</td></tr></tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>진단</h2>
+        <pre id="diagnostics">불러오는 중…</pre>
+      </section>
+    </main>
+    <footer>
+      로컬 전용 화면입니다. 데이터는 이 기기의 SQLite 데이터베이스에서만 읽습니다.
+    </footer>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

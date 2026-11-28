@@ -1,0 +1,20 @@
+[
+  {
+    "id": "local.block.ransom-note",
+    "name": "Ransomware note extension",
+    "version": 1,
+    "description": "Example local rule: a file created or modified with a ransomware-style extension.",
+    "enabled": true,
+    "priority": 90,
+    "event_types": ["file_created", "file_modified"],
+    "match_mode": "any",
+    "conditions": [
+      { "field": "features.path", "op": "ends_with", "value": ".ransom" },
+      { "field": "features.path", "op": "ends_with", "value": ".locked" }
+    ],
+    "risk_score": 92,
+    "severity": "critical",
+    "action": "block",
+    "metadata": { "source": "example", "license": "Proprietary" }
+  }
+]

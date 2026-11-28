@@ -1,0 +1,232 @@
+//! Row types returned by the storage layer.
+
+use securitai_core::{EventId, Evidence, SecurityEvent};
+use securitai_policy::PolicyDecision;
+use securitai_risk::{AnalysisStatus, RiskAssessment};
+use serde::{Deserialize, Serialize};
+
+/// A stored event plus persistence metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    pub event: SecurityEvent,
+    pub ingested_at: i64,
+}
+
+/// What the engine wants persisted for one evaluated event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectionRecord {
+    pub detection_id: String,
+    pub event_id: EventId,
+    pub decided_at: i64,
+    pub decision: PolicyDecision,
+    pub assessment: RiskAssessment,
+    pub matched_rule_ids: Vec<String>,
+    pub reason: String,
+    pub analysis_failure: bool,
+}
+
+/// A detection as read back from the database.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredDetection {
+    pub detection_id: String,
+    pub event_id: String,
+    pub decided_at: i64,
+    pub decision: PolicyDecision,
+    pub risk_score: f32,
+    pub confidence: f32,
+    pub uncertainty: f32,
+    pub analysis_source: String,
+    pub analysis_status: AnalysisStatus,
+    pub matched_rule_ids: Vec<String>,
+    pub evidence: Vec<Evidence>,
+    pub reason: String,
+    pub analysis_failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IncidentRecord {
+    pub incident_id: String,
+    pub title: String,
+    pub severity: String,
+    pub status: String,
+    pub context_id: Option<String>,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub event_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuarantinedFileRecord {
+    pub quarantine_id: String,
+    pub original_path: String,
+    pub stored_path: String,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub reason: Option<String>,
+    pub quarantined_at: i64,
+    pub restored_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LicenseCacheEntry {
+    pub license_id: String,
+    pub user_id: Option<String>,
+    pub tier: String,
+    pub status: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub offline_grace_ends_at: Option<i64>,
+    /// Cached signed payload, verified on every start.
+    pub payload_json: Option<String>,
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub hostname: String,
+    pub platform: String,
+    pub arch: String,
+    pub app_version: String,
+    pub registered_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRegistryEntry {
+    pub model_id: String,
+    pub name: String,
+    pub version: String,
+    pub status: String,
+    pub integrity: Option<String>,
+    pub path: Option<String>,
+    pub installed_at: i64,
+}
+
+/// A web transaction: one request and the response it produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransactionRecord {
+    pub transaction_id: String,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    pub client_addr: String,
+    /// `forward` or `reverse`.
+    pub mode: String,
+    /// `plain`, `tunnel` (CONNECT without decryption) or `mitm`.
+    pub tls_mode: String,
+    pub host: String,
+    pub port: u16,
+    /// open | completed | request_blocked | response_blocked | tunneled | error
+    pub status: String,
+    pub request_decision: Option<PolicyDecision>,
+    pub response_decision: Option<PolicyDecision>,
+    pub request_risk: Option<f32>,
+    pub response_risk: Option<f32>,
+    pub latency_ms: Option<i64>,
+    pub error: Option<String>,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+}
+
+impl TransactionRecord {
+    pub fn new(
+        transaction_id: impl Into<String>,
+        client_addr: impl Into<String>,
+        mode: &str,
+        tls_mode: &str,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Self {
+        Self {
+            transaction_id: transaction_id.into(),
+            started_at: securitai_core::time::now_millis(),
+            completed_at: None,
+            client_addr: client_addr.into(),
+            mode: mode.to_string(),
+            tls_mode: tls_mode.to_string(),
+            host: host.into(),
+            port,
+            status: "open".to_string(),
+            request_decision: None,
+            response_decision: None,
+            request_risk: None,
+            response_risk: None,
+            latency_ms: None,
+            error: None,
+            bytes_in: 0,
+            bytes_out: 0,
+        }
+    }
+}
+
+/// A transaction as read back from the database.
+pub type TransactionSummary = TransactionRecord;
+
+/// Filter for `transactions list` / the dashboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransactionFilter {
+    pub host: Option<String>,
+    pub status: Option<String>,
+    pub decision: Option<String>,
+}
+
+/// One HTTP message (request or response) inside a transaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HttpMessageRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    pub transaction_id: String,
+    pub direction: String,
+    /// `GET /path HTTP/1.1` or `200 OK`.
+    pub head_line: String,
+    pub method: Option<String>,
+    pub status: Option<i64>,
+    pub target: Option<String>,
+    /// Already redacted before it reaches this type.
+    pub headers: Vec<(String, String)>,
+    pub body_sha256: Option<String>,
+    pub body_size: i64,
+    pub body_truncated: bool,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub captured_at: i64,
+}
+
+/// One model's contribution to a transaction direction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInferenceRecord {
+    pub inference_id: String,
+    pub transaction_id: String,
+    pub direction: String,
+    pub model_id: String,
+    pub model_version: Option<String>,
+    pub label: Option<String>,
+    pub risk_score: Option<f32>,
+    pub confidence: Option<f32>,
+    /// True when the input was outside the model's training distribution.
+    pub ood: bool,
+    /// False when the model does not apply to this direction at all.
+    pub applicable: bool,
+    pub processing_us: Option<u64>,
+    pub error: Option<String>,
+    pub detail: Option<serde_json::Value>,
+}
+
+/// Aggregated counters used by `status` / `diagnostics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StorageStats {
+    pub events: usize,
+    pub detections: usize,
+    pub blocked: usize,
+    pub held: usize,
+    pub allowed: usize,
+    pub analysis_failures: usize,
+    pub rules: usize,
+    pub incidents: usize,
+    pub quarantined: usize,
+    pub audit_entries: usize,
+    pub license_cache_entries: usize,
+    pub model_registry_entries: usize,
+    pub transactions: usize,
+    pub stored_bodies: usize,
+}

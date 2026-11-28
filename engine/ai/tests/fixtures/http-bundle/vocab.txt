@@ -1,0 +1,144 @@
+10
+10 chrome
+36
+36 localhost
+44
+44 localhost
+45
+45 localhost
+46
+46 localhost
+537
+537 36
+68
+68 localhost
+78
+78 localhost
+8080
+8080 comentario
+8080 id
+8080 nombre
+8080 text
+8080 usuario
+admin
+admin or
+anadir
+anadir jsp
+buen
+buen producto
+buscar
+buscar jsp
+buscar or
+buscar union
+cantidad
+carrito
+carrito jsp
+cat
+cat etc
+chrome
+chrome 44
+chrome 45
+chrome 46
+comentar
+comentar jsp
+comentario
+comentario buen
+curl
+curl 68
+descargar
+descargar jsp
+entrar
+entrar jsp
+etc
+etc passwd
+file
+file etc
+firefox
+firefox 78
+from
+from users
+html
+id
+id cat
+id mozilla
+id union
+imagenes
+imagenes logo
+jsp
+jsp buscar
+jsp curl
+jsp file
+jsp id
+jsp mozilla
+jsp sqlmap
+juan
+juan cantidad
+linux
+linux chrome
+linux firefox
+localhost
+localhost 8080
+logo
+logo png
+macintosh
+macintosh chrome
+macintosh safari
+mozilla
+mozilla macintosh
+mozilla windows
+mozilla x11
+nombre
+nombre juan
+nt
+nt 10
+nt chrome
+null
+null null
+null sqlmap
+or
+or sqlmap
+pagar
+pagar jsp
+passwd
+passwd curl
+password
+password from
+perfil
+perfil jsp
+png
+png mozilla
+producto
+publico
+publico anadir
+publico buscar
+publico carrito
+publico comentar
+publico descargar
+publico entrar
+publico pagar
+publico perfil
+safari
+safari 537
+select
+select null
+select password
+sqlmap
+sqlmap stable
+stable
+stable localhost
+text
+text html
+tienda1
+tienda1 etc
+tienda1 imagenes
+tienda1 publico
+union
+union select
+users
+users sqlmap
+usuario
+usuario admin
+windows
+windows nt
+x11
+x11 linux

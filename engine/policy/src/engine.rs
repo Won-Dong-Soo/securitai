@@ -1,0 +1,427 @@
+//! The decision function itself.
+
+use crate::decision::PolicyDecision;
+use crate::entitlement::Entitlement;
+use crate::model::{default_failure_decision, Policy, PolicyThresholds};
+use securitai_core::{EventType, SecurityEvent};
+use securitai_risk::{AnalysisStatus, RiskAssessment};
+use serde::Serialize;
+
+/// Everything the caller needs to explain, log and audit one decision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PolicyOutcome {
+    pub decision: PolicyDecision,
+    pub reason: String,
+    /// True when the decision came from the analysis-failure fallback.
+    pub analysis_failure: bool,
+    /// True when a Premium advanced override was actually applied.
+    pub advanced_applied: bool,
+    /// True when advanced overrides existed but the entitlement denied them.
+    pub advanced_ignored: bool,
+    pub thresholds: PolicyThresholds,
+    pub matched_rule_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PolicyEngine;
+
+impl PolicyEngine {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn decide(
+        &self,
+        policy: &Policy,
+        entitlement: &dyn Entitlement,
+        event: &SecurityEvent,
+        assessment: &RiskAssessment,
+        matched_rule_ids: Vec<String>,
+    ) -> PolicyOutcome {
+        let advanced = policy.advanced.as_ref();
+        let advanced_applied = advanced.is_some() && entitlement.allows_advanced_policy();
+        let advanced_ignored = advanced.is_some() && !advanced_applied;
+
+        let thresholds = if advanced_applied {
+            advanced
+                .and_then(|advanced| advanced.thresholds.clone())
+                .unwrap_or_else(|| policy.thresholds.clone())
+        } else {
+            policy.thresholds.clone()
+        };
+
+        let advanced_override = if advanced_applied {
+            advanced.and_then(|advanced| {
+                advanced
+                    .overrides
+                    .iter()
+                    .find(|entry| entry.event_type == event.event_type)
+            })
+        } else {
+            None
+        };
+        let basic_override = policy.failure_policy_for(event.event_type);
+
+        // Web traffic is decided per direction: a permitted request says
+        // nothing about whether its response is safe to deliver.
+        let direction = if event.event_type.is_http_response() {
+            Some(&policy.http.response)
+        } else if matches!(
+            event.event_type,
+            EventType::HttpRequest | EventType::ApiRequest
+        ) {
+            Some(&policy.http.request)
+        } else {
+            None
+        };
+
+        let failure_decision = advanced_override
+            .and_then(|entry| entry.on_analysis_failure)
+            .or_else(|| direction.and_then(|entry| entry.on_analysis_failure))
+            .or_else(|| basic_override.and_then(|entry| entry.on_analysis_failure))
+            .unwrap_or_else(|| default_failure_decision(event.event_type));
+
+        let direction_cap = direction.and_then(|entry| entry.max_decision);
+        let max_decision = match (advanced_applied, advanced_override) {
+            (true, Some(entry)) => entry.max_decision.or(direction_cap),
+            _ => direction_cap,
+        };
+
+        let mut outcome = PolicyOutcome {
+            decision: PolicyDecision::Allow,
+            reason: String::new(),
+            analysis_failure: false,
+            advanced_applied,
+            advanced_ignored,
+            thresholds: thresholds.clone(),
+            matched_rule_ids,
+        };
+
+        if assessment.status == AnalysisStatus::Failed {
+            outcome.decision = failure_decision;
+            if let Some(cap) = max_decision {
+                outcome.decision = outcome.decision.capped_at(cap);
+            }
+            outcome.analysis_failure = true;
+            outcome.reason = format!(
+                "analysis unavailable (source: {}, status: {}); fallback policy for {} is {}",
+                assessment.analysis_source,
+                assessment.status.as_str(),
+                event.event_type,
+                outcome.decision.as_str()
+            );
+            return outcome;
+        }
+
+        let risk = assessment.risk_score;
+        let confidence = assessment.confidence;
+
+        // Confidence gates the *action*, never invents risk. A zero-risk event
+        // from a weak channel is logged, not held: holding every benign remote
+        // observation would make the default policy unusable, and a genuinely
+        // broken analyser is already surfaced as `AnalysisStatus::Failed`.
+        let (mut decision, reason) = if risk > thresholds.hold_max {
+            if confidence >= thresholds.min_confidence_block {
+                (
+                    PolicyDecision::Block,
+                    format!(
+                        "risk {risk:.1} above the block threshold {:.1} with sufficient confidence {confidence:.2}",
+                        thresholds.hold_max
+                    ),
+                )
+            } else {
+                (
+                    PolicyDecision::Hold,
+                    format!(
+                        "risk {risk:.1} is above the block threshold {:.1} but confidence {confidence:.2} is below {:.2}",
+                        thresholds.hold_max, thresholds.min_confidence_block
+                    ),
+                )
+            }
+        } else if risk > thresholds.log_max {
+            let limited = if confidence < thresholds.min_confidence_allow {
+                "; additional inspection needed because confidence is low"
+            } else {
+                ""
+            };
+            (
+                PolicyDecision::Hold,
+                format!(
+                    "risk {risk:.1} in the review band ({:.1}, {:.1}]; confidence {confidence:.2}{limited}",
+                    thresholds.log_max, thresholds.hold_max
+                ),
+            )
+        } else if risk > thresholds.allow_max {
+            (
+                PolicyDecision::AllowAndLog,
+                format!(
+                    "risk {risk:.1} in the low-risk band ({:.1}, {:.1}]",
+                    thresholds.allow_max, thresholds.log_max
+                ),
+            )
+        } else if confidence >= thresholds.min_confidence_allow {
+            (
+                PolicyDecision::Allow,
+                format!(
+                    "risk {risk:.1} at or below the allow threshold {:.1}",
+                    thresholds.allow_max
+                ),
+            )
+        } else {
+            (
+                PolicyDecision::AllowAndLog,
+                format!(
+                    "risk {risk:.1} is below the allow threshold {:.1} but confidence {confidence:.2} is below {:.2}: logged for review",
+                    thresholds.allow_max, thresholds.min_confidence_allow
+                ),
+            )
+        };
+
+        // A partially failed analysis is not allowed to look as clean as a
+        // complete one: keep at least a log entry.
+        if assessment.status == AnalysisStatus::Partial {
+            let upgraded = decision.at_least(PolicyDecision::AllowAndLog);
+            if upgraded != decision {
+                decision = upgraded;
+            }
+        }
+
+        if let Some(cap) = max_decision {
+            decision = decision.capped_at(cap);
+        }
+
+        outcome.decision = decision;
+        outcome.reason = reason;
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entitlement::StaticEntitlement;
+    use crate::model::{AdvancedPolicy, EventTypePolicy};
+    use securitai_core::{EventSource, EventType, Evidence, Recommendation, SecurityEvent};
+    use securitai_risk::AnalyzerContribution;
+
+    fn event(event_type: EventType) -> SecurityEvent {
+        let mut event = SecurityEvent::new(EventSource::Endpoint, event_type);
+        if event_type.is_http() {
+            event = event
+                .with_feature("method", "GET")
+                .with_feature("url", "https://example.test/item");
+        }
+        if event_type.is_file() {
+            event = event.with_feature("path", "/tmp/report.pdf");
+        }
+        if event_type.is_process() {
+            event = event.with_feature("path", "/tmp/installer.sh");
+        }
+        event
+    }
+
+    fn assessment(risk: f32, confidence: f32) -> RiskAssessment {
+        RiskAssessment {
+            risk_score: risk,
+            confidence,
+            uncertainty: 1.0 - confidence,
+            evidence: vec![Evidence::new("rule:test", "test evidence", risk / 100.0)],
+            recommended_action: if risk > 80.0 {
+                Recommendation::Block
+            } else {
+                Recommendation::Allow
+            },
+            analysis_source: "rules".to_string(),
+            status: AnalysisStatus::Complete,
+            contributions: vec![AnalyzerContribution {
+                analyzer: "rules".to_string(),
+                risk_score: risk,
+                confidence,
+                weight: 1.0,
+                status: AnalysisStatus::Complete,
+                error: None,
+                detail: None,
+            }],
+        }
+    }
+
+    fn decide(event_type: EventType, risk: f32, confidence: f32) -> PolicyOutcome {
+        let policy = Policy::free_default();
+        PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(event_type),
+            &assessment(risk, confidence),
+            vec!["rule.test".to_string()],
+        )
+    }
+
+    #[test]
+    fn normal_event_is_allowed() {
+        let outcome = decide(EventType::FileCreated, 0.0, 0.7);
+        assert_eq!(outcome.decision, PolicyDecision::Allow);
+        assert!(!outcome.analysis_failure);
+    }
+
+    #[test]
+    fn low_risk_is_allowed_and_logged() {
+        let outcome = decide(EventType::FileCreated, 30.0, 0.75);
+        assert_eq!(outcome.decision, PolicyDecision::AllowAndLog);
+    }
+
+    #[test]
+    fn mid_risk_is_held_for_review() {
+        let outcome = decide(EventType::ProcessExecution, 60.0, 0.8);
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+    }
+
+    #[test]
+    fn strong_evidence_is_blocked() {
+        let outcome = decide(EventType::HttpRequest, 88.0, 0.85);
+        assert_eq!(outcome.decision, PolicyDecision::Block);
+        assert_eq!(outcome.matched_rule_ids, vec!["rule.test".to_string()]);
+    }
+
+    #[test]
+    fn high_risk_without_confidence_is_only_held() {
+        let outcome = decide(EventType::HttpRequest, 95.0, 0.55);
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(outcome.reason.contains("confidence"), "{}", outcome.reason);
+    }
+
+    #[test]
+    fn very_low_confidence_with_zero_risk_is_logged_not_held() {
+        let outcome = decide(EventType::FileCreated, 0.0, 0.2);
+        assert_eq!(outcome.decision, PolicyDecision::AllowAndLog);
+        assert!(outcome.reason.contains("confidence"), "{}", outcome.reason);
+    }
+
+    #[test]
+    fn low_confidence_in_the_review_band_is_held() {
+        let outcome = decide(EventType::FileCreated, 60.0, 0.2);
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(outcome.reason.contains("additional inspection"), "{}", outcome.reason);
+    }
+
+    #[test]
+    fn analysis_failure_uses_the_event_type_fallback() {
+        let policy = Policy::free_default();
+        let mut failed = assessment(0.0, 0.0);
+        failed.status = AnalysisStatus::Failed;
+        failed.analysis_source = "none".to_string();
+
+        let process = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::ProcessExecution),
+            &failed,
+            vec![],
+        );
+        assert_eq!(process.decision, PolicyDecision::Hold);
+        assert!(process.analysis_failure);
+
+        let dns = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::DnsQuery),
+            &failed,
+            vec![],
+        );
+        assert_eq!(dns.decision, PolicyDecision::AllowAndLog);
+        assert_ne!(dns.decision, PolicyDecision::Block);
+    }
+
+    #[test]
+    fn partial_analysis_is_at_least_logged() {
+        let mut partial = assessment(0.0, 0.7);
+        partial.status = AnalysisStatus::Partial;
+        let policy = Policy::free_default();
+        let outcome = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::FileCreated),
+            &partial,
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::AllowAndLog);
+    }
+
+    #[test]
+    fn advanced_policy_is_ignored_for_free_users() {
+        let mut policy = Policy::free_default();
+        policy.advanced = Some(AdvancedPolicy {
+            thresholds: Some(PolicyThresholds {
+                allow_max: 95.0,
+            log_max: 96.0,
+                hold_max: 97.0,
+                ..PolicyThresholds::default()
+            }),
+            overrides: vec![EventTypePolicy {
+                event_type: EventType::HttpRequest,
+                on_analysis_failure: Some(PolicyDecision::Allow),
+                max_decision: Some(PolicyDecision::Allow),
+            }],
+        });
+        policy.validate().unwrap();
+
+        let outcome = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &assessment(88.0, 0.85),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Block);
+        assert!(outcome.advanced_ignored);
+        assert!(!outcome.advanced_applied);
+    }
+
+    #[test]
+    fn advanced_policy_applies_for_premium_users() {
+        let mut policy = Policy::free_default();
+        policy.advanced = Some(AdvancedPolicy {
+            thresholds: Some(PolicyThresholds {
+                allow_max: 95.0,
+                log_max: 96.0,
+                hold_max: 97.0,
+                ..PolicyThresholds::default()
+            }),
+            overrides: vec![],
+        });
+        policy.validate().unwrap();
+
+        let outcome = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::premium(),
+            &event(EventType::HttpRequest),
+            &assessment(88.0, 0.85),
+            vec![],
+        );
+        // Relaxed thresholds (allow_max 95) keep a risk-88 request at allow.
+        assert_eq!(outcome.decision, PolicyDecision::Allow);
+        assert!(outcome.advanced_applied);
+    }
+
+    #[test]
+    fn advanced_override_can_cap_the_decision() {
+        let mut policy = Policy::free_default();
+        policy.advanced = Some(AdvancedPolicy {
+            thresholds: None,
+            overrides: vec![EventTypePolicy {
+                event_type: EventType::HttpRequest,
+                on_analysis_failure: None,
+                max_decision: Some(PolicyDecision::AllowAndLog),
+            }],
+        });
+        policy.validate().unwrap();
+
+        let outcome = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::premium(),
+            &event(EventType::HttpRequest),
+            &assessment(95.0, 0.9),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::AllowAndLog);
+    }
+}

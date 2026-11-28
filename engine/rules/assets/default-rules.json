@@ -1,0 +1,541 @@
+[
+  {
+    "id": "sec.test.known-bad-sha256",
+    "name": "Test-only malicious hash signature (EICAR)",
+    "version": 1,
+    "description": "Matches the SHA-256 of the EICAR anti-malware test file. This is a safe test signature, not a production malware feed.",
+    "enabled": true,
+    "priority": 100,
+    "event_types": [
+      "process_execution",
+      "process_created",
+      "file_created",
+      "file_modified"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.sha256",
+        "op": "in",
+        "value": [
+          "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2c2b3f4b7d00bd1a1e"
+        ],
+        "description": "SHA-256 of the EICAR test file"
+      }
+    ],
+    "risk_score": 95,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.exec.tmp-directory",
+    "name": "Execution from a temporary directory",
+    "version": 1,
+    "description": "Process image located under /tmp, /private/tmp or the macOS per-user temporary directory.",
+    "enabled": true,
+    "priority": 40,
+    "event_types": [
+      "process_execution",
+      "process_created"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "starts_with",
+        "value": "/tmp/"
+      },
+      {
+        "field": "features.path",
+        "op": "starts_with",
+        "value": "/private/tmp/"
+      },
+      {
+        "field": "features.path",
+        "op": "starts_with",
+        "value": "/var/folders/"
+      }
+    ],
+    "risk_score": 65,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.exec.osascript-shell",
+    "name": "AppleScript shell invocation",
+    "version": 1,
+    "enabled": true,
+    "priority": 45,
+    "event_types": [
+      "process_execution",
+      "process_created"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "subject.executable",
+        "op": "ends_with",
+        "value": "/osascript"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "-e"
+      }
+    ],
+    "risk_score": 48,
+    "severity": "medium",
+    "action": "monitor",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.file.double-extension",
+    "name": "Double file extension",
+    "version": 1,
+    "enabled": true,
+    "priority": 60,
+    "event_types": [
+      "file_created",
+      "file_modified"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "ends_with",
+        "value": ".pdf.sh"
+      },
+      {
+        "field": "features.path",
+        "op": "ends_with",
+        "value": ".jpg.sh"
+      },
+      {
+        "field": "features.path",
+        "op": "ends_with",
+        "value": ".docm.scpt"
+      },
+      {
+        "field": "features.path",
+        "op": "ends_with",
+        "value": ".txt.command"
+      },
+      {
+        "field": "features.path",
+        "op": "ends_with",
+        "value": ".pdf.app"
+      }
+    ],
+    "risk_score": 82,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.file.launch-agent-persistence",
+    "name": "LaunchAgent persistence",
+    "version": 1,
+    "enabled": true,
+    "priority": 50,
+    "event_types": [
+      "file_created",
+      "file_modified"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/LaunchAgents/"
+      },
+      {
+        "field": "features.path",
+        "op": "ends_with",
+        "value": ".plist"
+      }
+    ],
+    "risk_score": 55,
+    "severity": "medium",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.file.ssh-key-material",
+    "name": "SSH key material modification",
+    "version": 1,
+    "enabled": true,
+    "priority": 55,
+    "event_types": [
+      "file_created",
+      "file_modified",
+      "file_deleted"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.ssh/id_"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.ssh/authorized_keys"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.ssh/known_hosts"
+      }
+    ],
+    "risk_score": 72,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.file.protected-user-data",
+    "name": "Protected user data access",
+    "version": 1,
+    "enabled": true,
+    "priority": 65,
+    "event_types": [
+      "file_created",
+      "file_modified",
+      "file_deleted"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/Messages/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/Safari/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/Keychains/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/Mail/"
+      }
+    ],
+    "risk_score": 74,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.sqli",
+    "name": "SQL injection pattern",
+    "version": 1,
+    "enabled": true,
+    "priority": 80,
+    "event_types": [
+      "http_request",
+      "api_request",
+      "http_response"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "union select"
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "' or '1'='1"
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "information_schema"
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "sleep("
+      },
+      {
+        "field": "features.body",
+        "op": "contains",
+        "value": "union all select"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.xss",
+    "name": "Cross-site scripting pattern",
+    "version": 1,
+    "enabled": true,
+    "priority": 75,
+    "event_types": [
+      "http_request",
+      "api_request",
+      "http_response"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "<script"
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "javascript:"
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "onerror="
+      },
+      {
+        "field": "features.body",
+        "op": "contains",
+        "value": "<svg onload"
+      }
+    ],
+    "risk_score": 82,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.command-injection",
+    "name": "Command injection pattern",
+    "version": 1,
+    "enabled": true,
+    "priority": 78,
+    "event_types": [
+      "http_request",
+      "api_request",
+      "http_response"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": ";curl "
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "|sh"
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "$("
+      },
+      {
+        "field": "features.query",
+        "op": "contains",
+        "value": "`id`"
+      },
+      {
+        "field": "features.body",
+        "op": "contains",
+        "value": "/bin/bash -c"
+      }
+    ],
+    "risk_score": 82,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.sensitive-path",
+    "name": "Request to a sensitive administrative path",
+    "version": 1,
+    "enabled": true,
+    "priority": 45,
+    "event_types": [
+      "http_request",
+      "api_request",
+      "http_response"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.env"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/wp-admin"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/etc/passwd"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.git/"
+      }
+    ],
+    "risk_score": 58,
+    "severity": "medium",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.net.suspicious-dns",
+    "name": "Suspicious DNS query",
+    "version": 1,
+    "enabled": true,
+    "priority": 40,
+    "event_types": [
+      "dns_query"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.query",
+        "op": "ends_with",
+        "value": ".onion"
+      },
+      {
+        "field": "features.query",
+        "op": "ends_with",
+        "value": ".top"
+      },
+      {
+        "field": "features.query",
+        "op": "ends_with",
+        "value": ".click"
+      },
+      {
+        "field": "features.query_len",
+        "op": "greater_or_equal",
+        "value": 60
+      }
+    ],
+    "risk_score": 60,
+    "severity": "medium",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.net.suspicious-port",
+    "name": "Established connection to a known backdoor port",
+    "version": 1,
+    "enabled": true,
+    "priority": 50,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.remote_port",
+        "op": "in",
+        "value": [
+          1337,
+          4444,
+          6667,
+          31337
+        ]
+      },
+      {
+        "field": "features.state",
+        "op": "equals",
+        "value": "established"
+      }
+    ],
+    "risk_score": 68,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.behavior.process-spawn-burst",
+    "name": "Rapid process spawn burst",
+    "version": 1,
+    "enabled": true,
+    "priority": 45,
+    "event_types": [
+      "system_behavior"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.behavior",
+        "op": "equals",
+        "value": "process_spawn_burst"
+      },
+      {
+        "field": "features.count",
+        "op": "greater_or_equal",
+        "value": 20
+      }
+    ],
+    "risk_score": 62,
+    "severity": "medium",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  }
+]

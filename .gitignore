@@ -1,0 +1,13 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.corrupt-*
+/export.json
+.DS_Store
+
+# local model artifacts (not source)
+/models/*.joblib
+/.venv-models/
+/models/export/
+__pycache__/

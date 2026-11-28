@@ -1,0 +1,51 @@
+//! Seruritai Security — engine composition root.
+//!
+//! This crate is the only place that wires the event, rule, risk, policy and
+//! storage modules together. Everything below it stays independently testable,
+//! and every platform agent (macOS now, Windows/Linux later) drives this same
+//! [`SecurityEngine`] instead of reimplementing the pipeline.
+//!
+//! Phase 1 scope note: decisions are **recorded, not enforced**. There is no
+//! OS hook here, so `EnforcementMode::Enforce` is refused at bootstrap rather
+//! than pretending to block anything.
+
+pub mod engine;
+pub mod status;
+pub mod transaction;
+
+pub use engine::{
+    EvaluatedEvent, IngestSummary, SecurityEngine, DEFAULT_POLICY_ID, VERSION,
+};
+pub use securitai_core::EngineConfig;
+pub use status::{Diagnostics, PlatformInfo, StatusSnapshot};
+pub use transaction::{Direction, DirectionOutcome, ProxyMode, TlsMode, TransactionMeta};
+
+pub use securitai_policy::{
+    Entitlement, FreeEntitlement, PolicyDecision, PolicyOutcome, StaticEntitlement,
+};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Storage(#[from] securitai_storage::StorageError),
+    #[error(transparent)]
+    Rules(#[from] securitai_rules::RuleError),
+    #[error(transparent)]
+    RuleLoad(#[from] securitai_rules::RuleLoadError),
+    #[error(transparent)]
+    Policy(#[from] securitai_policy::PolicyError),
+    #[error("invalid event: {0}")]
+    InvalidEvent(#[from] securitai_core::EventValidationError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(
+        "enforcement mode '{0}' is not implemented in this phase; the engine only runs in observe mode"
+    )]
+    EnforcementUnavailable(String),
+    #[error("path '{0}' is not a regular file")]
+    NotAFile(String),
+    #[error("entitlement denied: {0}")]
+    EntitlementDenied(String),
+}

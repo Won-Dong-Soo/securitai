@@ -1,0 +1,32 @@
+[package]
+name = "securitai-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seruritai"
+path = "src/main.rs"
+
+[dependencies]
+securitai-core.workspace = true
+securitai-ai.workspace = true
+securitai-policy.workspace = true
+securitai-rules.workspace = true
+securitai-storage.workspace = true
+securitai-enforcement.workspace = true
+securitai-runtime.workspace = true
+securitai-nexus.workspace = true
+securitai-agent-platform.workspace = true
+securitai-agent-macos.workspace = true
+securitai-agent-linux.workspace = true
+securitai-agent-windows.workspace = true
+securitai-adapter-network.workspace = true
+securitai-proxy.workspace = true
+securitai-update.workspace = true
+securitai-licensing.workspace = true
+securitai-dashboard.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

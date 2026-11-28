@@ -1,0 +1,18 @@
+[package]
+name = "securitai-adapter-network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+securitai-core.workspace = true
+securitai-policy.workspace = true
+securitai-runtime.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+securitai-rules.workspace = true
+serde_json.workspace = true
