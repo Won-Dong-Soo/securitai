@@ -1,0 +1,223 @@
+{
+  "schema": 1,
+  "generated_at": "2026-11-20T08:19:57.391037+00:00",
+  "sklearn_version": "1.9.1",
+  "model_version": "nexus-baseline-1.0",
+  "trained_at": "2026-11-17T15:30:22.648094+00:00",
+  "source": {
+    "static_classifier": {
+      "bytes": 4678882657,
+      "sha256": "26e8bdd9e64b78431ffe3bcf2d533eb8cf33b109033485b8f3341e7eebc7c644"
+    },
+    "network_anomaly_detector": {
+      "bytes": 1716444
+    }
+  },
+  "text": {
+    "status": "served",
+    "columns": [
+      "request_http_request",
+      "request_user_agent",
+      "request_referer",
+      "request_host",
+      "request_origin",
+      "request_cookie",
+      "request_content_type",
+      "request_accept",
+      "request_accept_language",
+      "request_accept_encoding",
+      "request_connection",
+      "request_body",
+      "response_http_status_message"
+    ],
+    "ngram_range": [
+      1,
+      2
+    ],
+    "lowercase": true,
+    "sublinear_tf": true,
+    "norm": "l2",
+    "token_pattern": "(?u)\\b\\w\\w+\\b",
+    "terms": 20000,
+    "vocab": {
+      "file": "vocab.txt",
+      "sha256": "a32bb9730a1764305372149fe6e3f5754722726cf615faaba82e104263493146",
+      "bytes": 289990
+    },
+    "idf": {
+      "file": "idf.f64",
+      "sha256": "d9445f54a617bedce3c9546ba42094e94e0f36dcb0e8803719c5386fba586e9b",
+      "bytes": 160000
+    }
+  },
+  "numeric": {
+    "columns": [
+      "src_port",
+      "dst_port",
+      "request_do_not_track",
+      "response_http_status_code",
+      "response_content_length"
+    ],
+    "medians": [
+      55757.0,
+      80.0,
+      1.0,
+      301.0,
+      21080.0
+    ],
+    "indicator_columns": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "scale": [
+      5332.014687871144,
+      1.0,
+      1.0,
+      100.60541030886485,
+      20195.53587738262,
+      0.001659769898142096,
+      0.001659769898142096,
+      0.02859229175002156,
+      0.001659769898142096,
+      0.05919621447355395
+    ],
+    "center": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "with_mean": false,
+    "n_features": 10
+  },
+  "categorical": {
+    "columns": [
+      "timestamp",
+      "src_ip",
+      "dst_ip",
+      "request_http_method",
+      "request_http_protocol",
+      "response_http_protocol"
+    ],
+    "fill": [
+      "17/Jul/2020:20:06:10 +0200",
+      "172.26.0.1",
+      "172.26.0.4",
+      "GET",
+      "HTTP/1.1",
+      "HTTP/1.1"
+    ],
+    "offsets": [
+      0,
+      184107,
+      184108,
+      184109,
+      184126,
+      184128
+    ],
+    "n_features": 184130,
+    "handle_unknown": "ignore",
+    "file": {
+      "file": "categories.json",
+      "sha256": "664e279ac15f8e197ab309c59cff15145e3115a44fc027c1282edd677d791079",
+      "bytes": 5523589
+    }
+  },
+  "classifier": {
+    "status": "served",
+    "kind": "one_vs_rest_logistic_regression",
+    "classes": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13
+    ],
+    "labels": [
+      "000 - Normal",
+      "272 - Protocol Manipulation",
+      "242 - Code Injection",
+      "88 - OS Command Injection",
+      "126 - Path Traversal",
+      "66 - SQL Injection",
+      "16 - Dictionary-based Password Attack",
+      "310 - Scanning for Vulnerable Software",
+      "153 - Input Data Manipulation",
+      "248 - Command Injection",
+      "274 - HTTP Verb Tampering",
+      "194 - Fake the Source of Data",
+      "34 - HTTP Response Splitting",
+      "33 - HTTP Request Smuggling"
+    ],
+    "n_features": 204140,
+    "coef": {
+      "file": "coef.f64",
+      "sha256": "ba256ceb4f51533a84118e715bc8a85304ccde2a4d9a93fbfb7792769e7dae7d",
+      "bytes": 22863680
+    },
+    "intercept": {
+      "file": "intercept.f64",
+      "sha256": "84eeb89819e1b04d2d9423de44488170bb00cea5043420d7f1da8b693669630a",
+      "bytes": 112
+    },
+    "label_type": "multilabel-indicator",
+    "probability_normalization": "none"
+  },
+  "network_anomaly_detector": {
+    "status": "not_served",
+    "reason": "src_ip_code/dst_ip_code/request_host_code are training-time integer encodings that were not shipped with the model, so the 9-feature input cannot be reproduced faithfully",
+    "feature_columns": [
+      "src_port",
+      "dst_port",
+      "response_http_status_code",
+      "response_content_length",
+      "src_ip_code",
+      "dst_ip_code",
+      "request_host_code",
+      "request_length",
+      "body_length"
+    ],
+    "n_estimators": 150,
+    "max_samples": 256,
+    "offset": -0.5
+  },
+  "behavior_feature_extractor": {
+    "status": "not_served",
+    "reason": "feature extractor only; no learned parameters and no downstream model",
+    "window_size": 10,
+    "step": 1,
+    "feature_columns": [
+      "event_count",
+      "unique_destination_count",
+      "request_frequency",
+      "status_code_distribution",
+      "event_interval_mean",
+      "event_interval_std"
+    ]
+  },
+  "scoring": {
+    "reliability": 0.65,
+    "note": "risk = 100 * (1 - P(normal)); model reliability caps a model-only score below the block threshold so AI never blocks on its own"
+  },
+  "parity": {
+    "file": "parity.json"
+  }
+}
