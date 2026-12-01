@@ -119,6 +119,56 @@ async fn blocks_malicious_request_before_it_reaches_upstream() {
 }
 
 #[tokio::test]
+async fn rules_block_login_attacks_with_ai_disabled() {
+    let workspace = TestWorkspace::new("gateway-rules-only");
+    let mut config = workspace.config();
+    config.no_ai = true;
+    let engine = Arc::new(SecurityEngine::bootstrap(config).unwrap());
+    assert!(!engine.ai_active(), "AI must be off for this regression");
+
+    let upstream = upstream(OK_RESPONSE.to_vec()).await;
+    let (addr, _proxy) = start(
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+        engine.clone(),
+    )
+    .await;
+
+    let cases: [(&str, &str, &str); 3] = [
+        (
+            "/login",
+            "application/x-www-form-urlencoded",
+            "username=admin&password=%27+OR+%271%27%3D%271",
+        ),
+        (
+            "/api/auth/login",
+            "application/json",
+            r#"{"username":"admin' OR '1'='1","password":"x"}"#,
+        ),
+        (
+            "/api/auth/login",
+            "application/json",
+            r#"{"username":{"$ne":null},"password":{"$ne":null}}"#,
+        ),
+    ];
+    for (target, content_type, body) in cases {
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: example.test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let response = exchange(addr, request.as_bytes()).await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{target} {body} was not blocked without AI: {response}"
+        );
+    }
+    assert_eq!(
+        upstream.hits.load(Ordering::SeqCst),
+        0,
+        "a blocked login attack reached the upstream"
+    );
+}
+
+#[tokio::test]
 async fn forwards_benign_traffic_and_records_both_directions() {
     let (_workspace, engine) = engine();
     let upstream = upstream(OK_RESPONSE.to_vec()).await;

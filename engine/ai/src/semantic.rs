@@ -12,6 +12,13 @@
 //! decision boundary is calibrated on a held-out split and reported with the
 //! probability in the evidence.
 //!
+//! It judges form and query payloads only. JSON bodies and credential
+//! submissions are left to the deterministic rules: on structured JSON the
+//! n-gram learner picked up serialisation and schema (compact
+//! `{"key":"value"}`, `"password"` fields) rather than the payload, so
+//! ordinary JSON POSTs were blocked while the rules already cover the attack
+//! families that matter.
+//!
 //! There is no signature table in this path and no branch that says "if the
 //! query contains X". Every decision is the learned model's probability. Rules
 //! remain a deterministic guardrail for payload families where a probabilistic
@@ -234,10 +241,10 @@ impl RiskAnalyzer for SemanticHttpAnalyzer {
 
 /// Builds the document representation used during training.
 ///
-/// `features.semantic` is the payload-focused request text produced by the
-/// middleware: request line, body and a fully decoded copy, without the
-/// spoofable browser headers. Cookie values are payload input too, so they are
-/// appended separately.
+/// `features.semantic` is the payload-only text produced by the middleware:
+/// a query or form body plus decoded and base64 views, without method, path,
+/// headers or cookies. JSON bodies and credential submissions are absent, so
+/// the analyser abstains for them and the rules decide.
 pub fn request_document(event: &SecurityEvent) -> String {
     let semantic = event
         .feature("semantic")
@@ -250,7 +257,7 @@ pub fn request_document(event: &SecurityEvent) -> String {
     // model appended them and learned that any cookie-bearing short request
     // was an attack (p=1.0 for an unrelated JSESSIONID).  Explicit cookie
     // payloads are handled by the cookie rules; the semantic model stays on
-    // method/path/query/body so it generalises to new sessions.
+    // the query/body payload so it generalises to new sessions.
     semantic.chars().take(16 * 1024).collect()
 }
 
@@ -292,12 +299,12 @@ mod tests {
     }
 
     fn event(query: &str) -> SecurityEvent {
-        let raw_target = format!("GET /search?q={}", quote(query));
-        let decoded = format!("GET /search?q={query}");
-        let semantic = if raw_target == decoded {
-            raw_target
+        let raw_payload = format!("?q={}", quote(query));
+        let decoded = format!("?q={query}");
+        let semantic = if raw_payload == decoded {
+            format!("\n{raw_payload}")
         } else {
-            format!("{raw_target}\n[decoded]\n{decoded}")
+            format!("\n{raw_payload}\n[decoded]\n{decoded}")
         };
         SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
             .with_feature("method", "GET")
@@ -345,8 +352,35 @@ mod tests {
     #[test]
     fn request_document_rebuilds_the_trained_shape() {
         let document = request_document(&event("hello"));
-        assert!(document.starts_with("GET /search?q=hello"));
+        assert!(document.starts_with("\n?q=hello"));
         assert!(!document.contains("user-agent:"));
+        assert!(!document.contains("GET /search"));
+    }
+
+    #[test]
+    fn form_payloads_are_judged_by_their_content() {
+        let analyzer = SemanticHttpAnalyzer::from_embedded().unwrap();
+        let threshold = analyzer.model.threshold;
+        let body = |payload: &str| {
+            SecurityEvent::new(EventSource::Web, EventType::ApiRequest)
+                .with_feature("method", "POST")
+                .with_feature("path", "/api/items")
+                .with_feature("semantic", format!("\n{payload}"))
+        };
+        for benign in ["id=42&status=open&page=2", "author=alice&message=hello"] {
+            let (probability, _) = analyzer.score_event(&body(benign));
+            assert!(
+                probability < threshold,
+                "benign form '{benign}' scored {probability}"
+            );
+        }
+        for attack in ["id=1' OR '1'='1", "id=1; DROP TABLE users"] {
+            let (probability, _) = analyzer.score_event(&body(attack));
+            assert!(
+                probability >= threshold,
+                "attack form '{attack}' scored {probability}"
+            );
+        }
     }
 
     #[test]

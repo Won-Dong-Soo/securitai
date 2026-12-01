@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -40,15 +41,46 @@ MIN_DOCUMENT_FREQUENCY = 3
 MAX_ANALYSIS_CHARS = 16 * 1024
 
 
+def is_json_body(body: str) -> bool:
+    """True when the body is a complete JSON object or array.
+
+    The semantic model is a character n-gram learner.  On structured JSON it
+    learned serialisation and schema rather than the payload: compact bodies,
+    `"password"` fields and common keys all became attack evidence, so ordinary
+    JSON POSTs were blocked.  JSON is therefore left to the deterministic
+    rules, which inspect the full request text.  Keep this in sync with the
+    middleware's `is_json_body`.
+    """
+    stripped = body.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return False
+    try:
+        json.loads(body)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def semantic_document(item: dict) -> str:
-    """Mirror of the middleware's `request_semantic` (payload only)."""
-    target = item.get("path") or "/"
-    if item.get("query"):
-        target += "?" + item["query"]
-    raw = f"{item.get('method') or 'GET'} {target}"
+    """Mirror of the middleware's `request_semantic` (payload only).
+
+    Method, path and headers stay out: including the endpoint let the model
+    learn that particular routes, rather than particular payloads, are attacks.
+    Credential submissions, JSON bodies and requests without a payload return
+    an empty document, matching the analyser's abstention.
+    """
+    if is_auth_submission(item):
+        return ""
     body = item.get("body") or ""
     if body:
-        raw += "\n" + body[:8192]
+        if is_json_body(body):
+            return ""
+        payload = body[:8192]
+    elif item.get("query"):
+        payload = "?" + item["query"]
+    else:
+        return ""
+    raw = "\n" + payload
     decoded = decode_layers(raw)
     document = raw
     if decoded != raw:
@@ -62,6 +94,86 @@ def semantic_document(item: dict) -> str:
     # learn that *any* cookie-bearing short request is an attack.  Explicit
     # cookie payloads (SQLi/XSS/traversal) are covered by the cookie rules.
     return document
+
+
+AUTH_PATH_WORDS = {
+    "auth",
+    "authenticate",
+    "authentication",
+    "authorize",
+    "authorization",
+    "credential",
+    "credentials",
+    "login",
+    "logout",
+    "magiclink",
+    "mfa",
+    "oauth",
+    "oidc",
+    "otp",
+    "passkey",
+    "passphrase",
+    "password",
+    "saml",
+    "session",
+    "sessions",
+    "signin",
+    "signout",
+    "sso",
+    "token",
+    "tokens",
+    "totp",
+    "webauthn",
+}
+CREDENTIAL_FIELDS = {
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "passphrase",
+    "mfa_code",
+    "mfacode",
+    "otp",
+    "otpcode",
+    "totp",
+    "client_secret",
+    "clientsecret",
+    "samlresponse",
+    "samlrequest",
+    "credentialid",
+    "authenticatordata",
+}
+
+
+def is_auth_submission(item: dict) -> bool:
+    """True when the request is a credential submission.
+
+    The semantic model is trained on attack payloads, not on credential
+    variants: it learned that common login JSON (`{"username":..,
+    "password":..}`) is an attack, so every SPA login was blocked.  Auth
+    submissions are therefore left to the deterministic rules, which still see
+    the full request text.  Keep this in sync with the middleware.
+    """
+    method = (item.get("method") or "GET").upper()
+    if method not in {"POST", "PUT", "PATCH"}:
+        return False
+    path = (item.get("path") or "").lower()
+    if any(word in AUTH_PATH_WORDS for word in re.split(r"[^a-z0-9]+", path)):
+        return True
+    # `_`/`-` inside a segment: /users/sign_in, /magic-link.
+    if any(re.sub(r"[^a-z0-9]", "", segment) in AUTH_PATH_WORDS for segment in path.split("/")):
+        return True
+    body = (item.get("body") or "")[:8192].lower()
+    if "grant_type=password" in body or 'grant_type":"password' in body:
+        return True
+    return any(
+        f'"{field}"' in body
+        or f"{field}=" in body
+        or f"{field}]" in body
+        or f"[{field}" in body
+        or f'name="{field}"' in body
+        for field in CREDENTIAL_FIELDS
+    )
 
 
 def header(item: dict, name: str) -> str:
@@ -435,6 +547,12 @@ def main() -> None:
 
     corpus = json.loads(Path(args.corpus).read_text(encoding="utf-8"))
     documents = {item["id"]: semantic_document(item) for item in corpus}
+    # Train only on documents the runtime analyser will actually score.  Auth
+    # submissions and path-only requests abstain, so including them here would
+    # calibrate on traffic the model never sees.
+    scorable = [item for item in corpus if documents[item["id"]]]
+    print(f"scorable {len(scorable)} of {len(corpus)} corpus documents")
+    corpus = scorable
     train = [item for item in corpus if item["split"] == "train"]
     heldout = [item for item in corpus if item["split"] == "heldout"]
     fit = [item for item in train if fold(item) != 0]

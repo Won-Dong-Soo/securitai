@@ -865,6 +865,102 @@ fn decode_analysis_layers(input: &str) -> String {
     current
 }
 
+/// Path words that identify an authentication flow.
+const AUTH_PATH_WORDS: &[&str] = &[
+    "auth",
+    "authenticate",
+    "authentication",
+    "authorize",
+    "authorization",
+    "credential",
+    "credentials",
+    "login",
+    "logout",
+    "magiclink",
+    "mfa",
+    "oauth",
+    "oidc",
+    "otp",
+    "passkey",
+    "passphrase",
+    "password",
+    "saml",
+    "session",
+    "sessions",
+    "signin",
+    "signout",
+    "sso",
+    "token",
+    "tokens",
+    "totp",
+    "webauthn",
+];
+
+/// Field names that only appear in credential submissions.
+const CREDENTIAL_FIELDS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "passphrase",
+    "mfa_code",
+    "mfacode",
+    "otp",
+    "otpcode",
+    "totp",
+    "client_secret",
+    "clientsecret",
+    "samlresponse",
+    "samlrequest",
+    "credentialid",
+    "authenticatordata",
+];
+
+/// True when the request carries credentials rather than a free-form payload.
+///
+/// The semantic model is trained on attack payloads, not on credential
+/// variants: it learned that ordinary login JSON such as
+/// `{"username":"alice","password":"..."}` is an attack, so every
+/// single-page-app login was blocked.  Credential submissions are therefore
+/// left to the deterministic rules, which still see the full request text in
+/// `analysis`.  Keep this in sync with `scripts/train_semantic_logistic.py`.
+fn is_auth_submission(request: &ParsedRequest) -> bool {
+    if !matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
+        return false;
+    }
+    let path = request.path().to_ascii_lowercase();
+    // Splitting on separators catches `/wp-login.php` and `/api/auth/login`;
+    // the second pass folds `_`/`-` inside a segment so `/users/sign_in` and
+    // `/magic-link` match too.  `authors` must not match `auth`.
+    if path
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|word| AUTH_PATH_WORDS.contains(&word))
+    {
+        return true;
+    }
+    if path.split('/').any(|segment| {
+        let normalized: String = segment
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .collect();
+        AUTH_PATH_WORDS.contains(&normalized.as_str())
+    }) {
+        return true;
+    }
+    let body = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
+    let lowered = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if lowered.contains("grant_type=password") || lowered.contains("grant_type\":\"password") {
+        return true;
+    }
+    CREDENTIAL_FIELDS.iter().any(|field| {
+        lowered.contains(&format!("\"{field}\""))
+            || lowered.contains(&format!("{field}="))
+            || lowered.contains(&format!("{field}]"))
+            || lowered.contains(&format!("[{field}"))
+            || lowered.contains(&format!("name=\"{field}\""))
+    })
+}
+
 /// Builds the canonical detection text for one request.
 ///
 /// `include_headers` is false for the semantic model: browser and scanner
@@ -949,9 +1045,75 @@ pub fn request_analysis(request: &ParsedRequest) -> String {
     request_text(request, true)
 }
 
-/// Payload-focused text for the semantic model (no spoofable headers).
+/// True when the body is a complete JSON object or array.
+///
+/// The semantic model is a character n-gram learner.  On structured JSON it
+/// learned serialisation and schema rather than the payload: compact bodies,
+/// `"password"` fields and common keys all became attack evidence, so ordinary
+/// JSON POSTs were blocked.  The deterministically covered attack families
+/// (SQLi, XSS, NoSQL, command injection, traversal, ...) are handled by the
+/// rules on the full request text, so JSON bodies are not sent to the model.
+fn is_json_body(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return false;
+    }
+    serde_json::from_str::<Value>(text).is_ok()
+}
+
+/// The payload the semantic model is allowed to judge.
+///
+/// Method, path and headers are deliberately absent: the model is a payload
+/// classifier, and including the endpoint let it learn that particular routes
+/// (rather than particular payloads) are attacks.
+fn semantic_payload(request: &ParsedRequest) -> Option<String> {
+    if !request.body.is_empty() {
+        let body = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
+        return Some(String::from_utf8_lossy(body).into_owned());
+    }
+    let (_, query) = request.target.split_once('?')?;
+    (!query.is_empty()).then(|| format!("?{query}"))
+}
+
+/// Builds the semantic document from a payload.
+///
+/// Mirrors `semantic_document` in `scripts/train_semantic_logistic.py`: the
+/// leading newline marks a payload for the analyser, and the decoded and
+/// base64 views expose evasions without adding any endpoint context.
+fn semantic_text(payload: &str) -> String {
+    let mut text = format!("\n{payload}");
+    let decoded = decode_analysis_layers(&text);
+    if decoded != text {
+        text.push_str("\n[decoded]\n");
+        text.push_str(&decoded);
+    }
+    if let Some(base64_text) = decode_base64_view(&decoded) {
+        text.push_str("\n[b64]\n");
+        text.push_str(&base64_text);
+    }
+    text.chars()
+        .take(MAX_ANALYSIS_TEXT)
+        .collect::<String>()
+        .replace('\0', "\\0")
+}
+
+/// Payload-focused text for the semantic model (no method, path or headers).
+///
+/// Credential submissions, JSON bodies and requests without a payload
+/// abstain.  The model has no benign training signal for credentials or JSON
+/// schema, and the deterministic rules still inspect the full request through
+/// `analysis`.
 pub fn request_semantic(request: &ParsedRequest) -> String {
-    request_text(request, false)
+    if is_auth_submission(request) || is_json_body(&request.body) {
+        return String::new();
+    }
+    semantic_payload(request)
+        .filter(|payload| !payload.is_empty())
+        .map(|payload| semantic_text(&payload))
+        .unwrap_or_default()
 }
 
 /// One-call inspection helper for in-process middleware use.
@@ -1129,6 +1291,57 @@ mod tests {
         let semantic = event.feature_str("semantic").unwrap();
         assert!(semantic.contains("\\0"));
         assert!(!semantic.contains('\0'));
+    }
+
+    #[test]
+    fn credentials_and_json_bodies_are_left_to_the_rules() {
+        fn request(head: &str, body: &str) -> ParsedRequest {
+            let mut request =
+                parse_head(head.as_bytes(), &HttpLimits::default(), "http", "a").unwrap();
+            request.body = body.as_bytes().to_vec();
+            request
+        }
+
+        let json_login = request(
+            "POST /api/auth/login HTTP/1.1\r\nHost: a",
+            r#"{"username":"admin","password":"admin123"}"#,
+        );
+        assert!(request_semantic(&json_login).is_empty());
+        assert!(request_analysis(&json_login).contains("admin123"));
+
+        // A credential field on a generic path is a login too.
+        let generic = request(
+            "POST /api/users HTTP/1.1\r\nHost: a",
+            r#"{"name":"alice","password":"admin123"}"#,
+        );
+        assert!(request_semantic(&generic).is_empty());
+
+        // Ordinary JSON is not a model input either: the n-gram learner read
+        // compact JSON as an attack, so all JSON bodies abstain.
+        let json_search = request(
+            "POST /api/search HTTP/1.1\r\nHost: a",
+            r#"{"query":"hello","page":2}"#,
+        );
+        assert!(request_semantic(&json_search).is_empty());
+        assert!(request_analysis(&json_search).contains("hello"));
+
+        let json_attack = request(
+            "POST /api/search HTTP/1.1\r\nHost: a",
+            r#"{"query":"admin' OR '1'='1"}"#,
+        );
+        assert!(request_semantic(&json_attack).is_empty());
+        assert!(request_analysis(&json_attack)
+            .to_lowercase()
+            .contains("' or '1'='1"));
+
+        // Non-JSON, non-credential payloads stay in the semantic document.
+        let form = request(
+            "POST /api/items HTTP/1.1\r\nHost: a",
+            "id=1%27+OR+%271%27%3D%271",
+        );
+        assert!(request_semantic(&form)
+            .to_lowercase()
+            .contains("' or '1'='1"));
     }
 
     #[test]

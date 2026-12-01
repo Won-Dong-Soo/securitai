@@ -2786,11 +2786,6 @@
       {
         "field": "features.path",
         "op": "contains",
-        "value": "/wp-login"
-      },
-      {
-        "field": "features.path",
-        "op": "contains",
         "value": "/phpmyadmin"
       },
       {

@@ -1,46 +1,22 @@
 {
  "model_version": "http-logistic-3.0",
  "trained_at": "2026-11-30T00:00:00Z",
- "threshold": 0.9093,
+ "threshold": 0.989,
  "calibration": {
-  "threshold": 0.9093,
-  "recall": 0.9642058165548099,
-  "false_positive_rate": 0.003426124197002141
+  "threshold": 0.989,
+  "recall": 0.9935567010309279,
+  "false_positive_rate": 0.0
  },
  "heldout": {
-  "threshold": 0.9093,
-  "attacks": 2476,
-  "detected": 2397,
-  "recall": 0.9681,
-  "normals": 4546,
-  "false_positives": 16,
-  "false_positive_rate": 0.0035,
-  "modern_false_positives": 3,
+  "threshold": 0.989,
+  "attacks": 730,
+  "detected": 721,
+  "recall": 0.9877,
+  "normals": 1405,
+  "false_positives": 0,
+  "false_positive_rate": 0.0,
+  "modern_false_positives": 0,
   "by_category": {
-   "benign_comment": {
-    "total": 75,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "benign_graphql": {
-    "total": 77,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "benign_login": {
-    "total": 79,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "benign_order": {
-    "total": 83,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "benign_redirect": {
     "total": 69,
     "detected": 0,
@@ -53,124 +29,64 @@
     "false_positives": 0,
     "recall": 0.0
    },
-   "benign_template": {
-    "total": 72,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "benign_token": {
-    "total": 73,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "benign_upload": {
     "total": 70,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
-   "benign_webhook": {
-    "total": 58,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "cmdi": {
-    "total": 109,
-    "detected": 103,
+    "total": 12,
+    "detected": 9,
     "false_positives": 0,
-    "recall": 0.945
+    "recall": 0.75
    },
    "crlf": {
-    "total": 88,
-    "detected": 88,
+    "total": 46,
+    "detected": 46,
     "false_positives": 0,
     "recall": 1.0
    },
    "deserialization": {
-    "total": 74,
-    "detected": 71,
+    "total": 6,
+    "detected": 2,
     "false_positives": 0,
-    "recall": 0.9595
-   },
-   "graphql_injection": {
-    "total": 66,
-    "detected": 66,
-    "false_positives": 0,
-    "recall": 1.0
+    "recall": 0.3333
    },
    "hard_cmdi": {
-    "total": 112,
-    "detected": 112,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "hard_host": {
-    "total": 58,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "hard_sqli": {
-    "total": 317,
-    "detected": 317,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "hard_ssrf": {
-    "total": 65,
-    "detected": 65,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "hard_ssti": {
-    "total": 83,
-    "detected": 83,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "host_header": {
-    "total": 68,
-    "detected": 68,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "hpp": {
     "total": 64,
     "detected": 64,
     "false_positives": 0,
     "recall": 1.0
    },
-   "json_injection": {
-    "total": 67,
-    "detected": 67,
+   "hard_sqli": {
+    "total": 164,
+    "detected": 164,
     "false_positives": 0,
     "recall": 1.0
    },
-   "jwt_tamper": {
-    "total": 49,
-    "detected": 40,
+   "hpp": {
+    "total": 38,
+    "detected": 38,
     "false_positives": 0,
-    "recall": 0.8163
+    "recall": 1.0
    },
    "ldap": {
-    "total": 76,
-    "detected": 76,
+    "total": 1,
+    "detected": 1,
     "false_positives": 0,
     "recall": 1.0
    },
    "log4shell": {
-    "total": 75,
-    "detected": 75,
+    "total": 7,
+    "detected": 7,
     "false_positives": 0,
     "recall": 1.0
    },
    "normal": {
-    "total": 73,
+    "total": 46,
     "detected": 0,
-    "false_positives": 3,
+    "false_positives": 0,
     "recall": 0.0
    },
    "normal_address": {
@@ -179,74 +95,14 @@
     "false_positives": 0,
     "recall": 0.0
    },
-   "normal_api_key": {
-    "total": 142,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_attachment": {
-    "total": 95,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_auth": {
-    "total": 105,
-    "detected": 0,
-    "false_positives": 12,
-    "recall": 0.0
-   },
-   "normal_create": {
-    "total": 126,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_delete": {
-    "total": 125,
-    "detected": 0,
-    "false_positives": 1,
-    "recall": 0.0
-   },
    "normal_download": {
     "total": 53,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
-   "normal_file_meta": {
-    "total": 185,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_filter": {
-    "total": 118,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "normal_import": {
-    "total": 134,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_jwt": {
-    "total": 155,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_login": {
-    "total": 219,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_mfa": {
-    "total": 62,
+    "total": 122,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
@@ -257,38 +113,14 @@
     "false_positives": 0,
     "recall": 0.0
    },
-   "normal_password_reset": {
-    "total": 61,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_patch": {
-    "total": 126,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "normal_query": {
     "total": 125,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
-   "normal_quote": {
-    "total": 77,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "normal_redirect": {
     "total": 128,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_refresh": {
-    "total": 131,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
@@ -305,53 +137,23 @@
     "false_positives": 0,
     "recall": 0.0
    },
-   "normal_short": {
-    "total": 128,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
    "normal_sql_filter": {
-    "total": 356,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_template": {
-    "total": 114,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_token": {
-    "total": 67,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_update": {
-    "total": 113,
+    "total": 115,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
    "normal_upload": {
-    "total": 117,
-    "detected": 0,
-    "false_positives": 0,
-    "recall": 0.0
-   },
-   "normal_webhook": {
-    "total": 186,
+    "total": 108,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
    "nosql": {
-    "total": 80,
-    "detected": 79,
+    "total": 4,
+    "detected": 4,
     "false_positives": 0,
-    "recall": 0.9875
+    "recall": 1.0
    },
    "open_redirect": {
     "total": 59,
@@ -365,24 +167,6 @@
     "false_positives": 0,
     "recall": 1.0
    },
-   "prototype_pollution": {
-    "total": 76,
-    "detected": 76,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "scanner": {
-    "total": 10,
-    "detected": 10,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "sensitive_path": {
-    "total": 56,
-    "detected": 56,
-    "false_positives": 0,
-    "recall": 1.0
-   },
    "shellshock": {
     "total": 2,
     "detected": 2,
@@ -390,40 +174,28 @@
     "recall": 1.0
    },
    "sqli": {
-    "total": 27,
-    "detected": 27,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "sqli_base64": {
-    "total": 81,
-    "detected": 81,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "sqli_json": {
-    "total": 79,
-    "detected": 79,
+    "total": 15,
+    "detected": 15,
     "false_positives": 0,
     "recall": 1.0
    },
    "ssrf": {
-    "total": 86,
-    "detected": 86,
+    "total": 17,
+    "detected": 17,
     "false_positives": 0,
     "recall": 1.0
    },
    "ssti": {
-    "total": 71,
-    "detected": 71,
+    "total": 3,
+    "detected": 3,
     "false_positives": 0,
     "recall": 1.0
    },
    "traversal": {
-    "total": 96,
-    "detected": 94,
+    "total": 17,
+    "detected": 17,
     "false_positives": 0,
-    "recall": 0.9792
+    "recall": 1.0
    },
    "unicode_evasion": {
     "total": 63,
@@ -433,9 +205,9 @@
    },
    "webshell": {
     "total": 9,
-    "detected": 9,
+    "detected": 7,
     "false_positives": 0,
-    "recall": 1.0
+    "recall": 0.7778
    },
    "webshell_upload": {
     "total": 69,
@@ -450,25 +222,19 @@
     "recall": 1.0
    },
    "xss": {
-    "total": 22,
-    "detected": 22,
-    "false_positives": 0,
-    "recall": 1.0
-   },
-   "xss_json": {
-    "total": 75,
-    "detected": 75,
+    "total": 13,
+    "detected": 13,
     "false_positives": 0,
     "recall": 1.0
    },
    "xxe": {
-    "total": 69,
-    "detected": 69,
+    "total": 46,
+    "detected": 46,
     "false_positives": 0,
     "recall": 1.0
    }
   }
  },
- "vocabulary": 73395,
- "epochs": 170
+ "vocabulary": 29236,
+ "epochs": 500
 }

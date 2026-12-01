@@ -2,9 +2,11 @@
 
 ## HTTP semantic 모델 (`ai-http-semantic`)
 
-`models/ai-http-semantic/model.json`은 2026-11-30에 학습한 **페이로드 전용 L2 로지스틱** 모델입니다. 2–5 character n-gram(29,588 weights), bias + L2 정규화, threshold 0.7951, positive risk 100/confidence 0.90입니다. 헤더를 제외한 method/path/query/body와 3중 디코딩 결과만 사용하며, 쿠키는 세션 ID 과적합을 막기 위해 제외합니다.
+`models/ai-http-semantic/model.json`은 2026-12-01에 학습한 **페이로드 전용 L2 로지스틱** 모델입니다. 2–5 character n-gram(29,236 weights), bias + L2 정규화, threshold 0.9890, positive risk 100/confidence 0.90입니다. 헤더·쿠키를 제외한 query/form payload와 디코딩 결과만 사용합니다. 쿠키는 세션 ID 과적합을, method/path는 엔드포인트 과적합을 막기 위해 제외합니다.
 
-held-out 2,078건(공격 1,079/정상 999)에서 **98.52% recall, 1.00% FP**를 기록했습니다. 실제 프록시에서 규칙과 결합하면 **99.35% (1,072/1,079), 1.20% FP** 입니다. 상세 수치와 재현 명령은 루트 `README.md`의 “공격 트래픽 탐지 성능”을 참조하세요. 이 모델은 `include_str!`로 바이너리에 포함되며 별도 다운로드가 필요 없습니다.
+**JSON 본문과 인증 제출은 모델에 넣지 않습니다.** 구조화 JSON에서는 n-gram 모델이 페이로드가 아니라 직렬화·스키마(압축 `{"key":"value"}`, `"password"` 필드)를 학습해 일반 JSON POST를 공격으로 막았습니다. 이 입력들은 결정론적 규칙이 전체 요청을 검사하며, 모델은 판단하지 않습니다(abstain).
+
+held-out 730건에서 **98.77% recall, 0.00% FP**를 기록했습니다. 학습에 쓰지 않은 독립 벤치마크 10,000건을 실제 프록시에서 규칙과 결합하면 **공격 6,956/7,000 = 99.37%, 정상 오탐 0/3,000 = 0.00%** 입니다. 상세 수치와 재현 명령은 루트 `README.md`의 “공격 트래픽 탐지 성능”을 참조하세요. 이 모델은 `include_str!`로 바이너리에 포함되며 별도 다운로드가 필요 없습니다.
 
 이 디렉터리의 joblib 파일은 사용자가 제공한 **임시 baseline** 모델입니다. Securitai는 이 파일을 직접 읽지 않습니다. `scripts/export_models.py`가 한 번 변환해 `models/export/`에 순수 Rust가 읽는 번들을 만들고, 추론은 `engine/ai`가 오프라인으로 수행합니다.
 

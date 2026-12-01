@@ -1576,6 +1576,53 @@ mod tests {
     }
 
     #[test]
+    fn credential_submissions_are_not_blocked_by_the_semantic_model() {
+        let dir = workspace();
+        // A broken external bundle keeps the embedded semantic model active,
+        // which is the AI path that used to block ordinary JSON logins.
+        let bundle = dir.join("empty-bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let mut config = EngineConfig::with_data_dir(&dir);
+        config.models_dir = Some(bundle);
+        let engine =
+            SecurityEngine::bootstrap_with_entitlement(config, Arc::new(PremiumEntitlement))
+                .unwrap();
+        assert!(engine.ai_active());
+
+        // The middleware abstains for credential and JSON bodies, so the model
+        // cannot block them; the rules keep inspecting the full body.
+        let event = SecurityEvent::new(EventSource::Web, EventType::ApiRequest)
+            .with_feature("method", "POST")
+            .with_feature("url", "https://example.test/api/auth/login")
+            .with_feature("path", "/api/auth/login")
+            .with_feature("semantic", "")
+            .with_feature("body", r#"{"username":"admin","password":"admin123"}"#);
+        let result = engine.evaluate(&event).unwrap();
+        assert_eq!(result.decision(), PolicyDecision::Allow);
+        assert!(!result
+            .outcome
+            .matched_rule_ids
+            .contains(&"sec.http.sqli".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wordpress_login_page_is_not_a_sensitive_path() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let event = http_event("q=hello")
+            .with_feature("url", "https://example.test/wp-login.php")
+            .with_feature("path", "/wp-login.php");
+        let result = engine.evaluate(&event).unwrap();
+        assert_eq!(result.decision(), PolicyDecision::Allow);
+        assert!(!result
+            .outcome
+            .matched_rule_ids
+            .contains(&"sec.http.sensitive-path".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ai_state_reports_disabled_locked_and_failed_bundles() {
         let dir = workspace();
 

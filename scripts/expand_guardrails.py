@@ -538,7 +538,6 @@ HTTP_RULES = [
             "/.git/config",
             "/.svn/",
             "/wp-admin",
-            "/wp-login",
             "/phpmyadmin",
             "/pma/",
             "/actuator",
