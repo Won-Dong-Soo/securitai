@@ -6,9 +6,9 @@
 //! | feature | written by | read by |
 //! |---|---|---|
 //! | `pe_features` (97 floats) | proxy, only when a body parses as a PE | A |
-//! | `flow_window` (≤16 observations) | proxy ring buffer per destination | B |
-//! | `flow_now` (one observation) | proxy | C |
-//! | `host_graph` (x/src/dst/weight) | proxy host window | E |
+//! | `flow_window` (≤16 observations) | proxy ring buffer per client IP and destination | B |
+//! | `flow_now` (one observation) | current proxy transaction | C |
+//! | `host_graph` (x/src/dst/weight) | client/destination-scoped host window | E |
 //!
 //! A model whose input is absent contributes **nothing** (`confidence 0`,
 //! `uncertainty 1`, and `applicable: false` in its detail) rather than a score

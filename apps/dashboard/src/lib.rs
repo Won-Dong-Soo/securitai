@@ -331,13 +331,36 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.split(']').next())
-        .unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    matches!(host, "127.0.0.1" | "localhost" | "::1") || host.starts_with("127.")
+    let authority = host.trim();
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !suffix.is_empty()
+            && (!suffix.starts_with(':') || suffix[1..].parse::<u16>().is_err())
+        {
+            return false;
+        }
+        return address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    }
+
+    if let Ok(address) = authority.parse::<std::net::IpAddr>() {
+        return address.is_loopback();
+    }
+
+    let (hostname, port) = match authority.rsplit_once(':') {
+        Some((hostname, port)) => (hostname, Some(port)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|port| port.parse::<u16>().is_err()) {
+        return false;
+    }
+    hostname.eq_ignore_ascii_case("localhost")
+        || hostname
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn origin_allowed(origin: &str) -> bool {
@@ -430,6 +453,36 @@ mod tests {
 
     fn token() -> String {
         "a".repeat(64)
+    }
+
+    #[test]
+    fn loopback_host_check_handles_ipv4_ipv6_and_optional_ports() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8788",
+            "localhost",
+            "localhost:8788",
+            "::1",
+            "[::1]:8788",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "127.attacker.example",
+            "127.0.0.1.attacker.example",
+            "[::1]:invalid",
+            "[::1]:8788:90",
+            "[::1]garbage",
+            "127.0.0.1:",
+            "127.0.0.1:invalid",
+            "127.0.0.1:65536",
+            "127.0.0.1:8788:90",
+            "192.168.1.1:8788",
+            "::1:8788",
+            "example.test:8788",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
     }
 
     #[tokio::test]

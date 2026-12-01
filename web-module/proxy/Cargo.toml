@@ -24,3 +24,4 @@ thiserror = "2"
 
 [dev-dependencies]
 securitai-tests = { path = "../../tests" }
+rusqlite.workspace = true

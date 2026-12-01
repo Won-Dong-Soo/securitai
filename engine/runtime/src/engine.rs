@@ -14,7 +14,7 @@ use securitai_policy::{Entitlement, Policy, PolicyDecision, PolicyEngine, Policy
 use securitai_ai::StaticModelAnalyzer;
 use securitai_nexus::{analyzers_for, Runner};
 use securitai_risk::{RiskAnalyzer, RiskAssessment, RiskEngine, RuleAnalyzer};
-use securitai_rules::{Rule, RuleEvaluation, RuleSet};
+use securitai_rules::{Condition, ConditionOp, MatchMode, Rule, RuleAction, RuleEvaluation, RuleSet};
 use securitai_storage::{DetectionRecord, Storage};
 use serde::Serialize;
 use std::path::Path;
@@ -204,6 +204,7 @@ impl SecurityEngine {
                 Some(&format!("{} built-in rules installed", defaults.len())),
             )?;
         }
+        migrate_legacy_sqli_rule(&storage)?;
 
         let rules = RuleSet::new(storage.list_rules()?)?;
         let rules_total = rules.len();
@@ -913,6 +914,100 @@ pub fn unavailable_capabilities() -> Vec<String> {
     ]
 }
 
+fn migrate_legacy_sqli_rule(storage: &Storage) -> Result<(), EngineError> {
+    let rules = storage.list_rules()?;
+    let Some(legacy) = rules.iter().find(|rule| is_legacy_sqli_rule(rule)) else {
+        return Ok(());
+    };
+
+    const BODY_RULE_ID: &str = "sec.http.sqli.body-union-select";
+    if let Some(existing) = rules.iter().find(|rule| rule.id == BODY_RULE_ID) {
+        if !is_sqli_body_rule(existing) {
+            return Ok(());
+        }
+    } else {
+        let mut body_rule = legacy.clone();
+        body_rule.id = BODY_RULE_ID.to_string();
+        body_rule.name = "SQL injection UNION SELECT from clause".to_string();
+        body_rule.version = 1;
+        body_rule.description = Some(
+            "A UNION ALL SELECT body signature is blocking only when it also contains a FROM clause."
+                .to_string(),
+        );
+        body_rule.match_mode = MatchMode::All;
+        body_rule.conditions = vec![
+            Condition::new(
+                "features.body",
+                ConditionOp::Contains,
+                serde_json::Value::String("union all select".to_string()),
+            ),
+            Condition::new(
+                "features.body",
+                ConditionOp::Contains,
+                serde_json::Value::String(" from ".to_string()),
+            ),
+        ];
+        body_rule.integrity = None;
+        storage.upsert_rule(&body_rule.with_integrity())?;
+    }
+
+    let mut base_rule = legacy.clone();
+    base_rule.version = 2;
+    base_rule.conditions.retain(|condition| {
+        !(condition.field == "features.body"
+            && condition.op == ConditionOp::Contains
+            && condition.value.as_str() == Some("union all select"))
+    });
+    base_rule.integrity = None;
+    storage.upsert_rule(&base_rule.with_integrity())?;
+    Ok(())
+}
+
+fn is_sqli_body_rule(rule: &Rule) -> bool {
+    rule.id == "sec.http.sqli.body-union-select"
+        && rule.metadata.source == "builtin:seruritai"
+        && rule.match_mode == MatchMode::All
+        && rule.action == RuleAction::Block
+        && rule.risk_score == 84
+        && rule.conditions.len() == 2
+        && [
+            ("features.body", "union all select"),
+            ("features.body", " from "),
+        ]
+        .iter()
+        .all(|(field, value)| {
+            rule.conditions.iter().any(|condition| {
+                condition.field == *field
+                    && condition.op == ConditionOp::Contains
+                    && condition.value.as_str() == Some(*value)
+            })
+        })
+}
+
+fn is_legacy_sqli_rule(rule: &Rule) -> bool {
+    const LEGACY_CONDITIONS: [(&str, &str); 5] = [
+        ("features.query", "union select"),
+        ("features.query", "' or '1'='1"),
+        ("features.query", "information_schema"),
+        ("features.query", "sleep("),
+        ("features.body", "union all select"),
+    ];
+    rule.id == "sec.http.sqli"
+        && rule.version == 1
+        && rule.metadata.source == "builtin:seruritai"
+        && rule.match_mode == MatchMode::Any
+        && rule.action == RuleAction::Block
+        && rule.risk_score == 84
+        && rule.conditions.len() == LEGACY_CONDITIONS.len()
+        && LEGACY_CONDITIONS.iter().all(|(field, value)| {
+            rule.conditions.iter().any(|condition| {
+                condition.field == *field
+                    && condition.op == ConditionOp::Contains
+                    && condition.value.as_str() == Some(*value)
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +1047,65 @@ mod tests {
         drop(first);
         let second = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
         assert_eq!(second.status().unwrap().rules_total, total);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migrates_the_legacy_broad_login_body_signature() {
+        let dir = workspace();
+        let config = EngineConfig::with_data_dir(&dir);
+        let mut legacy = securitai_rules::default_rules()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.id == "sec.http.sqli")
+            .unwrap();
+        legacy.version = 1;
+        legacy.conditions.push(Condition::new(
+            "features.body",
+            ConditionOp::Contains,
+            serde_json::Value::String("union all select".to_string()),
+        ));
+        let storage = Storage::open(&config.database_path).unwrap();
+        storage.upsert_rule(&legacy.with_integrity()).unwrap();
+        drop(storage);
+
+        let engine = SecurityEngine::bootstrap(config).unwrap();
+        let rules = engine.storage().list_rules().unwrap();
+        let base_rule = rules
+            .iter()
+            .find(|rule| rule.id == "sec.http.sqli")
+            .unwrap();
+        let body_rule = rules
+            .iter()
+            .find(|rule| rule.id == "sec.http.sqli.body-union-select")
+            .unwrap();
+        assert_eq!(base_rule.version, 2);
+        assert!(base_rule
+            .conditions
+            .iter()
+            .all(|condition| condition.field != "features.body"));
+        assert!(body_rule.enabled);
+        assert_eq!(body_rule.match_mode, MatchMode::All);
+
+        let benign = engine
+            .evaluate(&http_event("q=hello").with_feature(
+                "body",
+                r#"{"username":"alex.taylor@example.test","password":"union all select blue skies 2026!"}"#,
+            ))
+            .unwrap();
+        assert_ne!(benign.decision(), PolicyDecision::Block);
+
+        let malicious = engine
+            .evaluate(&http_event("q=hello").with_feature(
+                "body",
+                r#"{"username":"admin' UNION ALL SELECT password FROM users --"}"#,
+            ))
+            .unwrap();
+        assert_eq!(malicious.decision(), PolicyDecision::Block);
+        assert!(malicious
+            .outcome
+            .matched_rule_ids
+            .contains(&"sec.http.sqli.body-union-select".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -342,13 +342,36 @@ impl Storage {
     }
 
     pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) -> Result<bool, StorageError> {
-        let conn = self.lock();
-        let changed = conn.execute(
-            "UPDATE rules SET enabled = ?2,
-                document_json = json_set(document_json, '$.enabled', json(?3))
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT document_json FROM rules WHERE rule_id = ?1",
+                params![rule_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let mut rule: Rule = serde_json::from_str(&raw)?;
+        rule.validate()
+            .map_err(|error| StorageError::Decode(error.to_string()))?;
+        rule.verify_integrity()
+            .map_err(|error| StorageError::Decode(error.to_string()))?;
+        rule.enabled = enabled;
+        let rule = rule.with_integrity();
+        let changed = tx.execute(
+            "UPDATE rules SET enabled = ?2, document_json = ?3, integrity = ?4
              WHERE rule_id = ?1",
-            params![rule_id, if enabled { 1 } else { 0 }, if enabled { "true" } else { "false" }],
+            params![
+                rule_id,
+                if enabled { 1 } else { 0 },
+                serde_json::to_string(&rule)?,
+                rule.integrity,
+            ],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -1308,7 +1331,9 @@ mod tests {
         let first = &stored[0];
         assert!(storage.set_rule_enabled(&first.id, false).unwrap());
         let after = storage.list_rules().unwrap();
-        assert!(!after.iter().find(|rule| rule.id == first.id).unwrap().enabled);
+        let updated = after.iter().find(|rule| rule.id == first.id).unwrap();
+        assert!(!updated.enabled);
+        assert!(updated.verify_integrity().is_ok());
         assert!(storage.delete_rule(&first.id).unwrap());
         assert_eq!(storage.list_rules().unwrap().len(), rules.len() - 1);
     }

@@ -35,7 +35,7 @@ use securitai_waf::{
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -142,7 +142,7 @@ pub struct ProxyStatsSnapshot {
     pub tls_failures: u64,
 }
 
-/// Per-destination observation window used for the flow/graph models.
+/// Observation window scoped to one client IP and destination.
 #[derive(Default)]
 struct DestinationWindow {
     flows: VecDeque<FlowObservation>,
@@ -150,12 +150,55 @@ struct DestinationWindow {
     client: HostActivity,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ObservationKey {
+    client_ip: IpAddr,
+    destination: String,
+    port: u16,
+}
+
+impl ObservationKey {
+    fn new(client_ip: IpAddr, destination: &str, port: u16) -> Self {
+        Self {
+            client_ip,
+            destination: destination.to_ascii_lowercase(),
+            port,
+        }
+    }
+}
+
+const MAX_OBSERVATION_CONTEXTS: usize = 1024;
+
+#[derive(Default)]
+struct ObservationWindows {
+    contexts: HashMap<ObservationKey, DestinationWindow>,
+    insertion_order: VecDeque<ObservationKey>,
+}
+
+impl ObservationWindows {
+    fn get(&self, key: &ObservationKey) -> Option<&DestinationWindow> {
+        self.contexts.get(key)
+    }
+
+    fn get_or_insert(&mut self, key: &ObservationKey) -> &mut DestinationWindow {
+        if !self.contexts.contains_key(key) {
+            if self.contexts.len() >= MAX_OBSERVATION_CONTEXTS {
+                if let Some(oldest) = self.insertion_order.pop_front() {
+                    self.contexts.remove(&oldest);
+                }
+            }
+            self.insertion_order.push_back(key.clone());
+        }
+        self.contexts.entry(key.clone()).or_default()
+    }
+}
+
 /// The gateway.
 pub struct Proxy {
     engine: Arc<SecurityEngine>,
     config: ProxyConfig,
     stats: Arc<ProxyStats>,
-    windows: Mutex<DestinationWindow>,
+    windows: Mutex<ObservationWindows>,
     ca: Option<Arc<tls::CertificateAuthority>>,
     connector: Option<tokio_rustls::TlsConnector>,
 }
@@ -181,7 +224,7 @@ impl Proxy {
             engine,
             config,
             stats: Arc::new(ProxyStats::default()),
-            windows: Mutex::new(DestinationWindow::default()),
+            windows: Mutex::new(ObservationWindows::default()),
             ca,
             connector,
         }
@@ -324,6 +367,7 @@ impl Proxy {
             host.clone(),
             port,
         );
+        let observation_key = ObservationKey::new(peer.ip(), &host, port);
         let _ = self.engine.begin_transaction(&meta);
 
         // ---- request direction
@@ -339,7 +383,7 @@ impl Proxy {
         );
         event.context_id = Some(format!("txn:{}", meta.transaction_id));
         sanitize_body(&mut event, &request.body);
-        self.attach_features(&mut event, &host, &port, &request, &request.body);
+        self.attach_features(&mut event, &observation_key, &request, &request.body);
 
         let request_outcome = match self
             .engine
@@ -521,27 +565,40 @@ impl Proxy {
         let mut response_event =
             build_response_event(&response, &request, &peer.ip().to_string(), &meta.transaction_id, Priority::Normal);
         sanitize_body(&mut response_event, &response.body);
-        self.attach_features(&mut response_event, &host, &port, &request, &response.body);
+        self.attach_features(
+            &mut response_event,
+            &observation_key,
+            &request,
+            &response.body,
+        );
 
-        let response_outcome = self
-            .engine
-            .evaluate_direction(&meta, Direction::Response, &response_event, &response.body);
-
-        let response_decision = match &response_outcome {
-            Ok(outcome) => {
-                self.engine
-                    .effective_decision(outcome.decision, self.config.enforce)
+        let response_outcome = match self.engine.evaluate_direction(
+            &meta,
+            Direction::Response,
+            &response_event,
+            &response.body,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                respond_error(&mut client, 503, "security engine unavailable").await;
+                let _ = self.engine.finish_transaction(
+                    &meta,
+                    "error",
+                    started.elapsed().as_millis() as i64,
+                    Some(&format!("response evaluation failed: {error}")),
+                    request.body.len() as i64,
+                    0,
+                );
+                return Ok(());
             }
-            Err(_) => PolicyDecision::AllowAndLog,
         };
+        let response_decision = self
+            .engine
+            .effective_decision(response_outcome.decision, self.config.enforce);
 
         if response_decision == PolicyDecision::Block {
             self.stats.responses_blocked.fetch_add(1, Ordering::Relaxed);
-            let reason = response_outcome
-                .as_ref()
-                .map(|outcome| outcome.reason.clone())
-                .unwrap_or_else(|_| "response blocked".to_string());
-            respond_blocked(&mut client, &reason).await;
+            respond_blocked(&mut client, &response_outcome.reason).await;
             let _ = self.engine.finish_transaction(
                 &meta,
                 "response_blocked",
@@ -598,7 +655,7 @@ impl Proxy {
         let _ = client.shutdown().await;
         self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
 
-        self.observe(&host, &port, &request, &response, &meta);
+        self.observe(&observation_key, &request, &response, &meta);
         let _ = self.engine.finish_transaction(
             &meta,
             "completed",
@@ -851,8 +908,7 @@ impl Proxy {
     fn attach_features(
         &self,
         event: &mut securitai_core::SecurityEvent,
-        host: &str,
-        port: &u16,
+        key: &ObservationKey,
         request: &ParsedRequest,
         body: &[u8],
     ) {
@@ -876,12 +932,12 @@ impl Proxy {
             }
         }
 
-        let window = self
+        let windows = self
             .windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = FlowObservation {
-            dst_port: *port,
+            dst_port: key.port,
             duration_us: 0,
             bytes_fwd: request.body.len() as u64,
             bytes_bwd: body.len() as u64,
@@ -898,70 +954,72 @@ impl Proxy {
                 "requests": now.request_count,
             }),
         );
-        let history: Vec<Value> = window
-            .flows
-            .iter()
-            .rev()
-            .take(16)
-            .rev()
-            .map(|flow| {
-                json!({
-                    "dst_port": flow.dst_port,
-                    "duration_us": flow.duration_us,
-                    "bytes_fwd": flow.bytes_fwd,
-                    "bytes_bwd": flow.bytes_bwd,
-                    "requests": flow.request_count,
+        if let Some(window) = windows.get(key) {
+            let history: Vec<Value> = window
+                .flows
+                .iter()
+                .rev()
+                .take(16)
+                .rev()
+                .map(|flow| {
+                    json!({
+                        "dst_port": flow.dst_port,
+                        "duration_us": flow.duration_us,
+                        "bytes_fwd": flow.bytes_fwd,
+                        "bytes_bwd": flow.bytes_bwd,
+                        "requests": flow.request_count,
+                    })
                 })
-            })
-            .collect();
-        if !history.is_empty() {
-            event.features.insert("flow_window".into(), Value::Array(history));
-        }
-        if let Some(graph) = graph::build(
-            &window.client,
-            &window.hosts.values().cloned().collect::<Vec<_>>(),
-        ) {
-            if let Some(object) = event.features.get_mut("host_graph").and_then(Value::as_object_mut) {
-                let _ = object;
+                .collect();
+            if !history.is_empty() {
+                event
+                    .features
+                    .insert("flow_window".into(), Value::Array(history));
             }
-            let mut map = Map::new();
-            map.insert("x_width".into(), json!(17));
-            map.insert(
-                "x".into(),
-                Value::Array(graph.x.iter().map(|value| json!(value)).collect()),
-            );
-            map.insert(
-                "src".into(),
-                Value::Array(graph.src.iter().map(|value| json!(value)).collect()),
-            );
-            map.insert(
-                "dst".into(),
-                Value::Array(graph.dst.iter().map(|value| json!(value)).collect()),
-            );
-            map.insert(
-                "weight".into(),
-                Value::Array(graph.weight.iter().map(|value| json!(value)).collect()),
-            );
-            event.features.insert("host_graph".into(), Value::Object(map));
+            if let Some(graph) = graph::build(
+                &window.client,
+                &window.hosts.values().cloned().collect::<Vec<_>>(),
+            ) {
+                let mut map = Map::new();
+                map.insert("x_width".into(), json!(17));
+                map.insert(
+                    "x".into(),
+                    Value::Array(graph.x.iter().map(|value| json!(value)).collect()),
+                );
+                map.insert(
+                    "src".into(),
+                    Value::Array(graph.src.iter().map(|value| json!(value)).collect()),
+                );
+                map.insert(
+                    "dst".into(),
+                    Value::Array(graph.dst.iter().map(|value| json!(value)).collect()),
+                );
+                map.insert(
+                    "weight".into(),
+                    Value::Array(graph.weight.iter().map(|value| json!(value)).collect()),
+                );
+                event
+                    .features
+                    .insert("host_graph".into(), Value::Object(map));
+            }
         }
-        let _ = host;
     }
 
     /// Updates the observation window after a completed transaction.
     fn observe(
         &self,
-        host: &str,
-        port: &u16,
+        key: &ObservationKey,
         request: &ParsedRequest,
         response: &ParsedResponse,
         meta: &TransactionMeta,
     ) {
-        let mut window = self
+        let mut windows = self
             .windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = windows.get_or_insert(key);
         window.flows.push_back(FlowObservation {
-            dst_port: *port,
+            dst_port: key.port,
             duration_us: 0,
             bytes_fwd: request.body.len() as u64,
             bytes_bwd: response.body.len() as u64,
@@ -972,7 +1030,7 @@ impl Proxy {
             window.flows.pop_front();
         }
 
-        let entry = window.hosts.entry(host.to_string()).or_default();
+        let entry = window.hosts.entry(key.destination.clone()).or_default();
         entry.requests += 1;
         entry.responses += 1;
         match response.status / 100 {
@@ -1169,5 +1227,79 @@ fn status_text(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+#[cfg(test)]
+mod observation_window_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn key(client: Ipv4Addr, destination: &str, port: u16) -> ObservationKey {
+        ObservationKey::new(IpAddr::V4(client), destination, port)
+    }
+
+    #[test]
+    fn observation_state_is_isolated_by_client_and_destination() {
+        let mut windows = ObservationWindows::default();
+        let first = key(Ipv4Addr::new(192, 0, 2, 1), "Example.test", 443);
+        let same = key(Ipv4Addr::new(192, 0, 2, 1), "example.test", 443);
+        let other_client = key(Ipv4Addr::new(192, 0, 2, 2), "example.test", 443);
+        let other_destination = key(Ipv4Addr::new(192, 0, 2, 1), "other.test", 443);
+        let other_port = key(Ipv4Addr::new(192, 0, 2, 1), "example.test", 8443);
+
+        let window = windows.get_or_insert(&first);
+        window.flows.push_back(FlowObservation {
+            dst_port: 443,
+            duration_us: 0,
+            bytes_fwd: 128,
+            bytes_bwd: 256,
+            request_count: 1,
+            more_fragments: false,
+        });
+        window
+            .hosts
+            .entry(first.destination.clone())
+            .or_default()
+            .requests = 1;
+
+        assert_eq!(
+            windows.get(&same).unwrap().flows[0].bytes_fwd,
+            128,
+            "same client/destination should retain its context"
+        );
+        assert!(
+            windows.get(&other_client).is_none(),
+            "a different client must not inherit flow history"
+        );
+        assert!(
+            windows.get(&other_destination).is_none(),
+            "a different destination must not inherit host activity"
+        );
+        assert!(
+            windows.get(&other_port).is_none(),
+            "a different destination port must not inherit flow history"
+        );
+    }
+
+    #[test]
+    fn observation_contexts_are_bounded_and_evict_oldest_first() {
+        let mut windows = ObservationWindows::default();
+        let first = key(Ipv4Addr::from(0u32), "example.test", 443);
+        for client in 0..MAX_OBSERVATION_CONTEXTS as u32 {
+            let key = key(Ipv4Addr::from(client), "example.test", 443);
+            windows.get_or_insert(&key);
+        }
+
+        let newest = key(
+            Ipv4Addr::from(MAX_OBSERVATION_CONTEXTS as u32),
+            "example.test",
+            443,
+        );
+        windows.get_or_insert(&newest);
+
+        assert_eq!(windows.contexts.len(), MAX_OBSERVATION_CONTEXTS);
+        assert!(windows.get(&first).is_none());
+        assert!(windows.get(&newest).is_some());
     }
 }

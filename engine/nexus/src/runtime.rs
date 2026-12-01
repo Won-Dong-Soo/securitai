@@ -492,8 +492,7 @@ fn build_inputs(feeds: &Feeds) -> Result<TVec<TValue>, NexusError> {
 }
 
 fn flatten_probabilities(outputs: &TVec<TValue>) -> Result<Vec<f32>, String> {
-    let mut values = Vec::new();
-    for (index, output) in outputs.iter().enumerate() {
+    if let Some((index, output)) = outputs.iter().enumerate().next() {
         let view = output
             .to_array_view::<f32>()
             .map_err(|_| format!("output {index} is not f32"))?;
@@ -508,8 +507,8 @@ fn flatten_probabilities(outputs: &TVec<TValue>) -> Result<Vec<f32>, String> {
         } else {
             view.iter().copied().collect()
         };
-        values.extend(last_row);
-        return Ok(values);
+        Ok(last_row)
+    } else {
+        Err("model produced no outputs".to_string())
     }
-    Err("model produced no outputs".to_string())
 }

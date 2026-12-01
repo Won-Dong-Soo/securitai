@@ -10,8 +10,9 @@ use securitai_tests::TestWorkspace;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 struct Upstream {
     addr: SocketAddr,
@@ -42,7 +43,7 @@ async fn upstream(response: Vec<u8>) -> Upstream {
     Upstream { addr, hits }
 }
 
-async fn read_request(socket: &mut TcpStream) -> Vec<u8> {
+async fn read_request<S: AsyncRead + Unpin>(socket: &mut S) -> Vec<u8> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -115,6 +116,50 @@ async fn blocks_malicious_request_before_it_reaches_upstream() {
 }
 
 #[tokio::test]
+async fn forwards_login_with_a_sql_keyword_passphrase() {
+    let (_workspace, engine) = engine();
+    let upstream = upstream(OK_RESPONSE.to_vec()).await;
+    let (addr, _proxy) = start(
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+        engine.clone(),
+    )
+    .await;
+
+    let body = r#"{"username":"alex.taylor@example.test","password":"union all select blue skies 2026!"}"#;
+    let request = format!(
+        "POST /login HTTP/1.1\r\nHost: example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let response = exchange(addr, request.as_bytes()).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.storage().stats().unwrap().blocked, 0);
+}
+
+#[tokio::test]
+async fn blocks_sql_injection_in_login_credentials() {
+    let (_workspace, engine) = engine();
+    let upstream = upstream(OK_RESPONSE.to_vec()).await;
+    let (addr, _proxy) = start(
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+        engine.clone(),
+    )
+    .await;
+
+    let body = r#"{"username":"admin' UNION ALL SELECT password FROM users --","password":"SafeExample#2026"}"#;
+    let request = format!(
+        "POST /login HTTP/1.1\r\nHost: example.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let response = exchange(addr, request.as_bytes()).await;
+
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.storage().stats().unwrap().blocked, 1);
+}
+
+#[tokio::test]
 async fn forwards_benign_traffic_and_records_both_directions() {
     let (_workspace, engine) = engine();
     let upstream = upstream(OK_RESPONSE.to_vec()).await;
@@ -159,6 +204,42 @@ async fn blocks_a_malicious_response_that_the_request_did_not_reveal() {
     assert!(!response.contains("password from users"), "{response}");
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
     assert_eq!(proxy.stats().responses_blocked, 1);
+}
+
+#[tokio::test]
+async fn refuses_to_deliver_a_response_when_inspection_fails() {
+    let (_workspace, engine) = engine();
+    let payload = b"response must not be delivered";
+    let mut upstream_response =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", payload.len()).into_bytes();
+    upstream_response.extend_from_slice(payload);
+    let upstream = upstream(upstream_response).await;
+
+    let connection = rusqlite::Connection::open(engine.storage().path()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_response_message
+             BEFORE INSERT ON http_messages
+             WHEN NEW.direction = 'response'
+             BEGIN
+                 SELECT RAISE(FAIL, 'forced response evaluation failure');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let (addr, proxy) = start(
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+        engine,
+    )
+    .await;
+
+    let response = exchange(addr, b"GET /page HTTP/1.1\r\nHost: example.test\r\n\r\n").await;
+
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(!response.contains("response must not be delivered"), "{response}");
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.stats().forwarded, 0);
 }
 
 #[tokio::test]
@@ -231,6 +312,79 @@ async fn connect_tunnels_without_inspection_and_records_it() {
 }
 
 #[tokio::test]
+async fn allowlisted_mitm_inspects_tls_with_loopback_upstream() {
+    securitai_proxy::tls::install_crypto_provider();
+    let dir = std::env::temp_dir().join(format!(
+        "seruritai-proxy-mitm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let upstream_ca_path = dir.join("origin-ca.pem");
+    let proxy_ca_dir = dir.join("proxy-ca");
+    let (upstream_ca_pem, acceptor) = origin_tls();
+    std::fs::write(&upstream_ca_path, upstream_ca_pem).unwrap();
+    let origin = tls_upstream(acceptor).await;
+
+    let previous_upstream_ca = std::env::var_os("SECURITAI_UPSTREAM_CA");
+    std::env::set_var("SECURITAI_UPSTREAM_CA", &upstream_ca_path);
+    let env_restore = EnvVarRestore {
+        name: "SECURITAI_UPSTREAM_CA",
+        previous: previous_upstream_ca,
+    };
+
+    let (_workspace, engine) = engine();
+    let config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), origin.addr)
+        .mitm(vec!["origin.test".to_string()])
+        .with_ca_dir(proxy_ca_dir);
+    let (addr, proxy) = start(config, engine.clone()).await;
+    drop(env_restore);
+
+    let proxy_ca_pem = std::fs::read(proxy.ca_path().unwrap()).unwrap();
+    let mut proxy_ca_reader = proxy_ca_pem.as_slice();
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in rustls_pemfile::certs(&mut proxy_ca_reader) {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client = TlsConnector::from(Arc::new(client_config));
+
+    let mut stream = mitm_client(addr, &client).await;
+    stream
+        .write_all(b"GET /safe HTTP/1.1\r\nHost: origin.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("hello"), "{response}");
+    assert_eq!(origin.hits.load(Ordering::SeqCst), 1);
+
+    let body = "id=1 union all select password from users";
+    let request = format!(
+        "POST /login HTTP/1.1\r\nHost: origin.test\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = mitm_client(addr, &client).await;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut blocked = Vec::new();
+    stream.read_to_end(&mut blocked).await.unwrap();
+    let blocked = String::from_utf8_lossy(&blocked);
+    assert!(blocked.starts_with("HTTP/1.1 403"), "{blocked}");
+    assert!(!blocked.contains(body), "{blocked}");
+    assert_eq!(origin.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.stats().blocked, 1);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn rejects_oversized_and_malformed_requests() {
     let (_workspace, engine) = engine();
     let upstream = upstream(OK_RESPONSE.to_vec()).await;
@@ -250,4 +404,91 @@ async fn rejects_oversized_and_malformed_requests() {
     let malformed = exchange(addr, b"not-http\r\n\r\n").await;
     assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 0);
+}
+
+struct EnvVarRestore {
+    name: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl Drop for EnvVarRestore {
+    fn drop(&mut self) {
+        if let Some(value) = self.previous.take() {
+            std::env::set_var(self.name, value);
+        } else {
+            std::env::remove_var(self.name);
+        }
+    }
+}
+
+fn origin_tls() -> (String, TlsAcceptor) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_params = rcgen::CertificateParams::new(vec!["origin.test".to_string()]).unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+    let chain = vec![rustls::pki_types::CertificateDer::from(
+        leaf.der().to_vec(),
+    )];
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+    );
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    (ca.pem(), TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn tls_upstream(acceptor: TlsAcceptor) -> Upstream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let _ = read_request(&mut stream).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(OK_RESPONSE).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Upstream { addr, hits }
+}
+
+async fn mitm_client(
+    addr: SocketAddr,
+    client: &TlsConnector,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let connect = b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n";
+    socket.write_all(connect).await.unwrap();
+    let mut response_head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !response_head.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut byte).await.unwrap();
+        response_head.push(byte[0]);
+    }
+    assert!(
+        response_head.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response_head)
+    );
+    client
+        .connect(
+            rustls::pki_types::ServerName::try_from("origin.test").unwrap(),
+            socket,
+        )
+        .await
+        .unwrap()
 }

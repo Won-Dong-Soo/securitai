@@ -152,24 +152,28 @@ seruritai --json --db /tmp/demo.db scan ./README.md
 | `agent run --watch <dir> [--duration N]` | FSEvents + `ps` 관찰 에이전트(관찰 모드). `--json`은 `AgentSummary` |
 | `quarantine add/list/restore/delete` | 수동 격리(복사 + 해시 검증), 복원, 폐기 |
 | `incidents [--limit N]` | 사건 그룹 목록(`IncidentRecord`) |
-| `proxy run --listen --upstream [--duration N]` | HTTP 역프록시. block→403, hold→통과·기록 |
+| `proxy run --mode reverse --listen --upstream [--mitm-host HOST] [--duration N]` | HTTP reverse proxy. 기본 HTTPS CONNECT는 불투명 터널이며 지정 호스트에 한해 TLS 종단 검사 가능. block→403, hold→통과·기록 |
 | `net dns --listen --upstream [--duration N]` | 로컬 DNS 포워더. block→NXDOMAIN |
 | `net connections [--scan]` | TCP 연결 수집(+엔진 평가) |
 | `license status/activate/deactivate/issue` | 라이선스 상태·설치·해제·개발 키 발급 |
 | `update check/apply/rollback/sign-dev` | 서명 매니페스트 검증, 적용, 롤백 |
 | `dashboard run --listen [--duration N]` | loopback 읽기 전용 대시보드 |
+| `nexus status/verify [--bundle DIR]` | NEXUS 모델 번들 적용성·무결성·실행 상태 확인 |
 
 종료 코드: `0` 성공, `1` 오류, `3` 이 단계에서 미구현된 명령(현재 CLI 명령 중 해당 없음; 비-macOS `agent service`만 3).
 
-### 1.6 모델 명령
+### 1.8 모델 명령
 
 | 명령 | 설명 |
 |---|---|
 | `model status [--models DIR]` | 번들 버전·특징 수·클래스·아티팩트별 서빙 상태·게이트 안내 |
 | `model score <event.json>` | HTTP 이벤트 1건을 모델로 채점 (라벨, 위험도, 확률 14개) |
 | `model verify [--models DIR]` | 저장된 sklearn 기준 출력으로 패리티 재생, 실패 시 종료 코드 1 |
+| `nexus status [--bundle DIR]` | NEXUS 번들의 7개 모델 로드 상태, 적용성, 제한 사항 보고 |
+| `nexus verify [--bundle DIR]` | 모델 해시와 실행 가능성 검증, latency 포함. 프록시 피처 어댑터의 학습 parity는 검사하지 않음 |
 
 `model status/score/verify`는 진단 명령이라 라이선스 없이도 동작합니다. 엔진 파이프라인에 모델이 실제로 참여하려면 번들 설정 **그리고** AI를 허용하는 라이선스가 필요합니다.
+`nexus status/verify`는 별도 NEXUS 번들을 사용하며 기본 탐색 경로 외에는 `SECURITAI_NEXUS_BUNDLE` 또는 `--bundle`로 지정합니다. proxy-driven NEXUS 평가는 Premium entitlement가 필요합니다.
 
 ## 3. 로컬 HTTP API — 대시보드 (구현)
 

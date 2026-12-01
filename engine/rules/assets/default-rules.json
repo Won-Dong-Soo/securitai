@@ -258,7 +258,7 @@
   {
     "id": "sec.http.sqli",
     "name": "SQL injection pattern",
-    "version": 1,
+    "version": 2,
     "enabled": true,
     "priority": 80,
     "event_types": [
@@ -287,11 +287,38 @@
         "field": "features.query",
         "op": "contains",
         "value": "sleep("
-      },
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:seruritai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.sqli.body-union-select",
+    "name": "SQL injection UNION SELECT from clause",
+    "version": 1,
+    "enabled": true,
+    "priority": 80,
+    "event_types": [
+      "http_request",
+      "api_request",
+      "http_response"
+    ],
+    "match_mode": "all",
+    "conditions": [
       {
         "field": "features.body",
         "op": "contains",
         "value": "union all select"
+      },
+      {
+        "field": "features.body",
+        "op": "contains",
+        "value": " from "
       }
     ],
     "risk_score": 84,

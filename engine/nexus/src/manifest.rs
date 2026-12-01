@@ -110,8 +110,14 @@ impl BundleFiles {
             let path = root.join("models").join(&entry.onnx);
             let bytes = std::fs::read(&path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            if entry.sha256.is_empty() {
+                return Err(format!(
+                    "{}: sha256 is missing; refusing to load an unverified model",
+                    path.display()
+                ));
+            }
             let digest = securitai_core::hash::sha256_hex(&bytes);
-            let sha256_ok = entry.sha256.is_empty() || entry.sha256.eq_ignore_ascii_case(&digest);
+            let sha256_ok = entry.sha256.eq_ignore_ascii_case(&digest);
             if !sha256_ok {
                 // Refuse to run a bundle whose weights do not match the
                 // manifest: silently running modified models would make every
@@ -154,6 +160,28 @@ impl BundleFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_model_bundles_without_declared_hashes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("nexus-missing-hash-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(root.join("models/model.onnx"), b"model bytes").unwrap();
+        std::fs::write(
+            root.join("nexus_bundle.json"),
+            r#"{"models":{"model":{"onnx":"model.onnx"}}}"#,
+        )
+        .unwrap();
+
+        let error = BundleFiles::load(&root).unwrap_err();
+        assert!(error.contains("sha256 is missing"), "{error}");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn feature_width_accepts_a_count_or_a_list() {

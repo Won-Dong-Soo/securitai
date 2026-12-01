@@ -1893,6 +1893,7 @@ name = "securitai-proxy"
 version = "0.1.0"
 dependencies = [
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "securitai-core",

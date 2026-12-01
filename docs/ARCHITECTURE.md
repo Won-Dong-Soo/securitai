@@ -9,6 +9,7 @@ apps/cli ──► engine/runtime ──► engine/storage ──► engine/poli
                     ├──► engine/rules
                     ├──► engine/risk
                     └──► engine/policy
+web-module/proxy ──► engine/nexus
 ```
 
 - 의존 방향은 한쪽(위 → 아래)뿐이며 순환은 없습니다.
@@ -45,6 +46,8 @@ producer(adapter / CLI / 파일 스캔)
 
 ⑨ 단계(OS 적용)는 존재하지 않습니다. **관찰 모드**이며 `EnforcementMode::Enforce`는 부트스트랩에서 거부됩니다. 결정을 실제로 소비하는 곳은 두 프록시(HTTP 403, DNS NXDOMAIN)와 명시적 사용자 명령(`quarantine add`)뿐입니다.
 
+웹 프록시는 요청·응답을 이벤트 큐에 넣는 대신 동기 평가 경로로 처리합니다. 별도의 `engine/nexus` 분석기는 프록시가 붙인 전용 피처를 사용합니다. 이는 `engine/ai`의 24열 HTTP 요청 분류기와 다른 모델 트랙입니다.
+
 ## 3. 위험도 집계 (평균이 아님)
 
 `RiskAssessment`는 분석기 결과를 다음 규칙으로 합칩니다.
@@ -80,9 +83,9 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 - `RuleAction::Block`은 근거(위험도)를 제공하고, 최종 결정은 정책 엔진이 내립니다. 규칙의 `risk_score`는 정책 임계값과 정합해야 합니다(내장 규칙의 block 규칙은 모두 82 이상).
 - Premium 전용 `advanced` 정책은 entitlement가 허용할 때만 적용되고, 무시된 경우 `advanced_ignored: true`로 응답과 로그에 남습니다.
 
-## 5. 저장소 스키마 (schema v1)
+## 5. 저장소 스키마 (schema v2)
 
-`events`, `detections`, `rules`, `policies`, `incidents`, `quarantined_files`, `device_info`, `license_cache`, `model_registry`, `audit_logs`, `application_settings` + `schema_migrations`.
+기본 테이블은 `events`, `detections`, `rules`, `policies`, `incidents`, `quarantined_files`, `device_info`, `license_cache`, `model_registry`, `audit_logs`, `application_settings`입니다. v2는 `transactions`, 요청·응답별 `http_messages`, 본문 `body_blobs`, `model_inferences`를 추가합니다.
 
 - 마이그레이션은 `PRAGMA user_version`과 `schema_migrations` 테이블을 함께 사용합니다. 이 빌드보다 최신 스키마를 만나면 조용히 열지 않고 오류를 냅니다.
 - `detections.event_id`는 `ON DELETE CASCADE`이므로 보존 기간 정리가 이벤트와 탐지를 함께 삭제합니다.
@@ -90,6 +93,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 - `audit_logs`는 `prev_hash` + `entry_hash` 체인입니다. 임의의 행을 수정하면 `verify_audit_chain`이 해당 지점을 보고합니다.
 - 손상된 DB는 삭제하지 않고 `.corrupt-<timestamp>`로 옮긴 뒤 새 DB를 만드는 절차(`quarantine_corrupt_database`)를 제공합니다.
 - AI 모델 파일은 DB에 넣지 않습니다. 모델 아티팩트는 `models/`(번들은 `models/export/`)에 두고, DB·감사 로그에는 버전·경로·로드 결과(`engine.model`)만 기록합니다.
+- `body_blobs` 본문은 기본적으로 AES-256-GCM으로 암호화하고, 키는 데이터 디렉터리의 `body-key`(0600) 또는 `SECURITAI_BODY_KEY`에서 읽습니다. `SECURITAI_BODY_ENCRYPTION=off`로 비활성화할 수 있습니다. SQLite DB와 본문 외 메타데이터 전체를 암호화하는 기능은 아닙니다.
 
 ## 6. macOS API / 권한 조사 (Phase 0 결과)
 
@@ -100,7 +104,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | Network Extension (`com.apple.developer.networking.networkextension`) | 유료 개발자 계정으로 사용 가능(현재 별도 승인 절차 없음). macOS에서 app extension은 App Store 전용, system extension은 Developer ID 공증 필요. `content-filter-provider`, `app-proxy-provider` 등 용도별 값 지정 | **미구현**(Phase 4) |
 | Full Disk Access | 사용자가 시스템 설정에서 부여. 프로그래밍 방식으로 얻을 수 없음 | 미요청 |
 
-개인용 macOS 에이전트가 모든 HTTPS 내용을 자동으로 볼 수 있다고 가정하지 않습니다. 웹 보호는 역프록시(`web-module/proxy`)와 애플리케이션 미들웨어 진입점(검사 지점이 명확한 곳)에서 담당하며, 평문 HTTP만 검사합니다. TLS 종단은 운영자 배포 결정으로 남겼습니다.
+개인용 macOS 에이전트가 모든 HTTPS 내용을 자동으로 볼 수 있다고 가정하지 않습니다. 프록시는 기본적으로 HTTPS CONNECT를 불투명 터널로 전달합니다. 운영자가 `--mitm-host`로 명시한 호스트만 로컬 CA로 TLS를 종단해 검사하며, 업스트림 TLS 인증서는 검증합니다. 임시 CA와 loopback 원본을 사용하는 MITM 통합 테스트가 있지만, CA 신뢰 배포·운영 절차와 실제 배포 환경 검증은 남아 있습니다.
 
 ## 7. 확장성 (Windows / Linux)
 
@@ -117,7 +121,8 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | `apps/desktop` | **미구현** (데스크톱 GUI. SwiftUI/Tauri 빌드·서명 비용 때문에 이번 범위에서 제외) |
 | `engine/core`, `event`, `rules`, `policy`, `risk`, `storage` | 구현 |
 | `engine/context` | 구현 (상한/TTL 문맥, 폭주 탐지, 사건 그룹화) |
-| `engine/inference` | `engine/ai`로 구현 (TF-IDF·수치·원-핫·OvR 추론, 번들 SHA-256 검증) |
+| `engine/inference` | `engine/ai` (TF-IDF·수치·원-핫·OvR 추론) 및 `engine/nexus` (NEXUS ONNX 모델 런타임)로 구현 |
+| `engine/nexus` | 구현 (7개 데이터셋별 모델 아티팩트 로드, 모델별 적용성·방향·기여도 제한) |
 | `engine/enforcement` | 구현 (capability 정직 보고 + 복사 기반 격리. 실행 전 차단 훅은 없음) |
 | `engine/runtime` | 계획서에 없음 — 조합 루트로 추가 |
 | `adapters/file` | 구현 (FSEvents 감시, 필터, 이벤트 매핑) |
@@ -127,7 +132,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | `agents/macos`, `linux` | 구현 (관찰 전용) |
 | `agents/windows` | 관찰 구현(`notify` + `tasklist /fo csv`). Windows 빌드에서만 capability를 주장하며 실제 하드웨어 미검증 |
 | `web-module/middleware` | 구현 (HTTP 파서/정규화, WAF 코어) |
-| `web-module/proxy` | 구현 (역프록시. 평문 HTTP만, TLS 종단 없음) |
+| `web-module/proxy` | 구현 (forward/reverse 프록시, 선택적 allowlisted TLS MITM, NEXUS 입력 구성) |
 | `licensing` | 구현 (Ed25519 라이선스, 기기 바인딩, 오프라인 유예) |
 | `update` | 구현 (서명 검증, 스테이징 검증, 원자적 교체/롤백. 다운로드 없음) |
 | `model-runtime` | **부분 구현** (임시 sklearn 모델만. `extra_trees`, network anomaly, behaviour extractor 미서빙) |
@@ -148,11 +153,31 @@ SecurityEvent ─► EventRow(24컬럼) ─┬─ 텍스트 13열 조합 ─► 
 ```
 
 - 위험도 = `100 × (1 − P(normal))`, 신뢰도 = 최대 클래스 확률. 모델 신뢰도 0.65 → 모델 단독 최대 65점, **block(80) 불가**.
-- HTTP 요청 이벤트 외에는 0점·신뢰도 0을 반환해 집계에 영향을 주지 않습니다.
+- HTTP 요청/API 요청 이벤트만 처리하며 response 이벤트에는 0점·신뢰도 0을 반환합니다. 24개 입력 열에 응답 본문 매핑은 없습니다. response 본문은 저장되며, 별도 NEXUS A 모델은 PE로 판별된 본문에만 적용됩니다.
 - 로드는 두 조건을 모두 만족할 때만: `EngineConfig.models_dir`(=`SECURITAI_MODELS_DIR`/`--models`) 설정 **그리고** 라이선스의 `allows_ai_analysis()`. 상태는 `AiState::{Active, Locked, Disabled, Failed}`로 `status.ai`·`diagnostics.notes`·`engine.model` 감사 항목에 남습니다.
 - 패리티: `model verify`가 sklearn 1.9.1 기준 5행을 재생해 확률(≤1e-6)과 첫 행 희소 벡터(≤1e-9)를 비교합니다. 현재 최대 편차는 각각 2.2e-16 / 4.4e-16입니다.
 - 확률 정규화 차이: sklearn의 OvR은 **single-label multiclass**일 때만 시그모이드를 행 합으로 나누고, multilabel(서빙 모델)은 원값을 돌려줍니다. 번들의 `classifier.probability_normalization`(`row`/`none`)을 읽어 두 경우를 모두 재현합니다. 이 차이는 커밋된 픽스처 테스트가 처음 잡아냈습니다.
 - 테스트는 저장소에 커밋된 28KB 픽스처(`engine/ai/tests/fixtures/http-bundle`, `scripts/make_test_fixture.py`로 생성)로 상시 수행하고, 4.4GB joblib 기반 프로덕션 번들 패리티는 `cargo test -p securitai-ai --lib -- --ignored`로 명시 실행합니다.
+
+### NEXUS 데이터셋 모델 (`engine/nexus`)
+
+NEXUS는 `engine/ai`의 HTTP 분류 모델과 다른 트랙입니다. 번들에는 A–E 다섯 데이터셋 계열의 7개 모델 아티팩트가 있습니다: A EMBER PE, B CSE-CIC-IDS2018 sequence, C CICIDS2017/UNSW-NB15 flow, D HDFS log-template tokens, E OpTC provenance/HDFS graph. `nexus status`와 `nexus verify`는 번들·적용성 및 실행 가능성을 보고합니다.
+
+현재 프록시 적용성 제한은 다음과 같습니다.
+
+| 모델 | 현재 입력/방향 | 실제 영향 |
+|---|---|---|
+| A `A_static_ember` | PE로 판별된 요청 또는 응답 본문에서 97개 근사 피처 | 페이로드 신호로 사용 가능. 임베디드 학습 추출기와의 피처 동등성은 검증되지 않음 |
+| B `B_temporal_cse2018` | client IP + destination별 요청 16-observation sequence | 패킷 기반 학습 데이터와 다른 OOD 맥락 신호. 위험 기여는 review 상한 |
+| C `C_flow_cicids2017` | 현재 요청의 transaction 통계 | 패킷 필드는 placeholder인 OOD 입력. review 상한 |
+| C `C_flow_unsw_nb15` | 현재 요청의 transaction 통계 | 비교용 기록만, 의사결정 가중치 0 |
+| D `D_semantic_hdfs` | HDFS 토큰화 모델 | HTTP에 적용하지 않음 |
+| E `E_graph_optc` | client IP + destination별 프록시 호스트 활동 그래프 | 학습 provenance graph와 다른 입력이며 기록만, 가중치 0 |
+| E `E_graph_hdfs` | HDFS 블록-데이터노드 그래프 | HTTP에 적용하지 않음 |
+
+**수정된 상태 혼합 결함 (과거 심각도 P2/중간):** 이전 구현은 `Proxy` 인스턴스마다 하나의 `Mutex<DestinationWindow>`를 공유해 B의 과거 flow window와 E의 host graph에 여러 클라이언트·목적지의 관측이 섞일 수 있었습니다. 현재는 client IP + destination hostname + port 키로 상태를 분리하고 최대 1,024개 컨텍스트를 유지하며, 용량 초과 시 가장 오래된 컨텍스트부터 제거합니다. 코드 근거는 이전 단일 window와 현재 `ObservationKey`/`ObservationWindows`, 그리고 proxy isolation 회귀 테스트입니다. 영향은 B의 review 증거와 E의 기록 맥락 오염이었습니다. B는 review 상한·E는 기록 전용이어서 직접 차단 영향은 제한됐습니다. 같은 IP를 공유하는 프로세스들은 네트워크 정보만으로 구분할 수 없으므로 하나의 클라이언트로 취급됩니다.
+
+프록시 어댑터는 `duration_us=0`, 요청/응답 본문 길이 기반 바이트 수, 요청당 1 observation을 사용하며 패킷 수·간격·TCP 플래그 등을 관찰하지 못합니다. E 그래프의 `distinct_paths`는 실제 고유 경로 수가 아니라 요청마다 증가하고, `total_latency_ms`도 실제 지연 대신 1씩 증가합니다. B/C 모델의 tensor shape와 inference 출력 패리티는 확인했지만, 실제 프록시 피처 어댑터와 각 학습 파이프라인 간 parity는 입증되지 않았습니다. 로컬 `cargo test -p securitai-nexus --test parity -- --nocapture` 실행에서는 7개 중 6개 모델이 ONNX Runtime과 parity를 보고했고, `D_semantic_hdfs`는 추론 라이브러리가 입력에서 panic해 unavailable로 보고됐습니다. 이 검사는 proxy feature adapter의 학습 데이터 parity를 검증하는 테스트가 아닙니다.
 
 ### 감사 로그 헤드 고정
 
