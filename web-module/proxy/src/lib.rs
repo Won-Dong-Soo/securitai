@@ -146,9 +146,22 @@ pub struct ProxyStatsSnapshot {
 #[derive(Default)]
 struct DestinationWindow {
     flows: VecDeque<FlowObservation>,
+    http_sequence: VecDeque<HttpSequenceEntry>,
     hosts: HashMap<String, HostActivity>,
     client: HostActivity,
 }
+
+#[derive(Clone)]
+struct HttpSequenceEntry {
+    requested_at: Instant,
+    session_started_at: Instant,
+    ua_family: usize,
+    session_position: usize,
+    features: [f32; securitai_nexus::http_sequence::FEATURE_WIDTH],
+}
+
+const MAX_HTTP_SEQUENCE_HISTORY: usize = 128;
+const HTTP_SEQUENCE_SESSION_GAP: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ObservationKey {
@@ -333,8 +346,16 @@ impl Proxy {
 
         let mut request = request;
         request.body = body;
-        self.handle_http(Box::new(stream), request, peer, TlsMode::Plain, None)
-            .await
+        let request_started_at = Instant::now();
+        self.handle_http(
+            Box::new(stream),
+            request,
+            peer,
+            TlsMode::Plain,
+            None,
+            request_started_at,
+        )
+        .await
     }
 
     // ------------------------------------------------------------- plain HTTP
@@ -346,6 +367,7 @@ impl Proxy {
         peer: SocketAddr,
         tls_mode: TlsMode,
         fixed_destination: Option<(String, u16)>,
+        request_started_at: Instant,
     ) -> Result<(), HttpError> {
         let started = Instant::now();
         // A decrypted CONNECT already told us where to go; the inner Host
@@ -383,7 +405,13 @@ impl Proxy {
         );
         event.context_id = Some(format!("txn:{}", meta.transaction_id));
         sanitize_body(&mut event, &request.body);
-        self.attach_features(&mut event, &observation_key, &request, &request.body);
+        let http_sequence_entry = self.attach_features(
+            &mut event,
+            &observation_key,
+            &request,
+            &request.body,
+            request_started_at,
+        );
 
         let request_outcome = match self
             .engine
@@ -571,11 +599,12 @@ impl Proxy {
         let mut response_event =
             build_response_event(&response, &request, &peer.ip().to_string(), &meta.transaction_id, Priority::Normal);
         sanitize_body(&mut response_event, &response.body);
-        self.attach_features(
+        let _ = self.attach_features(
             &mut response_event,
             &observation_key,
             &request,
             &response.body,
+            request_started_at,
         );
 
         let response_outcome = match self.engine.evaluate_direction(
@@ -667,7 +696,13 @@ impl Proxy {
         let _ = client.shutdown().await;
         self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
 
-        self.observe(&observation_key, &request, &response, &meta);
+        self.observe(
+            &observation_key,
+            &request,
+            &response,
+            &meta,
+            http_sequence_entry,
+        );
         let _ = self.engine.finish_transaction(
             &meta,
             "completed",
@@ -834,7 +869,16 @@ impl Proxy {
             body.extend_from_slice(&rest);
         }
         request.body = body;
-        self.handle_http(boxed, request, peer, TlsMode::Mitm, Some((host, port))).await
+        let request_started_at = Instant::now();
+        self.handle_http(
+            boxed,
+            request,
+            peer,
+            TlsMode::Mitm,
+            Some((host, port)),
+            request_started_at,
+        )
+        .await
     }
 
     // ------------------------------------------------------------- internals
@@ -923,7 +967,8 @@ impl Proxy {
         key: &ObservationKey,
         request: &ParsedRequest,
         body: &[u8],
-    ) {
+        request_started_at: Instant,
+    ) -> HttpSequenceEntry {
         // A: PE payloads only. The 97-dimension vector is recomputed here
         // because the event carries text, not bytes.
         if !body.is_empty() && pe::looks_like_pe(body) {
@@ -948,6 +993,61 @@ impl Proxy {
             .windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let user_agent = request.header("user-agent").unwrap_or("");
+        let ua_family = securitai_nexus::http_sequence::ua_family_code(user_agent);
+        let history = windows
+            .get(key)
+            .map(|window| active_http_sequence(&window.http_sequence, request_started_at, ua_family))
+            .unwrap_or_default();
+        let session_started_at = history
+            .first()
+            .map(|entry| entry.session_started_at)
+            .unwrap_or(request_started_at);
+        let session_position = history
+            .last()
+            .map(|entry| entry.session_position.saturating_add(1))
+            .unwrap_or(0);
+        let dt = history
+            .last()
+            .map(|entry| request_started_at.saturating_duration_since(entry.requested_at))
+            .unwrap_or_default();
+        let current_features = securitai_nexus::http_sequence::feature_row(
+            &request.target,
+            &request.method,
+            ua_family,
+            String::from_utf8_lossy(body).chars().count(),
+            0,
+            0,
+            dt,
+            request_started_at.saturating_duration_since(session_started_at),
+            session_position,
+        );
+        if history.len() >= securitai_nexus::http_sequence::WINDOW_LEN - 1 {
+            let mut rows: Vec<Value> = history
+                .iter()
+                .rev()
+                .take(securitai_nexus::http_sequence::WINDOW_LEN - 1)
+                .rev()
+                .map(|entry| {
+                    Value::Array(
+                        entry
+                            .features
+                            .iter()
+                            .map(|value| json!(value))
+                            .collect(),
+                    )
+                })
+                .collect();
+            rows.push(Value::Array(
+                current_features
+                    .iter()
+                    .map(|value| json!(value))
+                    .collect(),
+            ));
+            event
+                .features
+                .insert("http_sequence".into(), Value::Array(rows));
+        }
         let now = FlowObservation {
             dst_port: key.port,
             duration_us: 0,
@@ -1015,6 +1115,13 @@ impl Proxy {
                     .insert("host_graph".into(), Value::Object(map));
             }
         }
+        HttpSequenceEntry {
+            requested_at: request_started_at,
+            session_started_at,
+            ua_family,
+            session_position,
+            features: current_features,
+        }
     }
 
     /// Updates the observation window after a completed transaction.
@@ -1024,6 +1131,7 @@ impl Proxy {
         request: &ParsedRequest,
         response: &ParsedResponse,
         meta: &TransactionMeta,
+        mut http_sequence_entry: HttpSequenceEntry,
     ) {
         let mut windows = self
             .windows
@@ -1060,11 +1168,56 @@ impl Proxy {
             entry.tls_requests += 1;
         }
         entry.total_latency_ms += 1;
+
+        let response_bytes = response
+            .header("content-length")
+            .and_then(|length| length.parse::<usize>().ok())
+            .unwrap_or(response.body.len());
+        http_sequence_entry.features[8] = (response.status / 100).min(5) as f32;
+        http_sequence_entry.features[9] = (response_bytes as f32).ln_1p();
+        let insert_at = window
+            .http_sequence
+            .iter()
+            .position(|entry| entry.requested_at > http_sequence_entry.requested_at)
+            .unwrap_or(window.http_sequence.len());
+        window.http_sequence.insert(insert_at, http_sequence_entry);
+        while window.http_sequence.len() > MAX_HTTP_SEQUENCE_HISTORY {
+            window.http_sequence.pop_front();
+        }
     }
 
     pub fn stats(&self) -> ProxyStatsSnapshot {
         snapshot(&self.stats)
     }
+}
+
+fn active_http_sequence(
+    entries: &VecDeque<HttpSequenceEntry>,
+    now: Instant,
+    ua_family: usize,
+) -> Vec<&HttpSequenceEntry> {
+    let Some(latest) = entries.back() else {
+        return Vec::new();
+    };
+    if latest.ua_family != ua_family
+        || now.saturating_duration_since(latest.requested_at) > HTTP_SEQUENCE_SESSION_GAP
+    {
+        return Vec::new();
+    }
+
+    let mut start = entries.len() - 1;
+    while start > 0 {
+        let current = &entries[start];
+        let previous = &entries[start - 1];
+        if previous.ua_family != ua_family
+            || current.requested_at.saturating_duration_since(previous.requested_at)
+                > HTTP_SEQUENCE_SESSION_GAP
+        {
+            break;
+        }
+        start -= 1;
+    }
+    entries.iter().skip(start).collect()
 }
 
 fn snapshot(stats: &ProxyStats) -> ProxyStatsSnapshot {
@@ -1323,5 +1476,33 @@ mod observation_window_tests {
         assert_eq!(windows.contexts.len(), MAX_OBSERVATION_CONTEXTS);
         assert!(windows.get(&first).is_none());
         assert!(windows.get(&newest).is_some());
+    }
+
+    fn sequence_entry(requested_at: Instant, ua_family: usize) -> HttpSequenceEntry {
+        HttpSequenceEntry {
+            requested_at,
+            session_started_at: requested_at,
+            ua_family,
+            session_position: 0,
+            features: [0.0; securitai_nexus::http_sequence::FEATURE_WIDTH],
+        }
+    }
+
+    #[test]
+    fn http_sequence_requires_a_contiguous_same_ua_session() {
+        let now = Instant::now();
+        let mut entries = VecDeque::new();
+        for index in 0..15 {
+            entries.push_back(sequence_entry(
+                now - Duration::from_secs((15 - index) as u64),
+                2,
+            ));
+        }
+        assert_eq!(active_http_sequence(&entries, now, 2).len(), 15);
+        assert!(active_http_sequence(&entries, now, 1).is_empty());
+        assert!(active_http_sequence(&entries, now + HTTP_SEQUENCE_SESSION_GAP, 2).is_empty());
+
+        entries.push_back(sequence_entry(now, 1));
+        assert_eq!(active_http_sequence(&entries, now, 1).len(), 1);
     }
 }

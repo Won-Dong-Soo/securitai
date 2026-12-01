@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Offline ONNX inference for the five trained NEXUS models (A-E)"
+description = "Offline ONNX inference for the six NEXUS model families (A-F)"
 
 [dependencies]
 securitai-core.workspace = true
@@ -16,3 +16,4 @@ thiserror.workspace = true
 tract-onnx = "0.21"
 goblin = "0.9"
 prost = "0.11"
+regex = "1"

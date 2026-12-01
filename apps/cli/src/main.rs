@@ -46,6 +46,10 @@ struct Cli {
     #[arg(long, global = true, env = "SECURITAI_MODELS_DIR", value_name = "DIR")]
     models: Option<PathBuf>,
 
+    /// NEXUS ONNX bundle directory (default: $SECURITAI_NEXUS_BUNDLE).
+    #[arg(long, global = true, env = "SECURITAI_NEXUS_BUNDLE", value_name = "DIR")]
+    nexus_bundle: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -103,7 +107,7 @@ enum Command {
         #[command(subcommand)]
         command: TransactionsCommand,
     },
-    /// The A–E ONNX bundle used by the gateway (NEXUS).
+    /// The A–F ONNX bundle used by the gateway (NEXUS).
     Nexus {
         #[command(subcommand)]
         command: NexusCommand,
@@ -297,7 +301,7 @@ enum ProxyCommand {
         /// Directory holding the inspection CA (defaults to the data dir).
         #[arg(long)]
         ca_dir: Option<PathBuf>,
-        /// Development only: grant a tier without a licence. The bundled A–E
+        /// Development only: grant a tier without a licence. The bundled A–F
         /// models need the premium AI gate, so evaluations pass "premium".
         #[arg(long, value_name = "free|premium")]
         dev_tier: Option<String>,
@@ -426,6 +430,9 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
     let command = cli.command;
     if let Some(models) = cli.models.clone() {
         std::env::set_var(securitai_ai::MODELS_ENV, models);
+    }
+    if let Some(bundle) = cli.nexus_bundle.clone() {
+        std::env::set_var(securitai_nexus::BUNDLE_ENV, bundle);
     }
 
     match command {
@@ -1497,6 +1504,13 @@ async fn handle_proxy(
             // Fail closed at start-up: a configured bundle that cannot be
             // verified must not degrade silently into rules-only inspection.
             if let Some(bundle) = engine.config().nexus_bundle.as_ref() {
+                if !engine.entitlement().allows_ai_analysis() {
+                    return Err(format!(
+                        "the configured NEXUS bundle at {} requires an AI-enabled entitlement; refusing to start",
+                        bundle.display()
+                    )
+                    .into());
+                }
                 if engine.nexus_state().is_none() {
                     return Err(format!(
                         "the configured model bundle at {} failed verification or could not be loaded; refusing to start",
@@ -1505,6 +1519,8 @@ async fn handle_proxy(
                     .into());
                 }
             }
+            let ai_summary = engine.ai_state().summary();
+            let nexus_summary = engine.nexus_state().map(|state| state.summary());
             let proxy = Arc::new(Proxy::new(engine, config));
             let ca = proxy.ca_path();
             let handle = proxy.bind().await?;
@@ -1517,6 +1533,13 @@ async fn handle_proxy(
                 println!(
                     "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
                 );
+                println!("Static HTTP AI  {ai_summary}");
+                match nexus_summary.as_deref() {
+                    Some(summary) => println!("NEXUS           {summary}"),
+                    None => println!(
+                        "NEXUS           disabled (set --nexus-bundle DIR or SECURITAI_NEXUS_BUNDLE)"
+                    ),
+                }
                 match &ca {
                     Some(path) => println!(
                         "HTTPS inspection CA: {} (trust it explicitly; it is never installed for you)",

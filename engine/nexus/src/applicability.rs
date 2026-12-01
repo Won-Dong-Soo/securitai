@@ -59,8 +59,8 @@ impl Direction {
     }
 }
 
-/// The honest applicability matrix for the seven exported graphs.
-pub const APPLICABILITY: [Applicability; 7] = [
+/// The honest applicability matrix for the eight exported graphs.
+pub const APPLICABILITY: [Applicability; 8] = [
     Applicability {
         model_id: "A_static_ember",
         role: ModelRole::Payload,
@@ -117,6 +117,14 @@ pub const APPLICABILITY: [Applicability; 7] = [
         weight: 0.0,
         reason: "HDFS block↔datanode graph model; no HTTP equivalent",
     },
+    Applicability {
+        model_id: "F_http_sequence",
+        role: ModelRole::ContextCapped,
+        directions: &[Direction::Request],
+        max_recommendation: Recommendation::Review,
+        weight: 0.15,
+        reason: "HTTP-native 16-request sequence model; request-time status and response bytes are zeroed, and its contribution cannot independently block",
+    },
 ];
 
 pub fn for_model(model_id: &str) -> Option<&'static Applicability> {
@@ -158,7 +166,7 @@ mod tests {
 
     #[test]
     fn every_model_in_the_bundle_has_an_entry() {
-        assert_eq!(APPLICABILITY.len(), 7);
+        assert_eq!(APPLICABILITY.len(), 8);
     }
 
     #[test]
@@ -168,5 +176,14 @@ mod tests {
             .map(|entry| entry.model_id)
             .collect();
         assert_eq!(ids, vec!["A_static_ember"]);
+    }
+
+    #[test]
+    fn http_sequence_is_request_only_and_cannot_recommend_block() {
+        let entry = for_model("F_http_sequence").unwrap();
+        assert_eq!(entry.role, ModelRole::ContextCapped);
+        assert_eq!(entry.directions, &[Direction::Request]);
+        assert_eq!(entry.max_recommendation, Recommendation::Review);
+        assert_eq!(entry.weight, 0.15);
     }
 }

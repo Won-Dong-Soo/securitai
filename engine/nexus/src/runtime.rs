@@ -195,6 +195,15 @@ impl Runner {
                 width: width.unwrap_or(12),
                 values: vec![0.0; 16 * width.unwrap_or(12)],
             }),
+            "F_http_sequence" => Some(Feeds::Sequence {
+                time: crate::http_sequence::WINDOW_LEN,
+                width: crate::http_sequence::FEATURE_WIDTH,
+                values: vec![
+                    0.0;
+                    crate::http_sequence::WINDOW_LEN
+                        * crate::http_sequence::FEATURE_WIDTH
+                ],
+            }),
             "D_semantic_hdfs" => Some(Feeds::Tokens {
                 values: vec![0; 32],
             }),

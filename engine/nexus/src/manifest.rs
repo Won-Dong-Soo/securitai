@@ -40,6 +40,8 @@ pub struct ModelEntry {
     #[serde(default)]
     pub seq_len: Option<usize>,
     #[serde(default)]
+    pub risk_threshold: Option<f32>,
+    #[serde(default)]
     pub preprocessing: Option<Preprocessing>,
     #[serde(default)]
     pub metrics: Option<serde_json::Value>,

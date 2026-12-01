@@ -21,7 +21,7 @@ pub struct StatusSnapshot {
     pub tier: String,
     pub analysis_sources: Vec<String>,
     pub ai: String,
-    /// A–E bundle summary, when configured.
+    /// A–F bundle summary, when configured.
     pub nexus: Option<String>,
     pub storage: StorageStats,
     pub metrics: EventMetricsSnapshot,

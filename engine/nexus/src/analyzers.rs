@@ -68,6 +68,7 @@ impl RiskAnalyzer for NexusAnalyzer {
             "D_semantic_hdfs" => "nexus:D_semantic_hdfs",
             "E_graph_optc" => "nexus:E_graph_optc",
             "E_graph_hdfs" => "nexus:E_graph_hdfs",
+            "F_http_sequence" => "nexus:F_http_sequence",
             _ => "nexus:unknown",
         }
     }
@@ -151,12 +152,18 @@ impl RiskAnalyzer for NexusAnalyzer {
         let mut out = AnalyzerOutput::new(risk, confidence, (1.0 - confidence).clamp(0.0, 1.0))
             .with_evidence(evidence)
             .with_detail(detail);
-        if risk >= 50.0 {
-            out = out.with_recommendation(if ceiling >= 100.0 {
-                Recommendation::Block
-            } else {
-                Recommendation::Review
-            });
+        let recommendation_threshold = self
+            .runner
+            .entry(self.model_id)
+            .and_then(|entry| entry.risk_threshold)
+            .unwrap_or(0.5);
+        if positive >= recommendation_threshold {
+            let recommendation = match self.app.max_recommendation {
+                Recommendation::Block => Recommendation::Block,
+                Recommendation::Review => Recommendation::Review,
+                _ => Recommendation::Allow,
+            };
+            out = out.with_recommendation(recommendation);
         } else {
             out = out.with_recommendation(Recommendation::Allow);
         }
@@ -283,6 +290,82 @@ impl NexusAnalyzer {
                     },
                     true,
                     "host graph built from web transactions, not the provenance graph the model was trained on",
+                )))
+            }
+            "F_http_sequence" => {
+                let Some(sequence) = event.feature("http_sequence").and_then(Value::as_array) else {
+                    return Ok(None);
+                };
+                if sequence.len() != crate::http_sequence::WINDOW_LEN {
+                    return Err(NexusError::Input(
+                        self.model_id.to_string(),
+                        format!(
+                            "http_sequence has {} rows, expected {}",
+                            sequence.len(),
+                            crate::http_sequence::WINDOW_LEN
+                        ),
+                    ));
+                }
+                let mut rows = Vec::with_capacity(crate::http_sequence::WINDOW_LEN);
+                for (row_index, row) in sequence.iter().enumerate() {
+                    let Some(values) = row.as_array() else {
+                        return Err(NexusError::Input(
+                            self.model_id.to_string(),
+                            format!("http_sequence row {row_index} is not an array"),
+                        ));
+                    };
+                    if values.len() != crate::http_sequence::FEATURE_WIDTH {
+                        return Err(NexusError::Input(
+                            self.model_id.to_string(),
+                            format!(
+                                "http_sequence row {row_index} has {} features, expected {}",
+                                values.len(),
+                                crate::http_sequence::FEATURE_WIDTH
+                            ),
+                        ));
+                    }
+                    let mut parsed = [0.0; crate::http_sequence::FEATURE_WIDTH];
+                    for (feature_index, value) in values.iter().enumerate() {
+                        let Some(value) = value.as_f64() else {
+                            return Err(NexusError::Input(
+                                self.model_id.to_string(),
+                                format!(
+                                    "http_sequence value at row {row_index}, feature {feature_index} is not numeric"
+                                ),
+                            ));
+                        };
+                        parsed[feature_index] = value as f32;
+                    }
+                    rows.push(parsed);
+                }
+                let preprocessing = self
+                    .runner
+                    .entry(self.model_id)
+                    .and_then(|entry| entry.preprocessing.as_ref())
+                    .filter(|preprocessing| {
+                        preprocessing.mean.len() == crate::http_sequence::FEATURE_WIDTH
+                            && preprocessing.std.len() == crate::http_sequence::FEATURE_WIDTH
+                    })
+                    .ok_or_else(|| {
+                        NexusError::Input(
+                            self.model_id.to_string(),
+                            "the bundle has no 16-feature normalization contract".into(),
+                        )
+                    })?;
+                let values = crate::http_sequence::normalize_sequence(
+                    &rows,
+                    &preprocessing.mean,
+                    &preprocessing.std,
+                )
+                .map_err(|error| NexusError::Input(self.model_id.to_string(), error))?;
+                Ok(Some((
+                    Feeds::Sequence {
+                        time: crate::http_sequence::WINDOW_LEN,
+                        width: crate::http_sequence::FEATURE_WIDTH,
+                        values,
+                    },
+                    false,
+                    "16-request HTTP sequence with request-time response fields zeroed; only completed proxy transactions are retained",
                 )))
             }
             _ => Ok(None),

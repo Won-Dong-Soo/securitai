@@ -1,10 +1,9 @@
 //! Golden parity between `tract` (the shipped runtime) and `onnxruntime` (the
 //! reference used by the training project).
 //!
-//! The fixture holds a deterministic input per model and the probabilities
-//! `onnxruntime` produced for it. If `tract` cannot execute a graph, or executes
-//! it differently, this test fails — and the model must then be reported as
-//! unavailable rather than silently substituted.
+//! The fixture holds deterministic inputs and `onnxruntime` probabilities for
+//! models with saved goldens. A newer model without a golden gets an explicit
+//! shape/inference smoke check until reference outputs are available.
 
 use securitai_nexus::{Feeds, Runner};
 use serde_json::Value;
@@ -71,7 +70,15 @@ fn feeds_for(model_id: &str, inputs: &Value) -> Feeds {
         "D_semantic_hdfs" => Feeds::Tokens {
             values: ints(&inputs["tokens"][0]),
         },
-        other => {
+        "F_http_sequence" => {
+            let rows = matrix(&inputs["sequence"][0]);
+            Feeds::Sequence {
+                time: rows.len(),
+                width: rows.first().map(Vec::len).unwrap_or(0),
+                values: rows.concat(),
+            }
+        }
+        "E_graph_hdfs" | "E_graph_optc" => {
             let rows = matrix(&inputs["x"]);
             Feeds::Graph {
                 x_width: rows.first().map(Vec::len).unwrap_or(0),
@@ -81,13 +88,14 @@ fn feeds_for(model_id: &str, inputs: &Value) -> Feeds {
                 weight: floats(&inputs["weight"]),
             }
         }
+        other => panic!("no golden input for model {other}"),
     }
 }
 
 /// Runs every model in the real bundle. Skipped (with a message) when the
 /// read-only training bundle is not present on this machine.
 #[test]
-fn tract_matches_onnxruntime_on_every_bundled_model() {
+fn bundled_models_have_parity_smoke_or_unavailable_status() {
     let Some(dir) = securitai_nexus::default_bundle_dir() else {
         eprintln!("NEXUS bundle not found; set SECURITAI_NEXUS_BUNDLE to run this test");
         return;
@@ -132,10 +140,42 @@ fn tract_matches_onnxruntime_on_every_bundled_model() {
         );
     }
 
+    let mut smoke_checked = 0usize;
+    for model_id in runner.model_ids() {
+        if golden.get(&model_id).is_some() || !runner.is_available(&model_id) {
+            continue;
+        }
+        assert_eq!(
+            model_id, "F_http_sequence",
+            "new bundle model needs a reference fixture or an explicit smoke check"
+        );
+        let output = runner
+            .infer(
+                &model_id,
+                &Feeds::Sequence {
+                    time: securitai_nexus::http_sequence::WINDOW_LEN,
+                    width: securitai_nexus::http_sequence::FEATURE_WIDTH,
+                    values: vec![
+                        0.0;
+                        securitai_nexus::http_sequence::WINDOW_LEN
+                            * securitai_nexus::http_sequence::FEATURE_WIDTH
+                    ],
+                },
+            )
+            .expect("F sequence graph accepts its declared shape");
+        assert!(
+            !output.probabilities.is_empty()
+                && output.probabilities.iter().all(|value| value.is_finite()),
+            "F must produce finite probabilities"
+        );
+        smoke_checked += 1;
+        eprintln!("{model_id:22} executable smoke (no ONNX Runtime golden yet)");
+    }
+
     assert_eq!(
-        checked + runner.unavailable().len(),
+        checked + smoke_checked + runner.unavailable().len(),
         runner.model_ids().len(),
-        "every bundled model must be either parity-checked or reported unavailable"
+        "every bundled model must be parity-checked, smoke-checked, or reported unavailable"
     );
     // The transformer is the only graph this runtime cannot execute today;
     // if that changes, the test output shows it and this assertion is the

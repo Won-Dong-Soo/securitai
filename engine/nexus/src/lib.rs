@@ -1,12 +1,12 @@
 //! Seruritai Security — NEXUS model runtime.
 //!
-//! Serves the five previously trained models (A–E, seven ONNX files) with
+//! Serves the six previously trained model families (A–F, eight ONNX files) with
 //! `tract`, in-process and offline. Nothing here trains, fine-tunes or rewrites
 //! a model: the bundle is read-only input, verified by SHA-256 before use.
 //!
 //! ## What these models actually are
 //!
-//! Measured from the bundle and the training metrics, not from the A–E names:
+//! Measured from the bundle and the training metrics, not from the A–F names:
 //!
 //! | model | input | trained on |
 //! |---|---|---|
@@ -15,15 +15,17 @@
 //! | `C_flow_cicids2017` / `C_flow_unsw_nb15` | 24 / 26 flow statistics | CICIDS2017, UNSW-NB15 |
 //! | `D_semantic_hdfs` | 32 log-template tokens | LogHub HDFS |
 //! | `E_graph_optc` / `E_graph_hdfs` | node features + edges | OpTC provenance, HDFS blocks |
+//! | `F_http_sequence` | 16 × 16 HTTP request sequence | CAPEC HTTP corpus |
 //!
-//! None of them was trained on HTTP requests or responses. [`applicability`]
-//! records that honestly and decides what each model may contribute to a web
-//! decision, instead of feeding every model numbers it never saw in training.
+//! A–E were not trained on HTTP traffic. F is the HTTP-native sequence model;
+//! [`applicability`] limits it to request context and prevents it from blocking
+//! on its own.
 
 pub mod analyzers;
 pub mod applicability;
 pub mod flow;
 pub mod graph;
+pub mod http_sequence;
 pub mod manifest;
 pub mod pe;
 pub mod runtime;

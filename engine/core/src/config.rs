@@ -44,11 +44,11 @@ pub struct EngineConfig {
     pub enforcement: EnforcementMode,
     pub redaction: RedactionPolicy,
     /// Directory of an exported local model bundle (see
-    /// `scripts/export_models.py`). `None` keeps the engine rule-only; a
+    /// `scripts/export_models.py`). `None` skips this static HTTP bundle; a
     /// configured bundle is loaded only when the licence allows AI analysis.
     #[serde(default)]
     pub models_dir: Option<PathBuf>,
-    /// Directory of the NEXUS bundle (models A–E). Read-only input from the
+    /// Directory of the NEXUS bundle (models A–F). Read-only input from the
     /// training project; never copied or modified.
     #[serde(default)]
     pub nexus_bundle: Option<PathBuf>,

@@ -10,7 +10,7 @@
 | 3 | Web Protection | **부분 완료** | HTTP/1.1 파서(`securitai-waf`: 스머글링·폴딩·크기 거부), forward/reverse 프록시(`proxy run`, block→403, hold→통과·기록, 엔진 실패 시 503), 미들웨어 진입점(`inspect`). HTTPS CONNECT는 기본 불투명 터널이며 `--mitm-host` 지정 호스트에 한해 선택적 TLS 종단을 지원합니다. 임시 CA/loopback 원본을 사용한 MITM 통합 테스트는 통과했으며, CA 배포·운영 및 실제 배포 환경 검증은 남아 있습니다. |
 | 4 | Network Protection | **부분 완료** | 로컬 DNS 포워더(`net dns`, block→NXDOMAIN, hold→통과), `netstat` TCP 연결 수집 + 선택적 평가(`net connections --scan`). **시스템 전역 필터는 미구현**: Network Extension 필요 |
 | 5 | Behavior Protection | **완료** | 상한/TTL 문맥 저장(`engine/context`), 프로세스 폭주 탐지 → `system_behavior` 이벤트, 사건 그룹화(`record_incident` upsert), CLI `incidents` |
-| 6 | AI Integration | **부분 완료** (임시 모델 + 별도 NEXUS 트랙) | 사용자 제공 joblib → Rust 번들 변환(`scripts/export_models.py`) + `engine/ai` HTTP 요청 추론. 별도 `engine/nexus`는 7개 A–E ONNX 모델을 프록시-derived feature로 제한 적용. NEXUS 실제 번들 parity는 6/7 성공, D HDFS 모델은 inference panic으로 unavailable; 프록시 어댑터의 학습 파이프라인 parity는 미검증. network anomaly·behavior extractor는 재현 불가 사유와 함께 미서빙. 정확도 미측정 |
+| 6 | AI Integration | **부분 완료** (임시 모델 + 별도 NEXUS 트랙) | 사용자 제공 joblib → Rust 번들 변환(`scripts/export_models.py`) + `engine/ai` HTTP 요청 추론. 별도 `engine/nexus`는 A–F 8개 ONNX 모델을 프록시 feature로 제한 적용하며, F의 HTTP sequence 어댑터는 16개 요청을 요구하고 context 점수만 제공합니다. 기존 A–E 번들 parity는 6/7 성공, D HDFS 모델은 inference panic으로 unavailable; F 어댑터와 학습 데이터 전체 간 replay parity는 미검증. network anomaly·behavior extractor는 재현 불가 사유와 함께 미서빙. 정확도 미측정 |
 | 7 | Licensing / Premium | **완료** | Ed25519 서명 라이선스(오프라인 검증), 기기 바인딩, 7일 오프라인 유예, `license_cache` 영속화, `license status/activate/deactivate/issue`. Free tier는 항상 완전 동작 |
 | 8 | GUI / Productization | **부분 완료** | loopback 읽기 전용 웹 대시보드(토큰·Host/Origin 검사·CSP, TS 클라이언트), 서명 업데이트 검증/적용/롤백, 설치 스크립트(`scripts/install.sh`), macOS LaunchAgent 설치(`agent service`, plist 생성 + `plutil -lint`, 자동 로드 안 함). **데스크톱 GUI 미구현**, **업데이트 다운로드 미구현** |
 | 9 | Cross-platform | **부분 완료** | `agents/platform` trait + 공용 관찰 루프. macOS/Linux 관찰 구현, Windows는 `notify` + `tasklist /fo csv` 관찰 구현(Windows 빌드에서만 capability 보고). **Windows 실제 하드웨어 미검증**, 부모 PID 미제공으로 트리 문맥 퇴화, 실행 전 차단은 전 플랫폼 없음 |
@@ -20,7 +20,7 @@
 | 항목 | 검증 방법 | 결과 |
 |---|---|---|
 | 전체 빌드 | `cargo build --workspace` | 경고 0 |
-| 전체 테스트 | `cargo test --workspace --no-fail-fast` | **347개 통과, 1 ignored, 실패 0** |
+| 전체 테스트 | `cargo test --workspace --no-fail-fast` | **357개 통과, 2 ignored, 실패 0** |
 | 격리/복구 | 임시 DB에서 `quarantine add` → `list` → `restore --target` → `cmp` | 복원본이 원본과 바이트 동일, `restored` 표시 |
 | 사건 그룹화 | SQLi 이벤트 2건(동일 `context_id`) 인제스트 → `incidents` | `high / open / Blocked activity in ctx:demo` |
 | 라이선스 | `license issue --dev-key` → `activate` → `status` | `tier premium`, 만료일 표시 |

@@ -120,7 +120,7 @@ pub struct SecurityEngine {
     entitlement: Arc<dyn Entitlement>,
     license_state: LicenseState,
     ai: AiState,
-    /// The A–E bundle, when one is configured and executable.
+    /// The A–F bundle, when one is configured and executable.
     nexus: Option<NexusState>,
     /// Bounded behaviour context used for incident grouping (Phase 5).
     context: Mutex<ContextStore>,
@@ -278,9 +278,8 @@ impl SecurityEngine {
                 },
             },
         };
-        // The five NEXUS models (seven graphs) are a separate bundle with its
-        // own licence gate. They are loaded in addition to the HTTP classifier,
-        // never instead of it.
+        // The NEXUS bundle is separate from the static HTTP classifier and has
+        // its own licence gate. It is loaded in addition to that classifier.
         let mut nexus = None;
         if let Some(dir) = config.nexus_bundle.clone() {
             if !entitlement.allows_ai_analysis() {
@@ -398,7 +397,7 @@ impl SecurityEngine {
         &self.ai
     }
 
-    /// The A–E bundle state, when one was configured.
+    /// The A–F bundle state, when one was configured.
     pub fn nexus_state(&self) -> Option<&NexusState> {
         self.nexus.as_ref()
     }

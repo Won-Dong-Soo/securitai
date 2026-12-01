@@ -123,7 +123,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | `engine/core`, `event`, `rules`, `policy`, `risk`, `storage` | 구현 |
 | `engine/context` | 구현 (상한/TTL 문맥, 폭주 탐지, 사건 그룹화) |
 | `engine/inference` | `engine/ai` (TF-IDF·수치·원-핫·OvR 추론) 및 `engine/nexus` (NEXUS ONNX 모델 런타임)로 구현 |
-| `engine/nexus` | 구현 (7개 데이터셋별 모델 아티팩트 로드, 모델별 적용성·방향·기여도 제한) |
+| `engine/nexus` | 구현 (8개 데이터셋별 모델 아티팩트 로드, 모델별 적용성·방향·기여도 제한) |
 | `engine/enforcement` | 구현 (capability 정직 보고 + 복사 기반 격리. 실행 전 차단 훅은 없음) |
 | `engine/runtime` | 계획서에 없음 — 조합 루트로 추가 |
 | `adapters/file` | 구현 (FSEvents 감시, 필터, 이벤트 매핑) |
@@ -162,7 +162,7 @@ SecurityEvent ─► EventRow(24컬럼) ─┬─ 텍스트 13열 조합 ─► 
 
 ### NEXUS 데이터셋 모델 (`engine/nexus`)
 
-NEXUS는 `engine/ai`의 HTTP 분류 모델과 다른 트랙입니다. 번들에는 A–E 다섯 데이터셋 계열의 7개 모델 아티팩트가 있습니다: A EMBER PE, B CSE-CIC-IDS2018 sequence, C CICIDS2017/UNSW-NB15 flow, D HDFS log-template tokens, E OpTC provenance/HDFS graph. `nexus status`와 `nexus verify`는 번들·적용성 및 실행 가능성을 보고합니다.
+NEXUS는 `engine/ai`의 정적 HTTP 분류 모델과 별도 트랙입니다. 번들에는 A–F 여섯 데이터셋 계열의 8개 모델 아티팩트가 있습니다: A EMBER PE, B CSE-CIC-IDS2018 sequence, C CICIDS2017/UNSW-NB15 flow, D HDFS log-template tokens, E OpTC provenance/HDFS graph, F HTTP request sequence. `nexus status`와 `nexus verify`는 번들·적용성 및 실행 가능성을 보고합니다.
 
 현재 프록시 적용성 제한은 다음과 같습니다.
 
@@ -175,10 +175,11 @@ NEXUS는 `engine/ai`의 HTTP 분류 모델과 다른 트랙입니다. 번들에�
 | D `D_semantic_hdfs` | HDFS 토큰화 모델 | HTTP에 적용하지 않음 |
 | E `E_graph_optc` | client IP + destination별 프록시 호스트 활동 그래프 | 학습 provenance graph와 다른 입력이며 기록만, 가중치 0 |
 | E `E_graph_hdfs` | HDFS 블록-데이터노드 그래프 | HTTP에 적용하지 않음 |
+| F `F_http_sequence` | 동일 client IP + destination + port + UA family 세션의 최근 요청 16개 | 학습 feature order, regex, 코드, response-blind 최신 행 및 manifest 정규화를 적용. 완전한 연속 시퀀스에서만 실행하며 context 기여도만 제공해 단독 차단 불가 |
 
 **수정된 상태 혼합 결함 (과거 심각도 P2/중간):** 이전 구현은 `Proxy` 인스턴스마다 하나의 `Mutex<DestinationWindow>`를 공유해 B의 과거 flow window와 E의 host graph에 여러 클라이언트·목적지의 관측이 섞일 수 있었습니다. 현재는 client IP + destination hostname + port 키로 상태를 분리하고 최대 1,024개 컨텍스트를 유지하며, 용량 초과 시 가장 오래된 컨텍스트부터 제거합니다. 코드 근거는 이전 단일 window와 현재 `ObservationKey`/`ObservationWindows`, 그리고 proxy isolation 회귀 테스트입니다. 영향은 B의 review 증거와 E의 기록 맥락 오염이었습니다. B는 review 상한·E는 기록 전용이어서 직접 차단 영향은 제한됐습니다. 같은 IP를 공유하는 프로세스들은 네트워크 정보만으로 구분할 수 없으므로 하나의 클라이언트로 취급됩니다.
 
-프록시 어댑터는 `duration_us=0`, 요청/응답 본문 길이 기반 바이트 수, 요청당 1 observation을 사용하며 패킷 수·간격·TCP 플래그 등을 관찰하지 못합니다. E 그래프의 `distinct_paths`는 실제 고유 경로 수가 아니라 요청마다 증가하고, `total_latency_ms`도 실제 지연 대신 1씩 증가합니다. B/C 모델의 tensor shape와 inference 출력 패리티는 확인했지만, 실제 프록시 피처 어댑터와 각 학습 파이프라인 간 parity는 입증되지 않았습니다. 로컬 `cargo test -p securitai-nexus --test parity -- --nocapture` 실행에서는 7개 중 6개 모델이 ONNX Runtime과 parity를 보고했고, `D_semantic_hdfs`는 추론 라이브러리가 입력에서 panic해 unavailable로 보고됐습니다. 이 검사는 proxy feature adapter의 학습 데이터 parity를 검증하는 테스트가 아닙니다.
+프록시의 B/C flow 어댑터는 `duration_us=0`, 요청/응답 본문 길이 기반 바이트 수, 요청당 1 observation을 사용하며 패킷 수·간격·TCP 플래그 등을 관찰하지 못합니다. E 그래프의 `distinct_paths`는 실제 고유 경로 수가 아니라 요청마다 증가하고, `total_latency_ms`도 실제 지연 대신 1씩 증가합니다. F는 학습된 HTTP feature order·정규화와 16개 요청 입력 shape를 구현하지만, 블록되었거나 upstream 응답을 받지 못한 요청은 history에서 제외되고 전체 학습 파이프라인 replay parity는 입증되지 않았습니다. 모든 NEXUS model contribution은 기존 applicability/weight 제한을 따릅니다. 로컬 `cargo test -p securitai-nexus --test parity -- --nocapture` 기준 기존 A–E 모델은 7개 중 6개가 ONNX Runtime과 parity를 보고했고, `D_semantic_hdfs`는 추론 라이브러리가 입력에서 panic해 unavailable로 보고됐습니다. 이 parity 검사는 proxy feature adapter의 학습 데이터 parity를 검증하는 테스트가 아닙니다.
 
 ### 감사 로그 헤드 고정
 

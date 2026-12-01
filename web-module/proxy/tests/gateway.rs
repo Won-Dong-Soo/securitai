@@ -467,7 +467,7 @@ async fn rejects_oversized_and_malformed_requests() {
 
 #[tokio::test]
 #[ignore = "manual probe requiring a hash-verified local NEXUS bundle"]
-async fn nexus_enabled_login_is_allowed_and_sqli_is_blocked() {
+async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
     let bundle = std::env::var_os("SECURITAI_NEXUS_BUNDLE")
         .expect("set SECURITAI_NEXUS_BUNDLE to a verified local bundle");
     let benign_login = "username=alice&password=dummy1234";
@@ -501,8 +501,21 @@ async fn nexus_enabled_login_is_allowed_and_sqli_is_blocked() {
             engine.clone(),
         )
         .await;
+        if expected_status == 200 {
+            let first_login = format!(
+                "POST / HTTP/1.1\r\nHost: example.test\r\nUser-Agent: Mozilla/5.0 Chrome/123.0\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{benign_login}",
+                benign_login.len()
+            );
+            let response = exchange(addr, first_login.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        for _ in 0..15 {
+            let baseline = b"GET /health HTTP/1.1\r\nHost: example.test\r\nUser-Agent: Mozilla/5.0 Chrome/123.0\r\nConnection: close\r\n\r\n";
+            let response = exchange(addr, baseline).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
         let request = format!(
-            "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://example.test\r\nReferer: http://example.test/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: example.test\r\nUser-Agent: Mozilla/5.0 Chrome/123.0\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://example.test\r\nReferer: http://example.test/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let response = exchange(addr, request.as_bytes()).await;
@@ -511,7 +524,7 @@ async fn nexus_enabled_login_is_allowed_and_sqli_is_blocked() {
         let connection = rusqlite::Connection::open(engine.storage().path()).unwrap();
         let (transaction_id, decision, risk): (String, String, f64) = connection
             .query_row(
-                "SELECT transaction_id, request_decision, request_risk FROM transactions LIMIT 1",
+                "SELECT transaction_id, request_decision, request_risk FROM transactions ORDER BY rowid DESC LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -573,9 +586,20 @@ async fn nexus_enabled_login_is_allowed_and_sqli_is_blocked() {
                 .any(|inference| inference["model_id"] == "C_flow_cicids2017"),
             "expected the configured NEXUS analyzer to run"
         );
+        assert!(
+            inferences.iter().any(|inference| {
+                inference["model_id"] == "F_http_sequence"
+                    && inference["applicable"] == true
+            }),
+            "expected F to run on the complete request history: {}",
+            serde_json::to_string(&inferences).unwrap()
+        );
         if expected_status == 200 {
             assert_eq!(decision, "allow");
-            assert_eq!(risk, 0.0);
+            assert!(
+                risk <= 15.0,
+                "context risk should remain below allow threshold: {risk}"
+            );
             assert_eq!(matched_rules, "[]");
         } else {
             assert_eq!(decision, "block");
@@ -587,7 +611,7 @@ async fn nexus_enabled_login_is_allowed_and_sqli_is_blocked() {
         }
         assert_eq!(
             upstream_hits.load(Ordering::SeqCst),
-            usize::from(expected_status == 200)
+            15 + 2 * usize::from(expected_status == 200)
         );
     }
 }
