@@ -1,4 +1,4 @@
-//! Seruritai Security — bidirectional web security gateway.
+//! Securitai Security — bidirectional web security gateway.
 //!
 //! Two deployment shapes share one pipeline:
 //!
@@ -25,6 +25,7 @@ pub mod tls;
 use securitai_core::Priority;
 use securitai_nexus::flow::FlowObservation;
 use securitai_nexus::graph::{self, HostActivity};
+use securitai_nexus::http;
 use securitai_nexus::pe;
 use securitai_policy::PolicyDecision;
 use securitai_runtime::{Direction, ProxyMode, SecurityEngine, TlsMode, TransactionMeta};
@@ -76,7 +77,7 @@ impl ProxyConfig {
             read_timeout: Duration::from_secs(10),
             enforce: true,
             mitm_hosts: Vec::new(),
-            ca_dir: std::env::temp_dir().join("seruritai-ca"),
+            ca_dir: std::env::temp_dir().join("securitai-ca"),
             max_inspect_body: 1024 * 1024,
         }
     }
@@ -91,7 +92,7 @@ impl ProxyConfig {
             read_timeout: Duration::from_secs(10),
             enforce: true,
             mitm_hosts: Vec::new(),
-            ca_dir: std::env::temp_dir().join("seruritai-ca"),
+            ca_dir: std::env::temp_dir().join("securitai-ca"),
             max_inspect_body: 1024 * 1024,
         }
     }
@@ -148,6 +149,74 @@ struct DestinationWindow {
     flows: VecDeque<FlowObservation>,
     hosts: HashMap<String, HostActivity>,
     client: HostActivity,
+    /// Last completed HTTP requests per client address, for F.
+    http: HashMap<String, HttpSession>,
+}
+
+/// A client's HTTP session: the last completed request rows plus the session
+/// boundary markers the training data used (300 s gap, host or UA-family change).
+#[derive(Default)]
+struct HttpSession {
+    rows: VecDeque<[f32; 16]>,
+    last_ts: i64,
+    started_at: i64,
+    count: u32,
+    host: String,
+    family: &'static str,
+}
+
+impl HttpSession {
+    fn starts_new(&self, timestamp: i64, host: &str, family: &'static str) -> bool {
+        self.last_ts == 0
+            || timestamp.saturating_sub(self.last_ts) > 300_000
+            || self.host != host
+            || self.family != family
+    }
+
+    fn reset(&mut self, timestamp: i64) {
+        self.rows.clear();
+        self.last_ts = 0;
+        self.started_at = timestamp;
+        self.count = 0;
+    }
+
+    /// The three temporal features for the request that is about to be scored.
+    /// `count` survives the 32-row retention cap, unlike `rows.len()`.
+    fn sample(&self, timestamp: i64) -> (f64, f64, f32) {
+        let dt = if self.last_ts == 0 {
+            0.0
+        } else {
+            ((timestamp.saturating_sub(self.last_ts)) as f64 / 1000.0).clamp(0.0, 3600.0)
+        };
+        let elapsed = if self.started_at == 0 {
+            0.0
+        } else {
+            ((timestamp.saturating_sub(self.started_at)) as f64 / 1000.0).clamp(0.0, 3600.0)
+        };
+        (dt, elapsed, self.count as f32)
+    }
+}
+
+fn http_row(
+    request: &ParsedRequest,
+    user_agent: &str,
+    status: u16,
+    resp_bytes: u64,
+    dt_seconds: f64,
+    session_elapsed_seconds: f64,
+    session_position: f32,
+) -> [f32; 16] {
+    http::row(&http::HttpObservation {
+        path: http::request_path(&request.target),
+        method: &request.method,
+        body_len: request.body.len(),
+        user_agent,
+        status,
+        resp_bytes,
+        dt_seconds,
+        session_elapsed_seconds,
+        session_position,
+    })
 }
 
 /// The gateway.
@@ -169,14 +238,12 @@ impl Proxy {
             match tls::CertificateAuthority::load_or_create(&config.ca_dir) {
                 Ok(ca) => Some(Arc::new(ca)),
                 Err(error) => {
-                    eprintln!("seruritai: TLS inspection disabled: {error}");
+                    eprintln!("securitai: TLS inspection disabled: {error}");
                     None
                 }
             }
         };
-        let connector = ca
-            .as_ref()
-            .and_then(|_| tls::upstream_connector().ok());
+        let connector = ca.as_ref().and_then(|_| tls::upstream_connector().ok());
         Self {
             engine,
             config,
@@ -241,12 +308,7 @@ impl Proxy {
                     return Err(error);
                 }
             };
-        let request = match parse_head(
-            &head,
-            &self.config.limits,
-            "http",
-            &peer.ip().to_string(),
-        ) {
+        let request = match parse_head(&head, &self.config.limits, "http", &peer.ip().to_string()) {
             Ok(request) => request,
             Err(error) => {
                 respond_error(&mut stream, 400, "malformed request").await;
@@ -315,7 +377,11 @@ impl Proxy {
                 return Ok(());
             }
         };
-        let scheme = if tls_mode == TlsMode::Plain { "http" } else { "https" };
+        let scheme = if tls_mode == TlsMode::Plain {
+            "http"
+        } else {
+            "https"
+        };
 
         let meta = TransactionMeta::new(
             peer.to_string(),
@@ -328,39 +394,41 @@ impl Proxy {
 
         // ---- request direction
         let mut event = build_event(&request, &peer.ip().to_string(), Priority::Normal);
-        event.features.insert("scheme".into(), Value::String(scheme.into()));
+        event
+            .features
+            .insert("scheme".into(), Value::String(scheme.into()));
         event.features.insert(
             "transaction_id".into(),
             Value::String(meta.transaction_id.clone()),
         );
-        event.features.insert(
-            "direction".into(),
-            Value::String("request".into()),
-        );
+        event
+            .features
+            .insert("direction".into(), Value::String("request".into()));
         event.context_id = Some(format!("txn:{}", meta.transaction_id));
         sanitize_body(&mut event, &request.body);
         self.attach_features(&mut event, &host, &port, &request, &request.body);
 
-        let request_outcome = match self
-            .engine
-            .evaluate_direction(&meta, Direction::Request, &event, &request.body)
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // Fail closed for the protected path: never relay an
-                // uninspected request.
-                respond_error(&mut client, 503, "security engine unavailable").await;
-                let _ = self.engine.finish_transaction(
-                    &meta,
-                    "error",
-                    started.elapsed().as_millis() as i64,
-                    Some(&error.to_string()),
-                    0,
-                    0,
-                );
-                return Ok(());
-            }
-        };
+        let request_outcome =
+            match self
+                .engine
+                .evaluate_direction(&meta, Direction::Request, &event, &request.body)
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // Fail closed for the protected path: never relay an
+                    // uninspected request.
+                    respond_error(&mut client, 503, "security engine unavailable").await;
+                    let _ = self.engine.finish_transaction(
+                        &meta,
+                        "error",
+                        started.elapsed().as_millis() as i64,
+                        Some(&error.to_string()),
+                        0,
+                        0,
+                    );
+                    return Ok(());
+                }
+            };
         let request_decision = self
             .engine
             .effective_decision(request_outcome.decision, self.config.enforce);
@@ -440,8 +508,13 @@ impl Proxy {
             let lower = name.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
-                "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding"
-                    | "content-length" | "upgrade" | "proxy-authorization"
+                "connection"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "upgrade"
+                    | "proxy-authorization"
             ) {
                 continue;
             }
@@ -516,22 +589,31 @@ impl Proxy {
                 response.truncated = true;
             }
         }
-        self.stats.responses_inspected.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .responses_inspected
+            .fetch_add(1, Ordering::Relaxed);
 
-        let mut response_event =
-            build_response_event(&response, &request, &peer.ip().to_string(), &meta.transaction_id, Priority::Normal);
+        let mut response_event = build_response_event(
+            &response,
+            &request,
+            &peer.ip().to_string(),
+            &meta.transaction_id,
+            Priority::Normal,
+        );
         sanitize_body(&mut response_event, &response.body);
         self.attach_features(&mut response_event, &host, &port, &request, &response.body);
 
-        let response_outcome = self
-            .engine
-            .evaluate_direction(&meta, Direction::Response, &response_event, &response.body);
+        let response_outcome = self.engine.evaluate_direction(
+            &meta,
+            Direction::Response,
+            &response_event,
+            &response.body,
+        );
 
         let response_decision = match &response_outcome {
-            Ok(outcome) => {
-                self.engine
-                    .effective_decision(outcome.decision, self.config.enforce)
-            }
+            Ok(outcome) => self
+                .engine
+                .effective_decision(outcome.decision, self.config.enforce),
             Err(_) => PolicyDecision::AllowAndLog,
         };
 
@@ -598,7 +680,15 @@ impl Proxy {
         let _ = client.shutdown().await;
         self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
 
-        self.observe(&host, &port, &request, &response, &meta);
+        self.observe(
+            &host,
+            &port,
+            &request,
+            &response,
+            &meta,
+            &peer.ip().to_string(),
+            event.timestamp,
+        );
         let _ = self.engine.finish_transaction(
             &meta,
             "completed",
@@ -658,21 +748,21 @@ impl Proxy {
                     return Ok(());
                 }
             };
-            let (sent, received) = match tokio::io::copy_bidirectional(&mut stream, &mut upstream).await
-            {
-                Ok((a, b)) => (a as i64, b as i64),
-                Err(error) => {
-                    let _ = self.engine.finish_transaction(
-                        &meta,
-                        "error",
-                        started.elapsed().as_millis() as i64,
-                        Some(&error.to_string()),
-                        0,
-                        0,
-                    );
-                    return Ok(());
-                }
-            };
+            let (sent, received) =
+                match tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
+                    Ok((a, b)) => (a as i64, b as i64),
+                    Err(error) => {
+                        let _ = self.engine.finish_transaction(
+                            &meta,
+                            "error",
+                            started.elapsed().as_millis() as i64,
+                            Some(&error.to_string()),
+                            0,
+                            0,
+                        );
+                        return Ok(());
+                    }
+                };
             let _ = self.engine.finish_transaction(
                 &meta,
                 "tunneled",
@@ -699,41 +789,42 @@ impl Proxy {
         let acceptor = match ca.acceptor_for(&host) {
             Ok(acceptor) => acceptor,
             Err(error) => {
-                eprintln!("seruritai: certificate for {host} failed: {error}");
+                eprintln!("securitai: certificate for {host} failed: {error}");
                 respond_error(&mut stream, 500, "cannot issue a certificate").await;
                 return Ok(());
             }
         };
-        let tls_stream = match tokio::time::timeout(self.config.read_timeout, acceptor.accept(stream)).await
-        {
-            Ok(Ok(stream)) => stream,
-            _ => {
-                // The client refused our certificate (pin, or no trust). This is
-                // a finding to report, not a reason to bypass anything.
-                self.stats.tls_failures.fetch_add(1, Ordering::Relaxed);
-                let rejected = TransactionMeta::new(
-                    peer.to_string(),
-                    self.config.mode,
-                    TlsMode::Mitm,
-                    host.clone(),
-                    port,
-                );
-                let _ = self.engine.begin_transaction(&rejected);
-                let _ = self.engine.finish_transaction(
-                    &rejected,
-                    "tls_client_rejected",
-                    started.elapsed().as_millis() as i64,
-                    Some("client aborted the TLS handshake after our certificate"),
-                    0,
-                    0,
-                );
-                return Ok(());
-            }
-        };
+        let tls_stream =
+            match tokio::time::timeout(self.config.read_timeout, acceptor.accept(stream)).await {
+                Ok(Ok(stream)) => stream,
+                _ => {
+                    // The client refused our certificate (pin, or no trust). This is
+                    // a finding to report, not a reason to bypass anything.
+                    self.stats.tls_failures.fetch_add(1, Ordering::Relaxed);
+                    let rejected = TransactionMeta::new(
+                        peer.to_string(),
+                        self.config.mode,
+                        TlsMode::Mitm,
+                        host.clone(),
+                        port,
+                    );
+                    let _ = self.engine.begin_transaction(&rejected);
+                    let _ = self.engine.finish_transaction(
+                        &rejected,
+                        "tls_client_rejected",
+                        started.elapsed().as_millis() as i64,
+                        Some("client aborted the TLS handshake after our certificate"),
+                        0,
+                        0,
+                    );
+                    return Ok(());
+                }
+            };
 
         // Read the decrypted request and inspect it like plain HTTP.
         let mut boxed: BoxStream = Box::new(tls_stream);
-        let (head, leftover) = match read_head(&mut boxed, self.config.limits.max_head_bytes).await {
+        let (head, leftover) = match read_head(&mut boxed, self.config.limits.max_head_bytes).await
+        {
             Ok(value) => value,
             Err(_) => return Ok(()),
         };
@@ -765,7 +856,8 @@ impl Proxy {
             body.extend_from_slice(&rest);
         }
         request.body = body;
-        self.handle_http(boxed, request, peer, TlsMode::Mitm, Some((host, port))).await
+        self.handle_http(boxed, request, peer, TlsMode::Mitm, Some((host, port)))
+            .await
     }
 
     // ------------------------------------------------------------- internals
@@ -876,15 +968,19 @@ impl Proxy {
             }
         }
 
-        let window = self
+        let mut window = self
             .windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // On the request path the response has not been read yet: reporting
+        // the request body as backward bytes would invent a down/up ratio of
+        // 1 for every upload. Only the response event knows that direction.
+        let response_side = event.feature_str("direction") == Some("response");
         let now = FlowObservation {
             dst_port: *port,
             duration_us: 0,
             bytes_fwd: request.body.len() as u64,
-            bytes_bwd: body.len() as u64,
+            bytes_bwd: if response_side { body.len() as u64 } else { 0 },
             request_count: 1,
             more_fragments: false,
         };
@@ -898,12 +994,13 @@ impl Proxy {
                 "requests": now.request_count,
             }),
         );
-        let history: Vec<Value> = window
-            .flows
+        // B is a sequence model whose newest timestep is the request being
+        // decided, so the current observation is appended after the completed
+        // flows. Dropping it made B skip the first request entirely and score
+        // a window that ended at the previous one.
+        let sequence = flow_sequence(&window.flows, now);
+        let history: Vec<Value> = sequence
             .iter()
-            .rev()
-            .take(16)
-            .rev()
             .map(|flow| {
                 json!({
                     "dst_port": flow.dst_port,
@@ -914,16 +1011,13 @@ impl Proxy {
                 })
             })
             .collect();
-        if !history.is_empty() {
-            event.features.insert("flow_window".into(), Value::Array(history));
-        }
+        event
+            .features
+            .insert("flow_window".into(), Value::Array(history));
         if let Some(graph) = graph::build(
             &window.client,
             &window.hosts.values().cloned().collect::<Vec<_>>(),
         ) {
-            if let Some(object) = event.features.get_mut("host_graph").and_then(Value::as_object_mut) {
-                let _ = object;
-            }
             let mut map = Map::new();
             map.insert("x_width".into(), json!(17));
             map.insert(
@@ -942,12 +1036,59 @@ impl Proxy {
                 "weight".into(),
                 Value::Array(graph.weight.iter().map(|value| json!(value)).collect()),
             );
-            event.features.insert("host_graph".into(), Value::Object(map));
+            event
+                .features
+                .insert("host_graph".into(), Value::Object(map));
         }
-        let _ = host;
+
+        // F: HTTP-native sequence. Built on the request path only, because the
+        // decision is made before the response exists. A full 16-request
+        // window is required; a session that has not reached 16 completed
+        // requests leaves the model not applicable rather than padding with
+        // invented history.
+        if !response_side {
+            let client = event
+                .feature_str("remote_address")
+                .unwrap_or("-")
+                .to_string();
+            let user_agent = request.header("user-agent").unwrap_or("");
+            let family = http::ua_family(user_agent);
+            let session_host = if request.host.is_empty() {
+                host
+            } else {
+                &request.host
+            };
+            let session = window.http.entry(client).or_default();
+            if session.starts_new(event.timestamp, session_host, family) {
+                session.reset(event.timestamp);
+            }
+            let (dt_seconds, session_elapsed, session_position) = session.sample(event.timestamp);
+            let current = http_row(
+                request,
+                user_agent,
+                0,
+                0,
+                dt_seconds,
+                session_elapsed,
+                session_position,
+            );
+            let mut rows: Vec<[f32; 16]> =
+                session.rows.iter().rev().take(15).rev().copied().collect();
+            rows.push(current);
+            if rows.len() == 16 {
+                let values: Vec<f32> = rows.iter().flat_map(|row| row.iter().copied()).collect();
+                event.features.insert(
+                    "http_window".into(),
+                    json!({"time": 16, "width": 16, "values": values}),
+                );
+            }
+            session.host = session_host.to_string();
+            session.family = family;
+        }
     }
 
     /// Updates the observation window after a completed transaction.
+    #[allow(clippy::too_many_arguments)]
     fn observe(
         &self,
         host: &str,
@@ -955,6 +1096,8 @@ impl Proxy {
         request: &ParsedRequest,
         response: &ParsedResponse,
         meta: &TransactionMeta,
+        remote_address: &str,
+        request_ts: i64,
     ) {
         let mut window = self
             .windows
@@ -990,6 +1133,42 @@ impl Proxy {
             entry.tls_requests += 1;
         }
         entry.total_latency_ms += 1;
+
+        // F: record the completed request with the response values the next
+        // window is allowed to see. The current request itself was scored
+        // response-blind, before these values existed.
+        let user_agent = request.header("user-agent").unwrap_or("");
+        let family = http::ua_family(user_agent);
+        let session_host = if request.host.is_empty() {
+            host
+        } else {
+            &request.host
+        };
+        let session = window.http.entry(remote_address.to_string()).or_default();
+        if session.starts_new(request_ts, session_host, family) {
+            session.reset(request_ts);
+        }
+        let (dt_seconds, session_elapsed, session_position) = session.sample(request_ts);
+        let resp_bytes = response
+            .header("content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(response.body.len() as u64);
+        session.rows.push_back(http_row(
+            request,
+            user_agent,
+            response.status,
+            resp_bytes,
+            dt_seconds,
+            session_elapsed,
+            session_position,
+        ));
+        while session.rows.len() > 32 {
+            session.rows.pop_front();
+        }
+        session.count += 1;
+        session.last_ts = request_ts;
+        session.host = session_host.to_string();
+        session.family = family;
     }
 
     pub fn stats(&self) -> ProxyStatsSnapshot {
@@ -1029,10 +1208,26 @@ fn sanitize_body(event: &mut securitai_core::SecurityEvent, body: &[u8]) {
         "body_sha256".into(),
         Value::String(securitai_core::hash::sha256_hex(body)),
     );
-    event.features.insert(
-        "body_size".into(),
-        Value::from(body.len() as i64),
-    );
+    event
+        .features
+        .insert("body_size".into(), Value::from(body.len() as i64));
+}
+
+/// The newest 16 observations, ending with the request being decided.
+fn flow_sequence(
+    history: &VecDeque<FlowObservation>,
+    now: FlowObservation,
+) -> Vec<FlowObservation> {
+    const WINDOW: usize = 16;
+    let mut sequence: Vec<FlowObservation> = history
+        .iter()
+        .rev()
+        .take(WINDOW - 1)
+        .rev()
+        .copied()
+        .collect();
+    sequence.push(now);
+    sequence
 }
 
 fn port_or(port: u16, default: u16) -> u16 {
@@ -1115,9 +1310,7 @@ async fn read_head<S: AsyncRead + Unpin>(
 }
 
 fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 async fn read_exact_timeout<S: AsyncRead + Unpin>(
@@ -1132,7 +1325,7 @@ async fn read_exact_timeout<S: AsyncRead + Unpin>(
 }
 
 async fn respond_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, message: &str) {
-    let body = format!("{{\"error\":\"{message}\",\"engine\":\"seruritai\"}}");
+    let body = format!("{{\"error\":\"{message}\",\"engine\":\"securitai\"}}");
     let response = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
         status_text(status),
@@ -1145,11 +1338,11 @@ async fn respond_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, messa
 
 async fn respond_blocked<S: AsyncWrite + Unpin>(stream: &mut S, reason: &str) {
     let body = format!(
-        "{{\"blocked\":true,\"engine\":\"seruritai\",\"reason\":{}}}",
+        "{{\"blocked\":true,\"engine\":\"securitai\",\"reason\":{}}}",
         serde_json::to_string(reason).unwrap_or_else(|_| "\"blocked\"".to_string())
     );
     let response = format!(
-        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Seruritai-Decision: block\r\n\r\n{}",
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Securitai-Decision: block\r\n\r\n{}",
         body.len(),
         body
     );
@@ -1169,5 +1362,64 @@ fn status_text(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{http_row, HttpSession, ParsedRequest};
+
+    fn close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn session_features_are_zero_based_and_reset_per_session() {
+        let mut session = HttpSession::default();
+        assert!(session.starts_new(1_000, "example.test", "tooling"));
+        session.reset(1_000);
+
+        let (dt, elapsed, position) = session.sample(1_000);
+        close(dt, 0.0);
+        close(elapsed, 0.0);
+        close(position as f64, 0.0);
+
+        // The first completed request advances the count by one.
+        session.count = 1;
+        session.last_ts = 1_000;
+        let (dt, elapsed, position) = session.sample(6_000);
+        close(dt, 5.0);
+        close(elapsed, 5.0);
+        close(position as f64, 1.0);
+
+        // Position is the session ordinal, not the retained-row length.
+        session.count = 40;
+        session.last_ts = 6_000;
+        close(session.sample(7_000).2 as f64, 40.0);
+
+        session.rows.push_back([0.0; 16]);
+        session.reset(10_000);
+        assert!(session.rows.is_empty());
+        let (dt, elapsed, position) = session.sample(25_000);
+        close(dt, 0.0);
+        close(elapsed, 15.0);
+        close(position as f64, 0.0);
+    }
+
+    #[test]
+    fn sampled_session_values_are_the_encoded_f_columns() {
+        let request = ParsedRequest {
+            method: "GET".into(),
+            target: "/x".into(),
+            version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            scheme: "http".into(),
+            host: "example.test".into(),
+        };
+        let row = http_row(&request, "curl/8", 200, 10, 5.0, 20.0, 2.0);
+        close(row[13] as f64, 5.0_f64.ln_1p());
+        close(row[14] as f64, 20.0_f64.ln_1p());
+        close(row[15] as f64, 2.0_f64.ln_1p());
     }
 }

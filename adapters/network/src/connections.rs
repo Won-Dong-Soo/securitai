@@ -48,10 +48,7 @@ pub fn parse_netstat_tcp(text: &str) -> Vec<ConnectionInfo> {
         let Some((remote_address, remote_port)) = split_endpoint(remote) else {
             continue;
         };
-        let state = fields
-            .next()
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
+        let state = fields.next().unwrap_or("unknown").to_ascii_lowercase();
         connections.push(ConnectionInfo {
             protocol: protocol.to_string(),
             local_address,
@@ -82,7 +79,10 @@ pub fn collect_connections() -> Result<Vec<ConnectionInfo>, NetError> {
         .output()
         .map_err(|error| NetError::Failed(error.to_string()))?;
     if !output.status.success() {
-        return Err(NetError::Failed(format!("netstat exited with {}", output.status)));
+        return Err(NetError::Failed(format!(
+            "netstat exited with {}",
+            output.status
+        )));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     if text.trim().is_empty() {
@@ -103,7 +103,10 @@ pub fn collect_connections() -> Result<Vec<ConnectionInfo>, NetError> {
         .output()
         .map_err(|error| NetError::Failed(error.to_string()))?;
     if !output.status.success() {
-        return Err(NetError::Failed(format!("netstat exited with {}", output.status)));
+        return Err(NetError::Failed(format!(
+            "netstat exited with {}",
+            output.status
+        )));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     if text.trim().is_empty() {

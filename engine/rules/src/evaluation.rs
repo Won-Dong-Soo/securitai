@@ -161,7 +161,11 @@ impl RuleSet {
     /// Registers a rule, or replaces the rule with the same id (version bump).
     pub fn upsert(&mut self, rule: Rule) -> Result<(), RuleError> {
         rule.validate()?;
-        match self.rules.iter_mut().find(|existing| existing.id == rule.id) {
+        match self
+            .rules
+            .iter_mut()
+            .find(|existing| existing.id == rule.id)
+        {
             Some(existing) => *existing = rule,
             None => self.rules.push(rule),
         }
@@ -289,7 +293,11 @@ mod tests {
             "r1",
             vec![
                 Condition::new("features.path", ConditionOp::StartsWith, json!("/tmp/")),
-                Condition::new("event_type", ConditionOp::Equals, json!("process_execution")),
+                Condition::new(
+                    "event_type",
+                    ConditionOp::Equals,
+                    json!("process_execution"),
+                ),
             ],
             MatchMode::All,
         )])

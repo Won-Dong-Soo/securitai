@@ -1,7 +1,7 @@
 //! Resolving a stored licence into an entitlement.
 
 use crate::authority::{
-    active_public_key_hex, verify, LicenseAuthority, LicensePayload, LicenseError, SignedLicense,
+    active_public_key_hex, verify, LicenseAuthority, LicenseError, LicensePayload, SignedLicense,
     Tier, LICENSE_VERSION,
 };
 use crate::{Entitlement, DEFAULT_OFFLINE_GRACE_MS};
@@ -33,12 +33,17 @@ pub enum LicenseState {
 
 impl LicenseState {
     pub fn has_premium(&self) -> bool {
-        matches!(self, LicenseState::Premium { .. } | LicenseState::Grace { .. })
+        matches!(
+            self,
+            LicenseState::Premium { .. } | LicenseState::Grace { .. }
+        )
     }
 
     pub fn tier(&self) -> &'static str {
         match self {
-            LicenseState::Premium { in_grace: false, .. } => "premium",
+            LicenseState::Premium {
+                in_grace: false, ..
+            } => "premium",
             LicenseState::Premium { in_grace: true, .. } | LicenseState::Grace { .. } => {
                 "premium_grace"
             }
@@ -295,10 +300,7 @@ mod tests {
             "dev-1",
             now(),
         );
-        assert!(matches!(
-            entitlement.state(),
-            LicenseState::Invalid { .. }
-        ));
+        assert!(matches!(entitlement.state(), LicenseState::Invalid { .. }));
         assert!(!entitlement.has_premium());
     }
 }

@@ -72,7 +72,10 @@ fn credentials_never_reach_the_database() {
     let raw = serde_json::to_string(&stored[0].event).unwrap();
     assert!(!raw.contains("super-secret"), "authorization leaked: {raw}");
     assert!(!raw.contains("abc123"), "cookie leaked: {raw}");
-    assert!(!raw.contains("nested-secret"), "nested header leaked: {raw}");
+    assert!(
+        !raw.contains("nested-secret"),
+        "nested header leaked: {raw}"
+    );
     assert_eq!(stored[0].event.feature_str("cookie"), Some(REDACTED));
 
     // The in-memory result is redacted too, so a caller cannot log the secret.
@@ -94,7 +97,10 @@ fn rule_documents_cannot_inject_code_or_paths() {
         "action": "block"
     }]"#;
     let parsed = securitai_rules::load_rules(hostile);
-    assert!(parsed.is_err(), "field paths outside the documented roots must be rejected");
+    assert!(
+        parsed.is_err(),
+        "field paths outside the documented roots must be rejected"
+    );
 
     let bad_operator = r#"[{
         "id": "evil.rule",
@@ -116,7 +122,9 @@ fn rule_documents_cannot_inject_code_or_paths() {
         "action": "monitor"
     }]"#;
     let rules = securitai_rules::load_rules(literal).unwrap();
-    engine.install_rule(rules.into_iter().next().unwrap()).unwrap();
+    engine
+        .install_rule(rules.into_iter().next().unwrap())
+        .unwrap();
     let result = engine.evaluate(&file_event("/etc/passwd")).unwrap();
     assert!(result
         .outcome
@@ -129,7 +137,7 @@ fn tampered_audit_chain_is_detected() {
     let workspace = TestWorkspace::new("audit");
     let engine = workspace.engine();
     engine
-        .evaluate(&http_event("id=1 union select password from users"))
+        .evaluate(&http_event("id=1' union select password from users"))
         .unwrap();
 
     let storage = engine.storage();
@@ -161,7 +169,7 @@ fn stored_data_is_restored_after_reopening() {
     let workspace = TestWorkspace::new("reopen");
     let engine = workspace.engine();
     engine
-        .evaluate(&http_event("id=1 union select password from users"))
+        .evaluate(&http_event("id=1' union select password from users"))
         .unwrap();
     drop(engine);
 
@@ -182,7 +190,10 @@ fn corrupt_database_is_quarantined_not_deleted() {
     let moved = Storage::quarantine_corrupt_database(&db).unwrap();
     assert!(moved.exists(), "the corrupt file must be preserved");
     let fresh = Storage::open(&db).unwrap();
-    assert_eq!(fresh.schema_version().unwrap(), securitai_storage::storage::SUPPORTED_SCHEMA_VERSION);
+    assert_eq!(
+        fresh.schema_version().unwrap(),
+        securitai_storage::storage::SUPPORTED_SCHEMA_VERSION
+    );
 }
 
 #[test]
@@ -203,7 +214,7 @@ fn disabled_rules_cannot_be_triggered() {
     let engine = workspace.engine();
     engine.set_rule_enabled("sec.http.sqli", false).unwrap();
     let result = engine
-        .evaluate(&http_event("id=1 union select password from users"))
+        .evaluate(&http_event("id=1' union select password from users"))
         .unwrap();
     assert_ne!(result.decision(), securitai_policy::PolicyDecision::Block);
 }

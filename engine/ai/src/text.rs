@@ -115,7 +115,11 @@ impl Vectorizer {
             .collect();
         vector.sort_unstable_by_key(|(index, _)| *index);
         if self.normalize_l2 {
-            let norm = vector.iter().map(|(_, value)| value * value).sum::<f64>().sqrt();
+            let norm = vector
+                .iter()
+                .map(|(_, value)| value * value)
+                .sum::<f64>()
+                .sqrt();
             if norm > 0.0 {
                 for (_, value) in vector.iter_mut() {
                     *value /= norm;
@@ -165,16 +169,21 @@ mod tests {
     fn tokenizer_matches_the_sklearn_pattern() {
         assert_eq!(tokenize("GET /a?id=1 HTTP/1.1"), vec!["GET", "id", "HTTP"]);
         assert_eq!(tokenize("a bb ccc"), vec!["bb", "ccc"]);
-        assert_eq!(tokenize("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_10_3)"), vec![
-            "Mozilla", "Macintosh", "Intel", "Mac", "OS", "10_10_3"
-        ]);
+        assert_eq!(
+            tokenize("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_10_3)"),
+            vec!["Mozilla", "Macintosh", "Intel", "Mac", "OS", "10_10_3"]
+        );
         assert!(tokenize("!@#$ %^&*").is_empty());
     }
 
     #[test]
     fn unigrams_and_bigrams_are_looked_up_in_the_frozen_vocabulary() {
         let vectorizer = Vectorizer::new(
-            vec!["hello".to_string(), "hello world".to_string(), "world".to_string()],
+            vec![
+                "hello".to_string(),
+                "hello world".to_string(),
+                "world".to_string(),
+            ],
             vec![1.0, 2.0, 1.0],
             (1, 2),
             true,

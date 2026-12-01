@@ -70,7 +70,7 @@
 - 설치 시 digest가 없으면 엔진이 계산해 DB에 저장합니다. DB의 모든 규칙 행은 자체 검증 가능합니다.
 - `metadata.source`와 `metadata.license`는 감사·조사 목적의 기록입니다. 라이선스 문구를 검증하지는 않습니다.
 
-## 5. 내장 규칙 (14종)
+## 5. 내장 규칙 (28종: 비-HTTP 10 + HTTP 18)
 
 | ID | 대상 | 위험도 | 동작 |
 |---|---|---|---|
@@ -89,11 +89,13 @@
 | `sec.net.suspicious-port` | 연결 | 68 | review — 1337/4444/6667/31337 + established |
 | `sec.behavior.process-spawn-burst` | 행동 | 62 | review — `process_spawn_burst` ≥ 20 |
 
+HTTP 가드레일 18종은 `scripts/expand_guardrails.py`가 `engine/rules/assets/default-rules.json`에 생성합니다. SQLi/XSS/CMDi/path traversal/SSRF/XXE/SSTI/LDAP/NoSQL/CRLF·null-byte/log4shell/shellshock/deserialization/webshell/scanner/sensitive-path/open-redirect를 포함하며 총 374 conditions입니다. 모든 HTTP 규칙은 요청 이벤트(`http_request`/`api_request`)에만 적용되고, 응답 본문의 정상적인 SQL 문서·localhost 링크를 공격으로 오판하지 않습니다.
+
 규칙 라이브러리는 `engine/rules/assets/default-rules.json`에 있고 바이너리에 포함됩니다. 첫 부트스트랩 시 DB에 설치되며, 이후에는 DB가 기준입니다.
 
 ## 6. 충돌 검사
 
-`seruritai rules conflicts`는 같은 우선순위에서 이벤트 유형이 겹치고 요구 동작이 상반되는 규칙 쌍을 보고합니다(`allow` ↔ `block`, `monitor` ↔ `block`). 조건이 실제로 동시에 성립하는지는 보지 않는 정적 검사이므로, 사람이 검토해야 할 후보 목록으로 취급하세요.
+`securitai rules conflicts`는 같은 우선순위에서 이벤트 유형이 겹치고 요구 동작이 상반되는 규칙 쌍을 보고합니다(`allow` ↔ `block`, `monitor` ↔ `block`). 조건이 실제로 동시에 성립하는지는 보지 않는 정적 검사이므로, 사람이 검토해야 할 후보 목록으로 취급하세요.
 
 ## 7. 테스트 도구
 

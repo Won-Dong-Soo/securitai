@@ -107,7 +107,10 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].left_rule, "a");
         assert_eq!(conflicts[0].right_rule, "b");
-        assert_eq!(conflicts[0].shared_event_types, vec![EventType::FileCreated]);
+        assert_eq!(
+            conflicts[0].shared_event_types,
+            vec![EventType::FileCreated]
+        );
     }
 
     #[test]

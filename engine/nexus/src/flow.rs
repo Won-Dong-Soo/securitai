@@ -159,19 +159,8 @@ const UNOBSERVABLE_FLOW: [&str; 12] = [
 ];
 
 const UNOBSERVABLE_UNSW: [&str; 13] = [
-    "spkts",
-    "dpkts",
-    "sttl",
-    "dttl",
-    "sinpkt",
-    "dinpkt",
-    "sjit",
-    "djit",
-    "swin",
-    "dwin",
-    "tcprtt",
-    "synack",
-    "ackdat",
+    "spkts", "dpkts", "sttl", "dttl", "sinpkt", "dinpkt", "sjit", "djit", "swin", "dwin", "tcprtt",
+    "synack", "ackdat",
 ];
 
 /// Builds the 24-column CICIDS2017 input.
@@ -193,7 +182,10 @@ pub fn cicids2017(observation: &FlowObservation) -> FlowFeatures {
     values[19] = observation.bytes_fwd as f32;
     let mut unobservable: Vec<&'static str> = UNOBSERVABLE_FLOW.to_vec();
     unobservable.extend(["Active_Mean", "Idle_Mean"]);
-    FlowFeatures { values, unobservable }
+    FlowFeatures {
+        values,
+        unobservable,
+    }
 }
 
 /// Builds the 26-column UNSW-NB15 input.
@@ -212,7 +204,10 @@ pub fn unsw_nb15(observation: &FlowObservation) -> FlowFeatures {
     values[25] = if observation.more_fragments { 1.0 } else { 0.0 };
     let mut unobservable: Vec<&'static str> = UNOBSERVABLE_UNSW.to_vec();
     unobservable.extend(["ct_src_dport_ltm", "ct_dst_sport_ltm"]);
-    FlowFeatures { values, unobservable }
+    FlowFeatures {
+        values,
+        unobservable,
+    }
 }
 
 /// Builds the 16×12 window model B expects, applying the bundle's own
@@ -264,9 +259,15 @@ pub fn cse_window(
         }
     }
     let mut unobservable = Vec::new();
-    unobservable.extend(["Tot Fwd Pkts (estimated as requests)", "Tot Bwd Pkts (not observed)"]);
+    unobservable.extend([
+        "Tot Fwd Pkts (estimated as requests)",
+        "Tot Bwd Pkts (not observed)",
+    ]);
     unobservable.extend(["Flow IAT Mean", "Flow Pkt Len Mean", "Bwd Pkt Len Mean"]);
-    Ok(FlowFeatures { values, unobservable })
+    Ok(FlowFeatures {
+        values,
+        unobservable,
+    })
 }
 
 #[cfg(test)]
@@ -297,9 +298,7 @@ mod tests {
     #[test]
     fn unobservable_columns_are_named_not_silently_zeroed() {
         let features = cicids2017(&observation());
-        assert!(features
-            .unobservable
-            .contains(&"SYN_Flag_Count"));
+        assert!(features.unobservable.contains(&"SYN_Flag_Count"));
         assert!(features.missing_ratio() > 0.0);
         assert!(features.is_ood());
     }

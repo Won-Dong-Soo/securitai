@@ -68,7 +68,7 @@ impl CertificateAuthority {
             params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             params
                 .distinguished_name
-                .push(rcgen::DnType::CommonName, "Seruritai Local Inspection CA");
+                .push(rcgen::DnType::CommonName, "Securitai Local Inspection CA");
             let key = rcgen::KeyPair::generate()
                 .map_err(|error| TlsError::Generate(error.to_string()))?;
             let cert = params
@@ -116,8 +116,8 @@ impl CertificateAuthority {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, host);
-        let key = rcgen::KeyPair::generate()
-            .map_err(|error| TlsError::Generate(error.to_string()))?;
+        let key =
+            rcgen::KeyPair::generate().map_err(|error| TlsError::Generate(error.to_string()))?;
         let cert = params
             .signed_by(&key, &self.ca_cert, &self.ca_key)
             .map_err(|error| TlsError::Generate(error.to_string()))?;
@@ -144,6 +144,10 @@ fn restrict(path: &Path) -> std::io::Result<()> {
         let mut permissions = std::fs::metadata(path)?.permissions();
         permissions.set_mode(0o600);
         std::fs::set_permissions(path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
     Ok(())
 }

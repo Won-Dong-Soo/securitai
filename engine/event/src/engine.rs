@@ -92,11 +92,7 @@ impl EventEngine {
         Self::with_retry_policy(capacity, dedup_window_secs, RetryPolicy::default())
     }
 
-    pub fn with_retry_policy(
-        capacity: usize,
-        dedup_window_secs: u64,
-        retry: RetryPolicy,
-    ) -> Self {
+    pub fn with_retry_policy(capacity: usize, dedup_window_secs: u64, retry: RetryPolicy) -> Self {
         Self {
             queue: EventQueue::new(capacity),
             dedup: Mutex::new(DedupCache::new(dedup_window_secs)),
@@ -231,16 +227,14 @@ impl EventEngine {
         F: FnMut(&SecurityEvent) -> Result<(), String>,
     {
         while !self.shutdown.load(Ordering::Relaxed) {
-            let event = match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                self.queue.pop(),
-            )
-            .await
-            {
-                Ok(Some(event)) => event,
-                Ok(None) => break,
-                Err(_) => continue,
-            };
+            let event =
+                match tokio::time::timeout(std::time::Duration::from_millis(250), self.queue.pop())
+                    .await
+                {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => continue,
+                };
             // A stop request must not process the event that woke the loop.
             if self.shutdown.load(Ordering::Relaxed) {
                 break;
@@ -393,9 +387,7 @@ mod tests {
             let event = valid_event().with_feature("index", index);
             engine.ingest(event).await;
         }
-        let summary = engine
-            .drain(|_| Ok(()), 2)
-            .await;
+        let summary = engine.drain(|_| Ok(()), 2).await;
         assert_eq!(summary.processed, 2);
         assert_eq!(engine.queue_stats().depth, 1);
     }
@@ -449,7 +441,9 @@ mod tests {
         }
         engine.stop();
         // Push one more event so the loop wakes and observes the stop flag.
-        engine.ingest(valid_event().with_feature("wake", true)).await;
+        engine
+            .ingest(valid_event().with_feature("wake", true))
+            .await;
         tokio::time::timeout(std::time::Duration::from_secs(2), worker)
             .await
             .expect("worker should stop")

@@ -42,6 +42,11 @@ def main() -> int:
             feeds = {"features": np.asarray([pattern(24)], dtype="float32")}
         elif model_id == "C_flow_unsw_nb15":
             feeds = {"features": np.asarray([pattern(26)], dtype="float32")}
+        elif model_id == "F_http_sequence":
+            raw = np.asarray([[pattern(16) for _ in range(16)]], dtype="float32")
+            mean = np.asarray(entry["preprocessing"]["mean"], dtype="float32")
+            std = np.asarray(entry["preprocessing"]["std"], dtype="float32")
+            feeds = {"events": ((raw - mean) / std).astype("float32")}
         elif model_id == "D_semantic_hdfs":
             feeds = {"tokens": np.asarray([[index % 34 for index in range(32)]], dtype="int64")}
         elif model_id.startswith("E_graph"):
@@ -61,7 +66,8 @@ def main() -> int:
         entries[model_id] = {
             "sha256": entry["sha256"],
             "inputs": {
-                key: value.tolist() for key, value in feeds.items()
+                ("sequence" if model_id == "F_http_sequence" else key): value.tolist()
+                for key, value in feeds.items()
             },
             "outputs": {
                 name: np.asarray(value).astype("float64").ravel().tolist()

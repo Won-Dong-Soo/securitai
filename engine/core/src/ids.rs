@@ -64,7 +64,8 @@ impl ContextId {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
         {
             return Err(
-                "context_id may only contain ASCII alphanumerics, '-', '_', '.' and ':'".to_string(),
+                "context_id may only contain ASCII alphanumerics, '-', '_', '.' and ':'"
+                    .to_string(),
             );
         }
         Ok(Self(value))

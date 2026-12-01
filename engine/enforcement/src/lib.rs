@@ -1,4 +1,4 @@
-//! Seruritai Security — enforcement layer.
+//! Securitai Security — enforcement layer.
 //!
 //! ## What this crate can and cannot do
 //!
@@ -10,7 +10,7 @@
 //!
 //! What it does implement is the part that needs no entitlement and no kernel
 //! support: a **quarantine store**. Quarantine is an explicit, user-initiated
-//! action (`seruritai quarantine add <path>`): the file is copied into the
+//! action (`securitai quarantine add <path>`): the file is copied into the
 //! protected quarantine directory with its SHA-256 recorded, so it can be
 //! reviewed and restored later. The original is only removed when the caller
 //! explicitly asks for it.

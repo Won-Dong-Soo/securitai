@@ -1,4 +1,4 @@
-//! Seruritai Security — shared domain types.
+//! Securitai Security — shared domain types.
 //!
 //! This crate intentionally has no dependency on any other engine crate.
 //! Every component (event engine, rule engine, risk engine, policy engine,
@@ -16,7 +16,7 @@ pub mod time;
 pub mod validation;
 
 pub use assessment::{Evidence, Recommendation, Severity};
-pub use config::{EngineConfig, EnforcementMode};
+pub use config::{EnforcementMode, EngineConfig, AI_ONLY_ENV, NO_AI_ENV};
 pub use event::{EventSource, EventType, Priority, SecurityEvent, Subject};
 pub use ids::{ContextId, EventId};
 pub use redaction::RedactionPolicy;

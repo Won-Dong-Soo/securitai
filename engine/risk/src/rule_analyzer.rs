@@ -25,8 +25,9 @@ impl RiskAnalyzer for RuleAnalyzer {
         if evaluation.is_empty() {
             // No rule fired. This is information, not proof of innocence, so
             // confidence stays modest and uncertainty stays non-zero.
-            return Ok(AnalyzerOutput::new(0.0, 0.55, 0.45)
-                .with_recommendation(Recommendation::Allow));
+            return Ok(
+                AnalyzerOutput::new(0.0, 0.55, 0.45).with_recommendation(Recommendation::Allow)
+            );
         }
 
         let max_risk = evaluation.max_risk() as f32;
@@ -49,7 +50,15 @@ impl RiskAnalyzer for RuleAnalyzer {
             0.0
         };
 
-        let confidence = (0.58 + 0.06 * match_count.min(4.0) + 0.08 * condition_ratio).min(0.97);
+        // A blocking rule is deterministic evidence, not a probabilistic
+        // opinion: a partial condition match must not turn a known SQLi/XSS
+        // signature into a low-confidence hold just because a probabilistic
+        // model has no opinion about the event.
+        let confidence = if evaluation.has_blocking_match() {
+            0.97
+        } else {
+            (0.58 + 0.06 * match_count.min(4.0) + 0.08 * condition_ratio).min(0.97)
+        };
         let uncertainty = 1.0 - confidence;
 
         let recommendation = if evaluation.has_blocking_match() {
@@ -95,6 +104,12 @@ mod tests {
             .with_feature("method", "GET")
             .with_feature("url", "https://example.test/item?id=1")
             .with_feature("query", "id=1 union select password from users")
+            // The proxy fills `analysis` with the normalised method, target,
+            // body and headers; rules match against that field.
+            .with_feature(
+                "analysis",
+                "GET /item?id=1%20union%20select%20password%20from%20users",
+            )
     }
 
     fn matched_rule(id: &str, risk: u8, action: RuleAction) -> RuleMatch {
@@ -169,8 +184,9 @@ mod tests {
 
     #[test]
     fn builtin_library_marks_sqli_as_blocking() {
-        let rules = securitai_rules::RuleSet::new(load_rules(securitai_rules::DEFAULT_RULES_JSON).unwrap())
-            .unwrap();
+        let rules =
+            securitai_rules::RuleSet::new(load_rules(securitai_rules::DEFAULT_RULES_JSON).unwrap())
+                .unwrap();
         let evaluation = rules.evaluate(&event());
         let analyzer = RuleAnalyzer::new();
         let output = analyzer

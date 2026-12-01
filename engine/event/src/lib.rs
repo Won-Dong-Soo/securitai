@@ -1,4 +1,4 @@
-//! Seruritai Security — event engine.
+//! Securitai Security — event engine.
 //!
 //! Responsibilities (spec §5.1):
 //! * schema validation before analysis,

@@ -39,9 +39,7 @@ pub fn format_rfc3339_millis(millis: i64) -> String {
     let hour = second_of_day / 3_600;
     let minute = (second_of_day % 3_600) / 60;
     let second = second_of_day % 60;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis_part:03}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis_part:03}Z")
 }
 
 /// Human readable duration such as `3s`, `12m`, `4h`.
@@ -80,7 +78,10 @@ mod tests {
 
     #[test]
     fn formats_leap_day() {
-        assert_eq!(format_rfc3339_millis(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
+        assert_eq!(
+            format_rfc3339_millis(1_709_164_800_000),
+            "2024-02-29T00:00:00.000Z"
+        );
     }
 
     #[test]

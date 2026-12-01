@@ -64,7 +64,7 @@ let score = analyzer.score_event(&event);                     // label, risk, co
 assert_eq!(score.probabilities.len(), 14);
 ```
 
-- `SECURITAI_MODELS_DIR`(또는 CLI `--models`)로 번들 위치를 지정합니다. `EngineConfig.models_dir`이 `None`이면 로드하지 않습니다.
+- Premium 엔진은 `SECURITAI_MODELS_DIR`(또는 CLI `--models`)가 없으면 기본 위치의 정적 AI/NEXUS 번들을 자동으로 찾아 로드합니다. `--no-ai`(또는 `SECURITAI_NO_AI=1`)를 명시해야 규칙 전용으로 실행됩니다.
 - 모델 신뢰도는 번들의 `scoring.reliability`(0.65)를 따르며, 모델 단독으로는 block 임계값에 도달하지 못합니다.
 - HTTP 요청 외 이벤트에는 0점·신뢰도 0을 반환합니다.
 
@@ -120,11 +120,11 @@ let diagnostics = engine.diagnostics()?;
 모든 구현 명령은 `--json`에서 JSON을 출력합니다.
 
 ```bash
-seruritai --json status
-seruritai --json --db /tmp/demo.db events ingest examples/events/malicious-sqli.json
-seruritai --json --db /tmp/demo.db events list --limit 5
-seruritai --json --db /tmp/demo.db rules list
-seruritai --json --db /tmp/demo.db scan ./README.md
+securitai --json status
+securitai --json --db /tmp/demo.db events ingest examples/events/malicious-sqli.json
+securitai --json --db /tmp/demo.db events list --limit 5
+securitai --json --db /tmp/demo.db rules list
+securitai --json --db /tmp/demo.db scan ./README.md
 ```
 
 `scan`/`evaluate` 결과(`EvaluatedEvent`):
@@ -157,7 +157,7 @@ seruritai --json --db /tmp/demo.db scan ./README.md
 | `net connections [--scan]` | TCP 연결 수집(+엔진 평가) |
 | `license status/activate/deactivate/issue` | 라이선스 상태·설치·해제·개발 키 발급 |
 | `update check/apply/rollback/sign-dev` | 서명 매니페스트 검증, 적용, 롤백 |
-| `dashboard run --listen [--duration N]` | loopback 읽기 전용 대시보드 |
+| `dashboard run --listen [--duration N]` | loopback 대시보드(조회 + 모든 CLI 명령 제어) |
 
 종료 코드: `0` 성공, `1` 오류, `3` 이 단계에서 미구현된 명령(현재 CLI 명령 중 해당 없음; 비-macOS `agent service`만 3).
 
@@ -173,7 +173,7 @@ seruritai --json --db /tmp/demo.db scan ./README.md
 
 ## 3. 로컬 HTTP API — 대시보드 (구현)
 
-`seruritai dashboard run`은 loopback에만 바인딩하는 **읽기 전용** HTTP/1.1 서버입니다.
+`securitai dashboard run`은 loopback에만 바인딩하는 HTTP/1.1 서버입니다. 조회 화면과 더불어, CLI 명령 트리 전체를 `POST /api/actions`로 실행합니다. 카탈로그는 `securitai-cli-spec`의 clap 정의에서 생성되므로 **새 명령·인자는 재구현 없이 자동으로 UI에 노출**됩니다.
 
 | 메서드 | 경로 | 인증 | 목적 |
 |---|---|---|---|
@@ -187,13 +187,23 @@ seruritai --json --db /tmp/demo.db scan ./README.md
 | GET | `/api/rules` | Bearer | 규칙 목록 |
 | GET | `/api/policy` | Bearer | 정책 조회 |
 | GET | `/api/diagnostics` | Bearer | 진단 |
+| GET | `/api/transactions?limit=&host=&status=&decision=` | Bearer | 트랜잭션 + 요약 |
+| GET | `/api/transactions/{id}` | Bearer | 메시지 + 모델 추론 |
+| GET | `/api/models` | Bearer | NEXUS 번들/모델 가용성 |
+| GET | `/api/actions` | Bearer | CLI 명령 카탈로그(인자 스키마) |
+| POST | `/api/actions` | Bearer + CSRF | CLI 명령 실행 — `{"name","params":{},"background":false}` |
+| GET | `/api/processes` | Bearer | 감독 중인 장기 실행 프로세스 |
+| GET | `/api/processes/{id}` | Bearer | 프로세스 상태 + 출력 |
+| POST | `/api/processes/{id}/stop` | Bearer + CSRF | 프로세스 중지 |
 
 보안 계약:
 
 - 토큰은 `<data_dir>/dashboard-token`(0600)에 저장되고, URL **fragment**로 전달되어 서버·로그·`Referer`에 남지 않습니다. 클라이언트는 `sessionStorage`에 보관하고 fragment를 즉시 제거합니다.
 - `Host`가 loopback이 아니면 403(DNS rebinding 방어), `Origin`이 loopback이 아니면 403.
 - 모든 응답에 `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, CSP.
-- **상태를 바꾸는 엔드포인트가 없습니다** → CSRF 표면 없음. 변경은 CLI에서 하며 감사 로그에 기록됩니다.
+- 변경(`POST`)에는 `X-Securitai-Csrf` 헤더가 필요합니다. 교차 사이트 폼/fetch는 프리플라이트 없이 이 헤더를 붙일 수 없고, 없으면 403입니다.
+- 명령은 셸을 거치지 않고 **argv 배열**로 동일 바이너리에 전달되며, `--db`는 실행 중인 대시보드의 데이터베이스로 고정됩니다. 모든 호출은 감사 체인에 `action:<명령>`으로 기록됩니다.
+- 게이트웨이/에이전트/DNS처럼 오래 실행되는 명령은 자식 프로세스로 감독되며, 출력 조회와 중지를 제공합니다.
 - 인증 비교는 길이·내용을 상수 시간으로 비교합니다.
 
 ## 4. 안정성 계약

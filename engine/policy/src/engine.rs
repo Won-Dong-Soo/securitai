@@ -300,7 +300,11 @@ mod tests {
     fn low_confidence_in_the_review_band_is_held() {
         let outcome = decide(EventType::FileCreated, 60.0, 0.2);
         assert_eq!(outcome.decision, PolicyDecision::Hold);
-        assert!(outcome.reason.contains("additional inspection"), "{}", outcome.reason);
+        assert!(
+            outcome.reason.contains("additional inspection"),
+            "{}",
+            outcome.reason
+        );
     }
 
     #[test]
@@ -352,7 +356,7 @@ mod tests {
         policy.advanced = Some(AdvancedPolicy {
             thresholds: Some(PolicyThresholds {
                 allow_max: 95.0,
-            log_max: 96.0,
+                log_max: 96.0,
                 hold_max: 97.0,
                 ..PolicyThresholds::default()
             }),

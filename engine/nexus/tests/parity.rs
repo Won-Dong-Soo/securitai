@@ -51,7 +51,7 @@ fn feeds_for(model_id: &str, inputs: &Value) -> Feeds {
             width: 97,
             values: matrix(&inputs["features"]).concat(),
         },
-        "B_temporal_cse2018" => {
+        "B_temporal_cse2018" | "F_http_sequence" => {
             // Stored as [batch=1][time][width]; the batch dimension is implicit.
             let rows = matrix(&inputs["sequence"][0]);
             Feeds::Sequence {
@@ -71,7 +71,7 @@ fn feeds_for(model_id: &str, inputs: &Value) -> Feeds {
         "D_semantic_hdfs" => Feeds::Tokens {
             values: ints(&inputs["tokens"][0]),
         },
-        other => {
+        _other => {
             let rows = matrix(&inputs["x"]);
             Feeds::Graph {
                 x_width: rows.first().map(Vec::len).unwrap_or(0),
@@ -93,13 +93,21 @@ fn tract_matches_onnxruntime_on_every_bundled_model() {
         return;
     };
     let runner = Runner::load(&dir).expect("bundle loads");
+    assert!(
+        runner.is_available("D_semantic_hdfs"),
+        "the transformer must be executable: {:?}",
+        runner.unavailable()
+    );
     let golden = fixture();
     let mut checked = 0usize;
 
     for (model_id, entry) in golden.as_object().expect("object") {
         if !runner.is_available(model_id) {
             let reason = runner.unavailable().get(model_id).expect("reason");
-            assert!(!reason.is_empty(), "{model_id} must say why it is unavailable");
+            assert!(
+                !reason.is_empty(),
+                "{model_id} must say why it is unavailable"
+            );
             eprintln!("{model_id:22} unavailable ({reason})");
             continue;
         }
@@ -137,14 +145,10 @@ fn tract_matches_onnxruntime_on_every_bundled_model() {
         runner.model_ids().len(),
         "every bundled model must be either parity-checked or reported unavailable"
     );
-    // The transformer is the only graph this runtime cannot execute today;
-    // if that changes, the test output shows it and this assertion is the
-    // place to record the improvement.
-    let unavailable: Vec<&String> = runner.unavailable().keys().collect();
-    assert_eq!(
-        unavailable,
-        vec![&"D_semantic_hdfs".to_string()],
-        "unexpected availability change: {unavailable:?}"
+    assert!(
+        runner.unavailable().is_empty(),
+        "unexpected unavailable models: {:?}",
+        runner.unavailable()
     );
 }
 
@@ -162,7 +166,11 @@ fn a_tampered_model_is_refused() {
     std::fs::create_dir_all(temp.join("models")).unwrap();
     for model in manifest["models"].as_object().unwrap().values() {
         let name = model["onnx"].as_str().unwrap();
-        std::fs::copy(dir.join("models").join(name), temp.join("models").join(name)).unwrap();
+        std::fs::copy(
+            dir.join("models").join(name),
+            temp.join("models").join(name),
+        )
+        .unwrap();
     }
     // Corrupt one model's declared hash.
     manifest["models"]["A_static_ember"]["sha256"] =
@@ -176,9 +184,6 @@ fn a_tampered_model_is_refused() {
     // A bundle whose weights do not match the manifest must not load at all:
     // running modified weights would make every verdict unverifiable.
     let error = Runner::load(&temp).expect_err("a tampered model must stop the loader");
-    assert!(
-        error.to_string().contains("sha256 mismatch"),
-        "got {error}"
-    );
+    assert!(error.to_string().contains("sha256 mismatch"), "got {error}");
     let _ = std::fs::remove_dir_all(&temp);
 }

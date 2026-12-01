@@ -1,4 +1,4 @@
-//! Seruritai Security — licences and entitlements (Phase 7).
+//! Securitai Security — licences and entitlements (Phase 7).
 //!
 //! ## Design
 //!
@@ -29,8 +29,8 @@ pub use authority::{
     LicensePayload, SignedLicense, Tier, LICENSE_VERSION,
 };
 pub use state::{
-    entitlement_from_cache, entitlement_with_grace, evaluate, issue_development_license, LicenseState,
-    LicensedEntitlement,
+    entitlement_from_cache, entitlement_with_grace, evaluate, issue_development_license,
+    LicenseState, LicensedEntitlement,
 };
 
 pub use securitai_policy::Entitlement;

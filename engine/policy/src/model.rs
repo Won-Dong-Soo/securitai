@@ -370,9 +370,10 @@ mod tests {
     #[test]
     fn rejects_duplicate_failure_entries() {
         let mut policy = Policy::free_default();
-        policy
-            .analysis_failure
-            .push(EventTypePolicy::failure(EventType::DnsQuery, PolicyDecision::Block));
+        policy.analysis_failure.push(EventTypePolicy::failure(
+            EventType::DnsQuery,
+            PolicyDecision::Block,
+        ));
         assert!(policy.validate().is_err());
     }
 

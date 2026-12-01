@@ -1,4 +1,4 @@
-//! Seruritai Security — engine composition root.
+//! Securitai Security — engine composition root.
 //!
 //! This crate is the only place that wires the event, rule, risk, policy and
 //! storage modules together. Everything below it stays independently testable,
@@ -9,13 +9,12 @@
 //! OS hook here, so `EnforcementMode::Enforce` is refused at bootstrap rather
 //! than pretending to block anything.
 
+mod adaptive;
 pub mod engine;
 pub mod status;
 pub mod transaction;
 
-pub use engine::{
-    EvaluatedEvent, IngestSummary, SecurityEngine, DEFAULT_POLICY_ID, VERSION,
-};
+pub use engine::{EvaluatedEvent, IngestSummary, SecurityEngine, DEFAULT_POLICY_ID, VERSION};
 pub use securitai_core::EngineConfig;
 pub use status::{Diagnostics, PlatformInfo, StatusSnapshot};
 pub use transaction::{Direction, DirectionOutcome, ProxyMode, TlsMode, TransactionMeta};
@@ -48,4 +47,6 @@ pub enum EngineError {
     NotAFile(String),
     #[error("entitlement denied: {0}")]
     EntitlementDenied(String),
+    #[error("AI-only mode requires at least one verified, executable AI model")]
+    AiOnlyUnavailable,
 }

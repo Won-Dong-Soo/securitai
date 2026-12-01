@@ -1,4 +1,4 @@
-//! Seruritai Security — signed updates (Phase 8).
+//! Securitai Security — signed updates (Phase 8).
 //!
 //! ## What this does
 //!
@@ -13,7 +13,7 @@
 //!
 //! * download. Fetching is deliberately outside this crate: no outbound
 //!   connection is opened by the engine, and an operator decides where the
-//!   manifest comes from. `seruritai update check --manifest <path>` validates a
+//!   manifest comes from. `securitai update check --manifest <path>` validates a
 //!   local file.
 //! * sign. The private signing key must never live on a user machine; the
 //!   development authority below exists only so tests and the CLI can produce a
@@ -31,7 +31,7 @@ pub const MANIFEST_VERSION: u32 = 1;
 
 /// Development update-signing seed. A release build must set
 /// `SECURITAI_UPDATE_PUBKEY` and keep this key out of the release.
-const DEVELOPMENT_SEED: [u8; 32] = *b"Seruritai-update-dev-key-0000000";
+const DEVELOPMENT_SEED: [u8; 32] = *b"Securitai-update-dev-key-0000000";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
@@ -96,7 +96,7 @@ pub struct UpdateSigner {
 
 impl UpdateSigner {
     /// Development-key signer (documented as unsafe for production).
-        pub fn development() -> Self {
+    pub fn development() -> Self {
         Self::from_seed(&DEVELOPMENT_SEED)
     }
 
@@ -144,14 +144,16 @@ pub fn verify_manifest(
     }
     let key_bytes = unhex(public_key_hex).filter(|bytes| bytes.len() == 32);
     let key_bytes = key_bytes.ok_or(UpdateError::BadSignature)?;
-    let key = VerifyingKey::from_bytes(&array32(&key_bytes)).map_err(|_| UpdateError::BadSignature)?;
+    let key =
+        VerifyingKey::from_bytes(&array32(&key_bytes)).map_err(|_| UpdateError::BadSignature)?;
 
     let signature_bytes = unhex(&signed.signature).ok_or(UpdateError::BadSignature)?;
     if signature_bytes.len() != 64 {
         return Err(UpdateError::BadSignature);
     }
     let signature = Signature::from_bytes(&array64(&signature_bytes));
-    let bytes = serde_json::to_vec(&signed.manifest).map_err(|error| UpdateError::Json(error.to_string()))?;
+    let bytes = serde_json::to_vec(&signed.manifest)
+        .map_err(|error| UpdateError::Json(error.to_string()))?;
     key.verify(&bytes, &signature)
         .map_err(|_| UpdateError::SignatureMismatch)?;
     Ok(signed.manifest.clone())
@@ -214,7 +216,7 @@ pub fn backup_path(current: &Path) -> PathBuf {
     let mut name = current
         .file_name()
         .map(|name| name.to_os_string())
-        .unwrap_or_else(|| "seruritai".into());
+        .unwrap_or_else(|| "securitai".into());
     name.push(".previous");
     current.with_file_name(name)
 }
@@ -223,7 +225,10 @@ pub fn backup_path(current: &Path) -> PathBuf {
 ///
 /// The previous binary is kept at [`backup_path`] so [`rollback`] can undo the
 /// swap. If any step fails the original is restored before returning.
-pub fn apply(staged: impl AsRef<Path>, current: impl AsRef<Path>) -> Result<ApplyOutcome, UpdateError> {
+pub fn apply(
+    staged: impl AsRef<Path>,
+    current: impl AsRef<Path>,
+) -> Result<ApplyOutcome, UpdateError> {
     let staged = staged.as_ref();
     let current = current.as_ref();
     if !staged.is_file() {
@@ -304,7 +309,7 @@ mod tests {
 
     fn dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "seruritai-update-{label}-{}-{}",
+            "securitai-update-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -326,7 +331,7 @@ mod tests {
                 target: "aarch64-apple-darwin".to_string(),
                 version: "0.2.0".to_string(),
                 sha256: securitai_core::hash::sha256_file(path).unwrap(),
-                file_name: "seruritai".to_string(),
+                file_name: "securitai".to_string(),
                 size_bytes: std::fs::metadata(path).unwrap().len(),
             }],
         }
@@ -371,8 +376,8 @@ mod tests {
     #[test]
     fn apply_swaps_atomically_and_keeps_the_previous_binary() {
         let dir = dir("apply");
-        let current = dir.join("seruritai");
-        let staged = dir.join("seruritai.new");
+        let current = dir.join("securitai");
+        let staged = dir.join("securitai.new");
         std::fs::write(&current, b"v1").unwrap();
         std::fs::write(&staged, b"v2").unwrap();
 
@@ -387,8 +392,8 @@ mod tests {
     #[test]
     fn rollback_restores_the_previous_binary() {
         let dir = dir("rollback");
-        let current = dir.join("seruritai");
-        let staged = dir.join("seruritai.new");
+        let current = dir.join("securitai");
+        let staged = dir.join("securitai.new");
         std::fs::write(&current, b"v1").unwrap();
         std::fs::write(&staged, b"v2").unwrap();
         apply(&staged, &current).unwrap();

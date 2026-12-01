@@ -1,4 +1,4 @@
--- Seruritai Security schema v1.
+-- Securitai Security schema v1.
 -- Model files are deliberately NOT stored here: they live in the model store
 -- (Phase 6) and only their registry metadata is recorded.
 

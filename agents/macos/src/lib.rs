@@ -1,4 +1,4 @@
-//! Seruritai Security — macOS agent (observe mode).
+//! Securitai Security — macOS agent (observe mode).
 //!
 //! ## Why this is observe-only
 //!
@@ -14,11 +14,11 @@
 
 pub mod service;
 
+use securitai_adapter_file::WatchFilter;
 use securitai_agent_platform::{
     run_agent, AgentOptions, AgentSummary, PlatformAgent, PlatformCapabilities, PlatformError,
     ProcessInfo,
 };
-use securitai_adapter_file::WatchFilter;
 use securitai_runtime::{EvaluatedEvent, SecurityEngine};
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -11,7 +11,10 @@ use thiserror::Error;
 
 pub const MAX_RULE_ID_LEN: usize = 128;
 pub const MAX_RULE_NAME_LEN: usize = 200;
-pub const MAX_CONDITIONS: usize = 32;
+/// Upper bound on one rule's alternatives.  The HTTP guardrail library uses
+/// several dozen high-precision patterns per family; 64 keeps the evaluation
+/// bounded while allowing one rule to cover a whole payload family.
+pub const MAX_CONDITIONS: usize = 64;
 pub const MAX_CONDITION_VALUE_BYTES: usize = 8_192;
 pub const MAX_FIELD_PATH_LEN: usize = 96;
 
@@ -31,7 +34,9 @@ pub enum RuleError {
     Invalid { rule_id: String, message: String },
     #[error("duplicate rule id '{0}'")]
     DuplicateId(String),
-    #[error("rule '{rule_id}' failed integrity verification (declared {declared}, computed {computed})")]
+    #[error(
+        "rule '{rule_id}' failed integrity verification (declared {declared}, computed {computed})"
+    )]
     IntegrityMismatch {
         rule_id: String,
         declared: String,
@@ -296,9 +301,11 @@ impl Rule {
                 format!("id must be 1..={MAX_RULE_ID_LEN} bytes"),
             ));
         }
-        if !self.id.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':')
-        }) {
+        if !self
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        {
             return Err(RuleError::invalid(
                 &self.id,
                 "id may only contain ASCII alphanumerics, '.', '_', '-' and ':'",
@@ -314,7 +321,10 @@ impl Rule {
             return Err(RuleError::invalid(&self.id, "version must be >= 1"));
         }
         if self.event_types.is_empty() {
-            return Err(RuleError::invalid(&self.id, "event_types must not be empty"));
+            return Err(RuleError::invalid(
+                &self.id,
+                "event_types must not be empty",
+            ));
         }
         if self.event_types.len() > EventType::ALL.len() {
             return Err(RuleError::invalid(
@@ -358,7 +368,10 @@ impl Rule {
             }
         }
         if self.metadata.source.trim().is_empty() {
-            return Err(RuleError::invalid(&self.id, "metadata.source must not be empty"));
+            return Err(RuleError::invalid(
+                &self.id,
+                "metadata.source must not be empty",
+            ));
         }
         if self.metadata.license.trim().is_empty() {
             return Err(RuleError::invalid(
@@ -430,7 +443,11 @@ fn validate_condition(rule_id: &str, index: usize, condition: &Condition) -> Res
 }
 
 fn is_number(value: &Value) -> bool {
-    value.is_number() || value.as_str().map(|text| text.parse::<f64>().is_ok()).unwrap_or(false)
+    value.is_number()
+        || value
+            .as_str()
+            .map(|text| text.parse::<f64>().is_ok())
+            .unwrap_or(false)
 }
 
 /// Validates a rule field path such as `features.path` or `subject.process_id`.
@@ -443,10 +460,7 @@ pub fn validate_field_path(path: &str) -> Result<(), String> {
         return Err("may have at most 3 segments".to_string());
     }
     if !ROOT_FIELDS.contains(&segments[0]) {
-        return Err(format!(
-            "must start with one of {}",
-            ROOT_FIELDS.join(", ")
-        ));
+        return Err(format!("must start with one of {}", ROOT_FIELDS.join(", ")));
     }
     if matches!(segments[0], "subject" | "features") && segments.len() < 2 {
         return Err(format!("'{}' requires a sub-field", segments[0]));

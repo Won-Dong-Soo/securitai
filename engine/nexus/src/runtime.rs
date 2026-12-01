@@ -37,10 +37,7 @@ pub enum NexusError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Feeds {
     /// `[1, width]` float matrix (A, C).
-    Features {
-        width: usize,
-        values: Vec<f32>,
-    },
+    Features { width: usize, values: Vec<f32> },
     /// `[1, time, width]` float tensor (B).
     Sequence {
         time: usize,
@@ -63,9 +60,7 @@ impl Feeds {
     fn shape_key(&self) -> (String, Vec<usize>) {
         match self {
             Feeds::Features { width, .. } => ("f".to_string(), vec![1, *width]),
-            Feeds::Sequence { time, width, .. } => {
-                ("s".to_string(), vec![1, *time, *width])
-            }
+            Feeds::Sequence { time, width, .. } => ("s".to_string(), vec![1, *time, *width]),
             Feeds::Tokens { values } => ("t".to_string(), vec![1, values.len()]),
             Feeds::Graph {
                 x_width, x, src, ..
@@ -122,7 +117,8 @@ impl std::fmt::Debug for Runner {
 
 impl Runner {
     pub fn load(root: impl AsRef<std::path::Path>) -> Result<Self, NexusError> {
-        let bundle = BundleFiles::load(root).map_err(|error| NexusError::Load("bundle".into(), error))?;
+        let bundle =
+            BundleFiles::load(root).map_err(|error| NexusError::Load("bundle".into(), error))?;
         let mut trees = HashMap::new();
         let mut engines = HashMap::new();
         for (id, file) in &bundle.models {
@@ -143,7 +139,10 @@ impl Runner {
             trees,
             engines,
             unavailable: HashMap::new(),
-            budget: std::time::Duration::from_millis(2_000),
+            // The unoptimized transformer plan used for D is slower in debug
+            // builds; keep a generous ceiling so a healthy probe is not marked
+            // unavailable just because it is not JIT-optimized.
+            budget: std::time::Duration::from_secs(10),
         };
         runner.probe_models();
         Ok(runner)
@@ -163,9 +162,8 @@ impl Runner {
             let Some(feeds) = self.probe_feeds(&id) else {
                 continue;
             };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.infer(&id, &feeds)
-            }));
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.infer(&id, &feeds)));
             match outcome {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
@@ -194,6 +192,11 @@ impl Runner {
                 time: 16,
                 width: width.unwrap_or(12),
                 values: vec![0.0; 16 * width.unwrap_or(12)],
+            }),
+            "F_http_sequence" => Some(Feeds::Sequence {
+                time: 16,
+                width: crate::http::FEATURES.len(),
+                values: vec![0.0; 16 * crate::http::FEATURES.len()],
             }),
             "D_semantic_hdfs" => Some(Feeds::Tokens {
                 values: vec![0; 32],
@@ -264,7 +267,10 @@ impl Runner {
             return Err(NexusError::Integrity(model_id.to_string()));
         }
         if let Some(reason) = self.unavailable.get(model_id) {
-            return Err(NexusError::Unavailable(model_id.to_string(), reason.clone()));
+            return Err(NexusError::Unavailable(
+                model_id.to_string(),
+                reason.clone(),
+            ));
         }
         let key = {
             let (kind, shape) = feeds.shape_key();
@@ -347,10 +353,11 @@ impl Runner {
         let probabilities = flatten_probabilities(&outputs)
             .map_err(|error| NexusError::Output(model_id.to_string(), error))?;
         let labels = &file.entry.labels;
-        let positive = labels
-            .iter()
-            .position(|label| label.eq_ignore_ascii_case("malicious") || label.eq_ignore_ascii_case("anomaly"));
-        let (positive_probability, predicted_index) = if probabilities.len() == labels.len().max(1) {
+        let positive = labels.iter().position(|label| {
+            label.eq_ignore_ascii_case("malicious") || label.eq_ignore_ascii_case("anomaly")
+        });
+        let (positive_probability, predicted_index) = if probabilities.len() == labels.len().max(1)
+        {
             let index = probabilities
                 .iter()
                 .enumerate()
@@ -403,7 +410,12 @@ impl Runner {
                 set_fact(&mut model, 0, FactKind::F32(vec![1, *width]), model_id)?;
             }
             Feeds::Sequence { time, width, .. } => {
-                set_fact(&mut model, 0, FactKind::F32(vec![1, *time, *width]), model_id)?;
+                set_fact(
+                    &mut model,
+                    0,
+                    FactKind::F32(vec![1, *time, *width]),
+                    model_id,
+                )?;
             }
             Feeds::Tokens { values } => {
                 // The exported transformer declares a symbolic batch dimension;
@@ -411,21 +423,37 @@ impl Runner {
                 // attention block, so the graph is left with its own symbols.
                 let _ = values;
             }
-            Feeds::Graph { x_width, x, src, .. } => {
+            Feeds::Graph {
+                x_width, x, src, ..
+            } => {
                 let nodes = if *x_width > 0 { x.len() / *x_width } else { 1 };
-                set_fact(&mut model, 0, FactKind::F32(vec![nodes, *x_width]), model_id)?;
+                set_fact(
+                    &mut model,
+                    0,
+                    FactKind::F32(vec![nodes, *x_width]),
+                    model_id,
+                )?;
                 set_fact(&mut model, 1, FactKind::I64(vec![src.len()]), model_id)?;
                 set_fact(&mut model, 2, FactKind::I64(vec![src.len()]), model_id)?;
                 set_fact(&mut model, 3, FactKind::F32(vec![src.len()]), model_id)?;
             }
         }
 
-        model
-            .into_optimized()
-            .and_then(|model| model.into_runnable())
-            // `anyhow`'s Debug rendering carries the cause chain, which is
-            // where the actionable detail (unsupported op, bad attribute) is.
-            .map_err(|error| NexusError::Load(model_id.to_string(), format!("{error:?}")))
+        // D's transformer has a dynamic batch dimension and 5-D attention
+        // reshapes. tract's optimized binary codegen miscomputes the broadcast
+        // for this graph and takes a SIMD unicast kernel down with a panic. The
+        // typed (unoptimized) plan preserves the graph semantics and matches
+        // ONNX Runtime's golden output, so keep this one model unoptimized.
+        let runnable = if matches!(feeds, Feeds::Tokens { .. }) {
+            model.into_typed().and_then(|model| model.into_runnable())
+        } else {
+            model
+                .into_optimized()
+                .and_then(|model| model.into_runnable())
+        };
+        // `anyhow`'s Debug rendering carries the cause chain, which is where
+        // the actionable detail (unsupported op, bad attribute) is.
+        runnable.map_err(|error| NexusError::Load(model_id.to_string(), format!("{error:?}")))
     }
 }
 
@@ -456,11 +484,13 @@ fn build_inputs(feeds: &Feeds) -> Result<TVec<TValue>, NexusError> {
         Feeds::Features { width, values } => Array::from_shape_vec((1, *width), values.clone())
             .map_err(|_| fail("feature width mismatch"))?
             .into(),
-        Feeds::Sequence { time, width, values } => {
-            Array::from_shape_vec((1, *time, *width), values.clone())
-                .map_err(|_| fail("sequence shape mismatch"))?
-                .into()
-        }
+        Feeds::Sequence {
+            time,
+            width,
+            values,
+        } => Array::from_shape_vec((1, *time, *width), values.clone())
+            .map_err(|_| fail("sequence shape mismatch"))?
+            .into(),
         Feeds::Tokens { values } => Array::from_shape_vec((1, values.len()), values.clone())
             .map_err(|_| fail("token shape mismatch"))?
             .into(),

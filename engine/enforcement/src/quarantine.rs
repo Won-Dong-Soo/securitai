@@ -77,9 +77,7 @@ impl QuarantineStore {
         if !metadata.is_file() {
             return Err(QuarantineError::NotAFile(path.display().to_string()));
         }
-        let absolute = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf());
+        let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if absolute.starts_with(&self.root) {
             return Err(QuarantineError::InsideQuarantine(
                 absolute.display().to_string(),
@@ -195,7 +193,7 @@ mod tests {
 
     fn workspace(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "seruritai-quarantine-{label}-{}",
+            "securitai-quarantine-{label}-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -212,7 +210,10 @@ mod tests {
         let item = store
             .quarantine(&source, Some("test".to_string()), false)
             .unwrap();
-        assert!(source.exists(), "original must be kept without explicit removal");
+        assert!(
+            source.exists(),
+            "original must be kept without explicit removal"
+        );
         assert!(Path::new(&item.stored_path).exists());
         assert_eq!(item.sha256, hash::sha256_file(&source).unwrap());
         assert_eq!(item.size_bytes, 13);

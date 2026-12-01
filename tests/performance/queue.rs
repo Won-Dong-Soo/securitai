@@ -56,7 +56,11 @@ async fn queue_stays_bounded_under_a_flood() {
         let _ = engine.ingest(http_event(index)).await;
     }
     let stats = engine.queue_stats();
-    assert!(stats.depth <= 64, "queue depth {} exceeded capacity", stats.depth);
+    assert!(
+        stats.depth <= 64,
+        "queue depth {} exceeded capacity",
+        stats.depth
+    );
     assert!(stats.dropped > 0, "overflow must be counted");
     assert_eq!(stats.depth, 64);
     assert_eq!(

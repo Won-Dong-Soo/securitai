@@ -187,8 +187,14 @@ mod tests {
         let mut diff = ProcessDiff::new();
         diff.diff(&parse_ps_output(sample()));
         diff.diff(&[]);
-        let fresh = diff.diff(&parse_ps_output("  900 1 /Applications/Widget.app/Contents/MacOS/Widget\n"));
-        assert_eq!(fresh.len(), 1, "a PID that disappeared and returned is new again");
+        let fresh = diff.diff(&parse_ps_output(
+            "  900 1 /Applications/Widget.app/Contents/MacOS/Widget\n",
+        ));
+        assert_eq!(
+            fresh.len(),
+            1,
+            "a PID that disappeared and returned is new again"
+        );
     }
 
     #[cfg(unix)]
@@ -196,6 +202,8 @@ mod tests {
     fn enumerates_real_processes() {
         let processes = unix_processes().expect("ps should work on this machine");
         assert!(!processes.is_empty());
-        assert!(processes.iter().any(|process| process.pid == std::process::id()));
+        assert!(processes
+            .iter()
+            .any(|process| process.pid == std::process::id()));
     }
 }

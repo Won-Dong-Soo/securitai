@@ -27,7 +27,7 @@
     "severity": "critical",
     "action": "block",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -64,7 +64,7 @@
     "severity": "high",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -95,7 +95,7 @@
     "severity": "medium",
     "action": "monitor",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -141,7 +141,7 @@
     "severity": "high",
     "action": "block",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -172,7 +172,7 @@
     "severity": "medium",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -209,7 +209,7 @@
     "severity": "high",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -251,185 +251,7 @@
     "severity": "high",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
-      "license": "Proprietary"
-    }
-  },
-  {
-    "id": "sec.http.sqli",
-    "name": "SQL injection pattern",
-    "version": 1,
-    "enabled": true,
-    "priority": 80,
-    "event_types": [
-      "http_request",
-      "api_request",
-      "http_response"
-    ],
-    "match_mode": "any",
-    "conditions": [
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "union select"
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "' or '1'='1"
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "information_schema"
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "sleep("
-      },
-      {
-        "field": "features.body",
-        "op": "contains",
-        "value": "union all select"
-      }
-    ],
-    "risk_score": 84,
-    "severity": "critical",
-    "action": "block",
-    "metadata": {
-      "source": "builtin:seruritai",
-      "license": "Proprietary"
-    }
-  },
-  {
-    "id": "sec.http.xss",
-    "name": "Cross-site scripting pattern",
-    "version": 1,
-    "enabled": true,
-    "priority": 75,
-    "event_types": [
-      "http_request",
-      "api_request",
-      "http_response"
-    ],
-    "match_mode": "any",
-    "conditions": [
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "<script"
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "javascript:"
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "onerror="
-      },
-      {
-        "field": "features.body",
-        "op": "contains",
-        "value": "<svg onload"
-      }
-    ],
-    "risk_score": 82,
-    "severity": "high",
-    "action": "block",
-    "metadata": {
-      "source": "builtin:seruritai",
-      "license": "Proprietary"
-    }
-  },
-  {
-    "id": "sec.http.command-injection",
-    "name": "Command injection pattern",
-    "version": 1,
-    "enabled": true,
-    "priority": 78,
-    "event_types": [
-      "http_request",
-      "api_request",
-      "http_response"
-    ],
-    "match_mode": "any",
-    "conditions": [
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": ";curl "
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "|sh"
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "$("
-      },
-      {
-        "field": "features.query",
-        "op": "contains",
-        "value": "`id`"
-      },
-      {
-        "field": "features.body",
-        "op": "contains",
-        "value": "/bin/bash -c"
-      }
-    ],
-    "risk_score": 82,
-    "severity": "critical",
-    "action": "block",
-    "metadata": {
-      "source": "builtin:seruritai",
-      "license": "Proprietary"
-    }
-  },
-  {
-    "id": "sec.http.sensitive-path",
-    "name": "Request to a sensitive administrative path",
-    "version": 1,
-    "enabled": true,
-    "priority": 45,
-    "event_types": [
-      "http_request",
-      "api_request",
-      "http_response"
-    ],
-    "match_mode": "any",
-    "conditions": [
-      {
-        "field": "features.path",
-        "op": "contains",
-        "value": "/.env"
-      },
-      {
-        "field": "features.path",
-        "op": "contains",
-        "value": "/wp-admin"
-      },
-      {
-        "field": "features.path",
-        "op": "contains",
-        "value": "/etc/passwd"
-      },
-      {
-        "field": "features.path",
-        "op": "contains",
-        "value": "/.git/"
-      }
-    ],
-    "risk_score": 58,
-    "severity": "medium",
-    "action": "review",
-    "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -469,7 +291,7 @@
     "severity": "medium",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -504,7 +326,7 @@
     "severity": "high",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   },
@@ -534,7 +356,3190 @@
     "severity": "medium",
     "action": "review",
     "metadata": {
-      "source": "builtin:seruritai",
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.sqli",
+    "name": "SQL injection pattern",
+    "version": 3,
+    "enabled": true,
+    "priority": 80,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or 1=1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\" or 1=1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or 1=1--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or 1=1#"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or 1=1/*"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or '1'='1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\" or \"1\"=\"1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or true--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or true"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\" or true"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' and '1'='1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' and 1=1--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' and 1=2--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' and 'a'='a"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' and 2=2"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or 'x' like '%"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or 'x'='x"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or 1 like 1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "') or ('1'='1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union\tselect"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union/**/select"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union%20select"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "information_schema"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "sleep("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "benchmark("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "pg_sleep("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "waitfor delay"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "extractvalue("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "updatexml("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "load_file("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "into outfile"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "'; drop table"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "'; truncate"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "'; update "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; drop table"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; truncate table"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; update "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; insert "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; delete "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "xp_cmdshell"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "@@version"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "@@datadir"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "@@hostname"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or exists(select"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "and (select"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or 1 between 1 and 1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or 1 in (1)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "or 0x31=0x31"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or 1=1 limit"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' union select password"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union select username"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union select null"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "(select "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "select 1)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "select @@"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "'||"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "||'"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "') or "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "sql:boolean-tautology"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "sql:union-select"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' or '"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\" or \""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "' and '"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\" and \""
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.response.sqli",
+    "name": "SQL injection in a response body",
+    "version": 1,
+    "enabled": true,
+    "priority": 80,
+    "event_types": [
+      "http_response"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union all select"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union select password"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union select username"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union select null"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.sqli-cookie",
+    "name": "SQL injection in a cookie or forwarded header",
+    "version": 2,
+    "enabled": true,
+    "priority": 79,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.headers.cookie",
+        "op": "contains",
+        "value": "' or 1=1"
+      },
+      {
+        "field": "features.headers.cookie",
+        "op": "contains",
+        "value": "' or '1'='1"
+      },
+      {
+        "field": "features.headers.cookie",
+        "op": "contains",
+        "value": "union select"
+      },
+      {
+        "field": "features.headers.cookie",
+        "op": "contains",
+        "value": "sleep("
+      },
+      {
+        "field": "features.headers.cookie",
+        "op": "contains",
+        "value": "benchmark("
+      },
+      {
+        "field": "features.headers.cookie",
+        "op": "contains",
+        "value": "information_schema"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.xss",
+    "name": "Cross-site scripting pattern",
+    "version": 2,
+    "enabled": true,
+    "priority": 75,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<script"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "</script"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "javascript:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "vbscript:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onerror="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onload="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onfocus="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onmouseover="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "ontoggle="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onbegin="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onpageshow="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "onstart="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<svg"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<iframe"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<math"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<object data="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<embed src="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<meta http-equiv=refresh"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<base href="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "srcdoc="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "data:text/html"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "document.cookie"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eval(atob("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "alert("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "prompt("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "confirm("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<img src=x"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<img src=1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<body on"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<details open"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "settimeout('alert"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "navigator.sendbeacon"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "fetch('//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "window.open('//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%3cscript"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%3c%2fscript"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.command-injection",
+    "name": "Command injection pattern",
+    "version": 2,
+    "enabled": true,
+    "priority": 78,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|| id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "& id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; whoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| whoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; uname"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| uname"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; cat /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| cat /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; ls -"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| ls -"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; ps aux"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| ps aux"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; env"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| env"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(id)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(whoami)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(cat /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`id`"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`whoami`"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`cat /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; curl "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| curl "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; wget "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| wget "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; chmod"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| chmod"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; sleep "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| sleep "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(sleep"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`sleep"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/bin/sh"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/bin/bash -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "cmd.exe /c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "powershell -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "powershell -enc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "nc -e /bin"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/dev/tcp/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; python3 -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; perl -e"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; ruby -e"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; php -r"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";{"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|{"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{cat,"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{id,"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${IFS}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";sh -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";bash -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";/bin/sh"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";nc "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";printf "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";awk "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";cp /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$({"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|$("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";kill "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&ping "
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.path-traversal",
+    "name": "Path traversal or local file inclusion",
+    "version": 2,
+    "enabled": true,
+    "priority": 76,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "../"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "..\\"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%2e%2e"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%252e%252e"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "....//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "..%c0%af"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "..%ef%bc%8f"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/etc/passwd"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/etc/shadow"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/etc/hosts"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/proc/self/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/proc/1/root"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "win.ini"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "boot.ini"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "windows\\system32"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "web-inf"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "php://filter"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "php://input"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "file:///"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "expect://"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "phar://"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ".ssh/id_rsa"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ".aws/credentials"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ".git/config"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ".env"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "wp-config.php"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/var/log/apache"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/var/www/"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.ssrf",
+    "name": "Server-side request forgery to metadata or internal services",
+    "version": 2,
+    "enabled": true,
+    "priority": 74,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "169.254.169.254"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "169.254.170.2"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "metadata.google.internal"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "metadata/computeMetadata"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "100.100.100.200"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "[fd00:ec2::254]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "kubernetes.default.svc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "file:///etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "gopher://"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "dict://"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "tftp://"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "ldap://127"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "ldap://169.254"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://127.0.0.1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://localhost"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://0.0.0.0"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://[::1]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://2130706433"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://0x7f000001"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://0177.0.0.1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://127.1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://10.0."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://192.168."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://172.16."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://10."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://100.64."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "http://127."
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.xxe",
+    "name": "XML external entity",
+    "version": 2,
+    "enabled": true,
+    "priority": 77,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<!doctype"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<!entity"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "system \"file:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "system 'file:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "system \"http:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "system 'http:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "public \"-"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&xxe;"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%xxe;"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<!element"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.ssti",
+    "name": "Server-side template injection",
+    "version": 2,
+    "enabled": true,
+    "priority": 73,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{7*7}}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{7*'7'}}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{config"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{self."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{''.__class__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__class__.__mro__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__globals__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "os.popen"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "popen("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${7*7}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${t(java.lang"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "class.forname"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "getruntime().exec"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<%= system"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<%= runtime"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "#{7*7}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*{7*7}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "@(7*7)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{% debug %}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{% for"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{ cycler"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{ joiner"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{ lipsum"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{ namespace"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "url_for.__globals__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "get_flashed_messages.__globals__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "['__class__']"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__subclasses__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{range("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{% set"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{%set"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|attr("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "@java.lang."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "#{t("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${t("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{ 7*7 }}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{7 * 7}}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<%= `"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{{ config"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${t(java"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.ldap-injection",
+    "name": "LDAP injection",
+    "version": 2,
+    "enabled": true,
+    "priority": 72,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*)(uid=*"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*)(objectclass=*"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*)(cn=*"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ")(|("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ")(&("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\\2a)("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*))(|("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "admin*)("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|(cn=*)(sn=*)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&(uid=admin)"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.nosql-injection",
+    "name": "NoSQL injection operator",
+    "version": 2,
+    "enabled": true,
+    "priority": 72,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$ne\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$gt\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$gte\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$where\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$regex\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$exists\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$or\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$and\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$nor\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$in\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$nin\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$function\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$expr\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$jsonschema\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "[$ne]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "[$gt]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "[$regex]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "username[$ne]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "password[$ne]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$where"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$function"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$not\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$type\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$mod\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$elemMatch\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$bitsallset\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$size\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$comment\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"$accumulator\""
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.crlf-injection",
+    "name": "CRLF, null-byte, or response-splitting sequence",
+    "version": 2,
+    "enabled": true,
+    "priority": 78,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%00"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%0d%0a"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%0a"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%0d"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%e5%98%8a"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%e5%98%8d"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%c0%8d"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\nset-cookie"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\nlocation"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\ncontent-length"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\nhttp/1.1"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\nx-injected"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\nrefresh"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\r\naccess-control-allow-origin"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.log4shell",
+    "name": "Log4Shell / JNDI lookup",
+    "version": 2,
+    "enabled": true,
+    "priority": 82,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${jndi:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jndi:ldap"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jndi:rmi"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jndi:dns"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jndi:ldaps"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jndi:iiop"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${lower:j}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${upper:j}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${env:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${sys:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${java:"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%24%7bjndi"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.shellshock",
+    "name": "Shellshock function definition",
+    "version": 2,
+    "enabled": true,
+    "priority": 81,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "() { :; }"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "() { :;};"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "() { _; }"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "() { :; };"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.deserialization",
+    "name": "Unsafe object deserialisation",
+    "version": 2,
+    "enabled": true,
+    "priority": 76,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "o:8:\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "o:7:\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "ro0ab"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "aced0005"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "java.lang.runtime"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "java.lang.processbuilder"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "templatesimpl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "invokertransformer"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "!!python/object"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "_$$nd_func$$"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "phar://"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "ysoserial"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jndi:ldap"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "phpobjectinjection"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "javaobjectinjection"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "gasv"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "c__builtin__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "posix\nsystem"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__reduce__"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.webshell",
+    "name": "Webshell upload or execution",
+    "version": 2,
+    "enabled": true,
+    "priority": 79,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<?php"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<?="
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eval($_"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eval(request"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eval(post"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eval(get"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "base64_decode("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "shell_exec("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "passthru("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "system($_"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "assert($_"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "create_function("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "runtime.getruntime().exec"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "cmd.exe /c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "powershell -enc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "gif89a<?php"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<%"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eval request("
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.scanner",
+    "name": "Known vulnerability scanner user agent",
+    "version": 2,
+    "enabled": true,
+    "priority": 70,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "sqlmap"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "nikto"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "nuclei"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "nmap"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "masscan"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "gobuster"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "dirbuster"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "wfuzz"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "acunetix"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "nessus"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "zgrab"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "wpscan"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "joomscan"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "droopescan"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "whatweb"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "dirsearch"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "feroxbuster"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "ffuf"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "burp suite"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "owasp zap"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "netsparker"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "appscan"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "qualys"
+      },
+      {
+        "field": "features.headers.user-agent",
+        "op": "contains",
+        "value": "openvas"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.sensitive-path",
+    "name": "Request to a sensitive administrative path",
+    "version": 2,
+    "enabled": true,
+    "priority": 68,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.env"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.git/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.git/config"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.svn/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/wp-admin"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/wp-login"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/phpmyadmin"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/pma/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/actuator"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/server-status"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/backup.sql"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/config.php.bak"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.aws/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.ssh/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.ds_store"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/web.config"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/vendor/phpunit"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/manager/html"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/solr/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/cgi-bin/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/etc/passwd"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/proc/self"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/id_rsa"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ".sqlite"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/.npmrc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/.docker/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "appsettings."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/storage/logs/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "../.env"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/.env."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/package-lock.json"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ".tfstate"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/logs/access.log"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "/composer.lock"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.open-redirect",
+    "name": "Protocol-relative open redirect parameter",
+    "version": 2,
+    "enabled": true,
+    "priority": 66,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "next=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "url=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "redirect=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "return=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "dest=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "continue=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "redirect_uri=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "callback=//"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "next=\\\\"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "url=\\\\"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "redirect=\\\\"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "next=http:/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "url=http:/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "redirect=http:/"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.jwt-alg-none",
+    "name": "JWT with alg none or unsigned claims",
+    "version": 1,
+    "enabled": true,
+    "priority": 85,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"alg\":\"none\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"alg\": \"none\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "eyJhbGciOiJub25lIn0"
+      }
+    ],
+    "risk_score": 92,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.jwt-kid-traversal",
+    "name": "JWT key id path traversal",
+    "version": 1,
+    "enabled": true,
+    "priority": 86,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"kid\":\"../"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"kid\":\"..%2f"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"kid\":\"..\\\\"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"kid\":\"..%5c"
+      }
+    ],
+    "risk_score": 92,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.prototype-pollution",
+    "name": "JSON prototype pollution key",
+    "version": 1,
+    "enabled": true,
+    "priority": 80,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"__proto__\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"constructor\":{\"prototype\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"constructor.prototype\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"prototype\":{\""
+      }
+    ],
+    "risk_score": 88,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.jwt-forged-claims",
+    "name": "JWT carrying admin claims with a placeholder signature",
+    "version": 1,
+    "enabled": true,
+    "priority": 88,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jwt:forged-claims"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jwt:remote-key"
+      }
+    ],
+    "risk_score": 92,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.json-duplicate-key",
+    "name": "JSON body repeats a key at the same depth",
+    "version": 1,
+    "enabled": true,
+    "priority": 80,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "json:duplicate-key"
+      }
+    ],
+    "risk_score": 86,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.hpp-duplicate-query",
+    "name": "Query string repeats a parameter name",
+    "version": 1,
+    "enabled": true,
+    "priority": 79,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "hpp:duplicate-query"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.forwarded-host-address",
+    "name": "Forwarded host is an IP address",
+    "version": 1,
+    "enabled": true,
+    "priority": 82,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "host:forwarded-address"
+      }
+    ],
+    "risk_score": 88,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.command-injection-obfuscated",
+    "name": "Obfuscated shell command injection",
+    "version": 1,
+    "enabled": true,
+    "priority": 75,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|whoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";whoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&whoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; echo "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| echo "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& echo "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(curl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(wget"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(cat"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "$(id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|curl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|wget"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|cat "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`id"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`whoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`cat "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& cat /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&cat /etc"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; ping -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "| ping -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& ping -c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";sh "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|sh "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&sh "
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.forwarded-url-admin",
+    "name": "URL rewrite header targets an admin path",
+    "version": 1,
+    "enabled": true,
+    "priority": 83,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "x-original-url: /v3/admin"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "x-original-url: /admin"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "x-rewrite-url: /admin"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "x-forwarded-prefix: /admin"
+      }
+    ],
+    "risk_score": 88,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.graphql-abuse",
+    "name": "GraphQL introspection or destructive operation",
+    "version": 1,
+    "enabled": true,
+    "priority": 76,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__schema{"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__schema {"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"__schema\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "introspectionquery"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "passwordhash"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "deletetenant"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "__type("
+      }
+    ],
+    "risk_score": 84,
+    "severity": "high",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
       "license": "Proprietary"
     }
   }

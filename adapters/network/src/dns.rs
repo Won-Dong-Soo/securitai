@@ -263,7 +263,7 @@ mod tests {
 
     fn workspace(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "seruritai-dns-{label}-{}-{}",
+            "securitai-dns-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -277,7 +277,10 @@ mod tests {
     #[test]
     fn parses_a_question_name() {
         let packet = query_packet("example.test");
-        assert_eq!(parse_question_name(&packet).as_deref(), Some("example.test"));
+        assert_eq!(
+            parse_question_name(&packet).as_deref(),
+            Some("example.test")
+        );
     }
 
     #[test]
@@ -322,9 +325,8 @@ mod tests {
     #[tokio::test]
     async fn blocked_names_get_nxdomain_and_clean_names_are_forwarded() {
         let dir = workspace("proxy");
-        let engine = Arc::new(
-            SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"),
-        );
+        let engine =
+            Arc::new(SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"));
 
         // Fake upstream that answers every query with a fixed A record response.
         let upstream = TokioUdp::bind("127.0.0.1:0").await.unwrap();
@@ -338,7 +340,9 @@ mod tests {
                 let mut response = buffer[..length].to_vec();
                 response[2] |= 0x80;
                 response[7] = 1; // one answer
-                response.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                response.extend_from_slice(&[
+                    0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+                ]);
                 let _ = upstream.send_to(&response, peer).await;
             }
         });
@@ -358,7 +362,7 @@ mod tests {
                 "risk_score":90,"severity":"critical","action":"block"}"#,
             r#"{"id":"test.dns.blocked-3","name":"Long blocked query","version":1,
                 "enabled":true,"priority":90,"event_types":["dns_query"],"match_mode":"all",
-                "conditions":[{"field":"features.query_len","op":"greater_or_equal","value":5}],
+                "conditions":[{"field":"features.query","op":"ends_with","value":".blocked.test"},{"field":"features.query_len","op":"greater_or_equal","value":5}],
                 "risk_score":88,"severity":"high","action":"block"}"#,
         ];
         for text in rules {
@@ -396,13 +400,11 @@ mod tests {
             .send_to(&query_packet("example.test"), proxy_addr)
             .await
             .unwrap();
-        let (length, _) = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.recv_from(&mut buffer),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
         assert!(buffer[2] & 0x80 == 0x80);
         assert_eq!(buffer[6..8], [0, 1], "upstream answer relayed");
         assert!(length > 12);
@@ -412,13 +414,10 @@ mod tests {
             .send_to(&query_packet("malware.blocked.test"), proxy_addr)
             .await
             .unwrap();
-        let (_, _) = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.recv_from(&mut buffer),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (_, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(buffer[3] & 0x0f, 0x03, "NXDOMAIN for a blocked query");
 
         let stats = handle.stats();

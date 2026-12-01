@@ -1,4 +1,4 @@
-//! Seruritai Security — platform agent foundation.
+//! Securitai Security — platform agent foundation.
 //!
 //! Every OS agent (macOS today, Windows/Linux later) implements
 //! [`PlatformAgent`] and reuses [`run_agent`], so the collection loop, event

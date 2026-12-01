@@ -1,13 +1,13 @@
 {
   "payload": {
-    "license_id": "dev-1795875716638",
+    "license_id": "dev-1795929164867",
     "user_id": "me@example.test",
     "tier": "premium",
-    "issued_at": 1795875716638,
-    "expires_at": 1798467716638,
+    "issued_at": 1795929164867,
+    "expires_at": 1798521164867,
     "features": [],
-    "issuer": "seruritai",
+    "issuer": "securitai",
     "version": 1
   },
-  "signature": "fb868549aed21977c5465e3d5dcc53f78b9c6331c9e80a2b212c3e0413bd00ab329888ea79e05c3173c2c8d3ae522f2417dbb8c6348b375a32fc4b5402189f06"
+  "signature": "e1fb0305540d5d10e07937da21d4e7a6a3c87614504ed469ddafa962ada155f75ae66872d7704e4a1f8b0689b4fe25d5119b409249608072a689da46fddfc701"
 }

@@ -6,7 +6,9 @@
 //! blob named with a SHA-256 is verified before use, so a tampered bundle is
 //! refused instead of silently changing scores.
 
-use crate::features::{CategoricalBlock, EventRow, NumericBlock, CATEGORICAL_COLUMNS, NUMERIC_COLUMNS, TEXT_COLUMNS};
+use crate::features::{
+    CategoricalBlock, EventRow, NumericBlock, CATEGORICAL_COLUMNS, NUMERIC_COLUMNS, TEXT_COLUMNS,
+};
 use crate::logistic::Logistic;
 use crate::text::Vectorizer;
 use serde::Deserialize;
@@ -387,7 +389,9 @@ impl Bundle {
             let row = EventRow::from_columns(raw);
             let probabilities = self.probabilities(&row);
             if probabilities.len() != fixture.probabilities[position].len() {
-                return Err(BundleError::Layout("class count differs from the fixture".into()));
+                return Err(BundleError::Layout(
+                    "class count differs from the fixture".into(),
+                ));
             }
             for (actual, expected) in probabilities.iter().zip(&fixture.probabilities[position]) {
                 let deviation = (actual - expected).abs();

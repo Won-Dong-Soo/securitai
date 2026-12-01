@@ -1,15 +1,15 @@
-//! Seruritai Security — Linux agent (Phase 9 skeleton, observe mode).
+//! Securitai Security — Linux agent (Phase 9 skeleton, observe mode).
 //!
 //! File observation uses inotify through the shared adapter and process
 //! observation uses `ps`, so this crate is functional on Linux today. What is
 //! missing for parity with macOS is the enforcement path (fanotify / eBPF
 //! LSM), which is intentionally not implemented.
 
+use securitai_adapter_file::WatchFilter;
 use securitai_agent_platform::{
     run_agent, AgentOptions, AgentSummary, PlatformAgent, PlatformCapabilities, PlatformError,
     ProcessInfo,
 };
-use securitai_adapter_file::WatchFilter;
 use securitai_runtime::{EvaluatedEvent, SecurityEngine};
 use std::path::PathBuf;
 use std::sync::Arc;

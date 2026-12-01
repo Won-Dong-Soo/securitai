@@ -11,7 +11,9 @@ securitai-runtime.workspace = true
 securitai-waf.workspace = true
 securitai-storage.workspace = true
 securitai-nexus.workspace = true
+securitai-cli-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["process"] }
 uuid.workspace = true

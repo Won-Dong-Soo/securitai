@@ -347,7 +347,11 @@ impl Storage {
             "UPDATE rules SET enabled = ?2,
                 document_json = json_set(document_json, '$.enabled', json(?3))
              WHERE rule_id = ?1",
-            params![rule_id, if enabled { 1 } else { 0 }, if enabled { "true" } else { "false" }],
+            params![
+                rule_id,
+                if enabled { 1 } else { 0 },
+                if enabled { "true" } else { "false" }
+            ],
         )?;
         Ok(changed > 0)
     }
@@ -372,7 +376,11 @@ impl Storage {
             params![
                 policy.id,
                 policy.name,
-                if policy.advanced.is_some() { "advanced" } else { "basic" },
+                if policy.advanced.is_some() {
+                    "advanced"
+                } else {
+                    "basic"
+                },
                 policy.version,
                 serde_json::to_string(policy)?,
                 time::now_millis(),
@@ -478,10 +486,7 @@ impl Storage {
 
     // ------------------------------------------------------------- quarantine
 
-    pub fn insert_quarantine(
-        &self,
-        record: &QuarantinedFileRecord,
-    ) -> Result<(), StorageError> {
+    pub fn insert_quarantine(&self, record: &QuarantinedFileRecord) -> Result<(), StorageError> {
         let conn = self.lock();
         conn.execute(
             "INSERT OR REPLACE INTO quarantined_files
@@ -792,15 +797,7 @@ impl Storage {
              (audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                audit_id,
-                timestamp,
-                actor,
-                action,
-                target,
-                outcome,
-                detail,
-                prev_hash,
-                entry_hash
+                audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash
             ],
         )?;
         // Anchor the new head outside the database. This is what makes a
@@ -950,11 +947,7 @@ impl Storage {
 
         let head = expected_prev;
         if self.in_memory {
-            return Ok(AuditChainStatus::with_pin(
-                count,
-                head,
-                AuditPin::Disabled,
-            ));
+            return Ok(AuditChainStatus::with_pin(count, head, AuditPin::Disabled));
         }
         let pin = match self.read_audit_pin()? {
             None => AuditPin::Missing,
@@ -1004,9 +997,7 @@ impl Storage {
             allowed: count(
                 "SELECT COUNT(*) FROM detections WHERE decision IN ('allow', 'allow_and_log')",
             )?,
-            analysis_failures: count(
-                "SELECT COUNT(*) FROM detections WHERE analysis_failure = 1",
-            )?,
+            analysis_failures: count("SELECT COUNT(*) FROM detections WHERE analysis_failure = 1")?,
             rules: count("SELECT COUNT(*) FROM rules")?,
             incidents: count("SELECT COUNT(*) FROM incidents")?,
             quarantined: count("SELECT COUNT(*) FROM quarantined_files")?,
@@ -1043,9 +1034,7 @@ impl Storage {
     /// This never deletes data: the corrupt file and its WAL/SHM siblings are
     /// renamed with a `.corrupt-<timestamp>` suffix and the path is returned so
     /// an operator can inspect or send it for support.
-    pub fn quarantine_corrupt_database(
-        path: impl AsRef<Path>,
-    ) -> Result<PathBuf, StorageError> {
+    pub fn quarantine_corrupt_database(path: impl AsRef<Path>) -> Result<PathBuf, StorageError> {
         let path = path.as_ref().to_path_buf();
         let suffix = format!("corrupt-{}", time::now_millis());
         let target = path.with_extension(format!(
@@ -1074,15 +1063,26 @@ impl Storage {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let (schema_version, events, detections, incidents, quarantined_files, rules, policies, audit_logs);
+        let (
+            schema_version,
+            events,
+            detections,
+            incidents,
+            quarantined_files,
+            rules,
+            policies,
+            audit_logs,
+        );
         {
             let conn = self.lock();
             schema_version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             events = query_json(&conn, "SELECT * FROM events ORDER BY timestamp")?;
             detections = query_json(&conn, "SELECT * FROM detections ORDER BY decided_at")?;
             incidents = query_json(&conn, "SELECT * FROM incidents ORDER BY last_seen")?;
-            quarantined_files =
-                query_json(&conn, "SELECT * FROM quarantined_files ORDER BY quarantined_at")?;
+            quarantined_files = query_json(
+                &conn,
+                "SELECT * FROM quarantined_files ORDER BY quarantined_at",
+            )?;
             rules = query_json(&conn, "SELECT * FROM rules ORDER BY rule_id")?;
             policies = query_json(&conn, "SELECT * FROM policies ORDER BY policy_id")?;
             audit_logs = query_json(&conn, "SELECT * FROM audit_logs ORDER BY rowid")?;
@@ -1119,10 +1119,13 @@ impl Storage {
     #[doc(hidden)]
     pub fn execute_raw(&self, sql: &str) -> Result<usize, StorageError> {
         let conn = self.lock();
-        Ok(conn.execute_batch(sql).map(|_| 0).or_else(|error| match error {
-            rusqlite::Error::ExecuteReturnedResults => Ok(0),
-            other => Err(other),
-        })?)
+        Ok(conn
+            .execute_batch(sql)
+            .map(|_| 0)
+            .or_else(|error| match error {
+                rusqlite::Error::ExecuteReturnedResults => Ok(0),
+                other => Err(other),
+            })?)
     }
 }
 
@@ -1168,9 +1171,7 @@ fn parse_decision(value: &str) -> Result<PolicyDecision, StorageError> {
         "allow_and_log" => Ok(PolicyDecision::AllowAndLog),
         "hold" => Ok(PolicyDecision::Hold),
         "block" => Ok(PolicyDecision::Block),
-        other => Err(StorageError::Decode(format!(
-            "unknown decision '{other}'"
-        ))),
+        other => Err(StorageError::Decode(format!("unknown decision '{other}'"))),
     }
 }
 
@@ -1266,10 +1267,7 @@ mod tests {
     #[test]
     fn migrations_are_idempotent() {
         let storage = Storage::open_in_memory().unwrap();
-        assert_eq!(
-            storage.schema_version().unwrap(),
-            SUPPORTED_SCHEMA_VERSION
-        );
+        assert_eq!(storage.schema_version().unwrap(), SUPPORTED_SCHEMA_VERSION);
         assert_eq!(storage.migrate().unwrap(), SUPPORTED_SCHEMA_VERSION);
     }
 
@@ -1287,7 +1285,10 @@ mod tests {
         let detections = storage.list_detections(10).unwrap();
         assert_eq!(detections.len(), 1);
         assert_eq!(detections[0].decision, PolicyDecision::AllowAndLog);
-        assert_eq!(detections[0].matched_rule_ids, vec!["test.rule".to_string()]);
+        assert_eq!(
+            detections[0].matched_rule_ids,
+            vec!["test.rule".to_string()]
+        );
         assert_eq!(detections[0].analysis_status, AnalysisStatus::Complete);
         assert_eq!(detections[0].evidence.len(), 1);
         assert!((detections[0].risk_score - 42.0).abs() < 0.001);
@@ -1308,7 +1309,13 @@ mod tests {
         let first = &stored[0];
         assert!(storage.set_rule_enabled(&first.id, false).unwrap());
         let after = storage.list_rules().unwrap();
-        assert!(!after.iter().find(|rule| rule.id == first.id).unwrap().enabled);
+        assert!(
+            !after
+                .iter()
+                .find(|rule| rule.id == first.id)
+                .unwrap()
+                .enabled
+        );
         assert!(storage.delete_rule(&first.id).unwrap());
         assert_eq!(storage.list_rules().unwrap().len(), rules.len() - 1);
     }
@@ -1325,7 +1332,7 @@ mod tests {
 
     #[test]
     fn audit_head_is_pinned_outside_the_database() {
-        let dir = std::env::temp_dir().join(format!("seruritai-pin-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("securitai-pin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let storage = Storage::open(dir.join("pin.db")).unwrap();
         storage
@@ -1345,14 +1352,7 @@ mod tests {
         // A whole-database rewrite with recomputed hashes verifies against
         // itself; only the pinned head can catch it.
         let first = crate::audit::compute_entry_hash(
-            None,
-            "forged-1",
-            1,
-            "engine",
-            "forged",
-            None,
-            "success",
-            None,
+            None, "forged-1", 1, "engine", "forged", None, "success", None,
         );
         let second = crate::audit::compute_entry_hash(
             Some(&first),
@@ -1383,7 +1383,7 @@ mod tests {
 
     #[test]
     fn a_deleted_pin_is_not_silently_recreated() {
-        let dir = std::env::temp_dir().join(format!("seruritai-pin2-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("securitai-pin2-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let storage = Storage::open(dir.join("pin.db")).unwrap();
         storage
@@ -1419,7 +1419,13 @@ mod tests {
             .append_audit("cli", "rule.install", Some("rule.x"), "success", None)
             .unwrap();
         storage
-            .append_audit("cli", "policy.update", Some("free-default"), "success", None)
+            .append_audit(
+                "cli",
+                "policy.update",
+                Some("free-default"),
+                "success",
+                None,
+            )
             .unwrap();
 
         let status = storage.verify_audit_chain().unwrap();
@@ -1509,7 +1515,7 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         assert_eq!(storage.integrity_check().unwrap(), "ok");
 
-        let dir = std::env::temp_dir().join(format!("seruritai-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("securitai-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let backup = storage.backup(dir.join("backup.db")).unwrap();
         let reopened = Storage::open(&backup).unwrap();
@@ -1529,7 +1535,7 @@ mod tests {
             .append_audit("engine", "engine.start", None, "success", None)
             .unwrap();
 
-        let dir = std::env::temp_dir().join(format!("seruritai-export-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("securitai-export-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("export.json");
         let summary = storage.export_json(&path).unwrap();
@@ -1557,13 +1563,13 @@ mod tests {
         let stored = storage.list_rules().unwrap();
         assert_eq!(stored[0].severity, expected_severity);
         assert_eq!(expected_severity, Severity::Critical);
-        assert_eq!(stored[0].metadata.source, "builtin:seruritai");
+        assert_eq!(stored[0].metadata.source, "builtin:securitai");
         assert!(stored[0].integrity.is_some());
     }
 
     #[test]
     fn corrupt_database_is_moved_aside_not_deleted() {
-        let dir = std::env::temp_dir().join(format!("seruritai-corrupt-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("securitai-corrupt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broken.db");
         std::fs::write(&path, b"not a database").unwrap();

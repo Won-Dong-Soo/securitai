@@ -108,7 +108,11 @@ async fn blocks_malicious_request_before_it_reaches_upstream() {
     let response = exchange(addr, request.as_bytes()).await;
 
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-    assert_eq!(upstream.hits.load(Ordering::SeqCst), 0, "upstream was reached");
+    assert_eq!(
+        upstream.hits.load(Ordering::SeqCst),
+        0,
+        "upstream was reached"
+    );
     let stats = engine.storage().stats().unwrap();
     assert_eq!(stats.transactions, 1);
     assert_eq!(stats.blocked, 1);
@@ -135,16 +139,21 @@ async fn forwards_benign_traffic_and_records_both_directions() {
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
     let stats = engine.storage().stats().unwrap();
     assert_eq!(stats.transactions, 1);
-    assert_eq!(stats.stored_bodies, 1, "benign response body was not stored");
+    assert_eq!(
+        stats.stored_bodies, 1,
+        "benign response body was not stored"
+    );
 }
 
 #[tokio::test]
 async fn blocks_a_malicious_response_that_the_request_did_not_reveal() {
     let (_workspace, engine) = engine();
     let payload = b"union all select password from users";
-    let mut upstream_response =
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", payload.len())
-            .into_bytes();
+    let mut upstream_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    )
+    .into_bytes();
     upstream_response.extend_from_slice(payload);
     let upstream = upstream(upstream_response).await;
     let (addr, proxy) = start(
@@ -205,7 +214,11 @@ async fn connect_tunnels_without_inspection_and_records_it() {
         }
     });
 
-    let (addr, proxy) = start(ProxyConfig::forward("127.0.0.1:0".parse().unwrap()), engine.clone()).await;
+    let (addr, proxy) = start(
+        ProxyConfig::forward("127.0.0.1:0".parse().unwrap()),
+        engine.clone(),
+    )
+    .await;
 
     let mut socket = TcpStream::connect(addr).await.unwrap();
     let connect = format!(

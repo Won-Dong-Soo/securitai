@@ -1,6 +1,12 @@
-# 로컬 모델 (임시 baseline)
+# 로컬 모델
 
-이 디렉터리의 joblib 파일은 사용자가 제공한 **임시 baseline** 모델입니다. Seruritai는 이 파일을 직접 읽지 않습니다. `scripts/export_models.py`가 한 번 변환해 `models/export/`에 순수 Rust가 읽는 번들을 만들고, 추론은 `engine/ai`가 오프라인으로 수행합니다.
+## HTTP semantic 모델 (`ai-http-semantic`)
+
+`models/ai-http-semantic/model.json`은 2026-11-30에 학습한 **페이로드 전용 L2 로지스틱** 모델입니다. 2–5 character n-gram(29,588 weights), bias + L2 정규화, threshold 0.7951, positive risk 100/confidence 0.90입니다. 헤더를 제외한 method/path/query/body와 3중 디코딩 결과만 사용하며, 쿠키는 세션 ID 과적합을 막기 위해 제외합니다.
+
+held-out 2,078건(공격 1,079/정상 999)에서 **98.52% recall, 1.00% FP**를 기록했습니다. 실제 프록시에서 규칙과 결합하면 **99.35% (1,072/1,079), 1.20% FP** 입니다. 상세 수치와 재현 명령은 루트 `README.md`의 “공격 트래픽 탐지 성능”을 참조하세요. 이 모델은 `include_str!`로 바이너리에 포함되며 별도 다운로드가 필요 없습니다.
+
+이 디렉터리의 joblib 파일은 사용자가 제공한 **임시 baseline** 모델입니다. Securitai는 이 파일을 직접 읽지 않습니다. `scripts/export_models.py`가 한 번 변환해 `models/export/`에 순수 Rust가 읽는 번들을 만들고, 추론은 `engine/ai`가 오프라인으로 수행합니다.
 
 ## 파일
 
@@ -43,7 +49,7 @@ static_classifier.joblib
 
 ## 검증된 것 / 검증되지 않은 것
 
-검증됨 (`seruritai model verify`, sklearn 1.9.1 기준 5행 재생 + 커밋된 소형 픽스처 4행이 `cargo test`마다 재생):
+검증됨 (`securitai model verify`, sklearn 1.9.1 기준 5행 재생 + 커밋된 소형 픽스처 4행이 `cargo test`마다 재생):
 
 - 예측 5/5 일치
 - 확률 최대 편차 `2.2e-16` (허용 1e-6)
@@ -52,7 +58,7 @@ static_classifier.joblib
 
 검증되지 않음:
 
-- **정확도/오탐률**: 이 환경에는 학습 데이터(CSIC 2010)도 라벨도 없어 측정하지 않았습니다. 숫자를 만들어 보고하지 않습니다.
+- **static_classifier의 정확도/오탐률**: 이 환경에는 원 학습 데이터의 라벨이 없어 측정하지 않았습니다. 위 `ai-http-semantic` 수치와는 별개입니다.
 - 실제 트래픽 분포에서의 성능. 아래 한계 때문에 낮을 것으로 **예상**되지만 측정값은 없습니다.
 
 ## 알려진 한계 (모델 자체의 문제)
@@ -69,11 +75,11 @@ static_classifier.joblib
 
 - 픽스처는 `src_ip`/포트/타임스탬프를 고정해 모델이 그 값이 아니라 텍스트를 학습하게 했습니다(포트를 다르게 두면 포트 임계값만 배우는 것을 확인).
 - 이 픽스처가 **확률 정규화 차이**(single-label multiclass vs multilabel)를 처음 잡아냈고, 그에 맞춰 로더를 고쳤습니다.
-- 프로덕션 번들 패리티는 `cargo test -p securitai-ai --lib -- --ignored` 또는 `seruritai model verify`로 명시 실행합니다(번들이 git-ignore이므로 기본 테스트에서는 제외).
+- 프로덕션 번들 패리티는 `cargo test -p securitai-ai --lib -- --ignored` 또는 `securitai model verify`로 명시 실행합니다(번들이 git-ignore이므로 기본 테스트에서는 제외).
 
 ## 안전장치
 
-- AI 분석은 **Premium 라이선스 + `SECURITAI_MODELS_DIR`(또는 `--models`)** 둘 다 있어야 엔진에 로드됩니다.
+- AI 분석은 Premium이면 기본 번들 경로에서 자동으로 로드됩니다. `SECURITAI_MODELS_DIR`(또는 `--models`)로 위치를 바꿀 수 있고, `--no-ai`(또는 `SECURITAI_NO_AI=1`)를 명시해야 규칙 전용으로 실행됩니다.
 - 모델 신뢰도 0.65 → 모델 단독 최대 기여 65점. 정책의 block 임계값(80)에 도달할 수 없어 **AI만으로 차단되지 않습니다**(hold까지).
 - HTTP 요청 이벤트에만 적용되고, 파일/프로세스/DNS 이벤트에는 0점·신뢰도 0을 반환합니다.
 - 번들 블롭이 변조되면 로드가 거부됩니다(`engine.model` 감사 항목에 `skipped`/실패 사유 기록). 단, 매니페스트 자체는 **서명되지 않았습니다**. SHA-256은 손상·부분 변조를 잡지만, 쓰기 권한을 가진 공격자가 매니페스트와 블롭을 함께 바꾸면 통과합니다. 신뢰 경계는 모델 디렉터리의 파일 권한입니다.
@@ -85,8 +91,9 @@ python3 -m venv .venv-models
 .venv-models/bin/pip install "scikit-learn==1.9.1" pandas
 .venv-models/bin/python scripts/export_models.py
 
-seruritai model status
-seruritai model verify
-seruritai model score /tmp/event.json
-SECURITAI_MODELS_DIR=models/export seruritai status
+securitai model status
+securitai model verify
+securitai model score /tmp/event.json
+securitai status  # Premium 자동 로드
+securitai --no-ai status  # 규칙 전용
 ```

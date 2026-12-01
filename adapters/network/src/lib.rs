@@ -1,4 +1,4 @@
-//! Seruritai Security — network adapter (Network Protection, Phase 4).
+//! Securitai Security — network adapter (Network Protection, Phase 4).
 //!
 //! Two observation points that need no entitlement:
 //!
@@ -11,7 +11,7 @@
 //!   connections, normalised into `network_connection` events.
 //!
 //! Neither can intercept arbitrary traffic. This is stated in
-//! `docs/ARCHITECTURE.md` and reported by `seruritai diagnostics`.
+//! `docs/ARCHITECTURE.md` and reported by `securitai diagnostics`.
 
 pub mod connections;
 pub mod dns;
@@ -20,6 +20,6 @@ pub use connections::{
     collect_connections, parse_netstat_tcp, ConnectionCollector, ConnectionInfo, NetError,
 };
 pub use dns::{
-    nxdomain_response, parse_question_name, DnsProxyConfig, DnsProxyHandle, DnsStats,
-    DnsStatsSnapshot, DnsProxy,
+    nxdomain_response, parse_question_name, DnsProxy, DnsProxyConfig, DnsProxyHandle, DnsStats,
+    DnsStatsSnapshot,
 };

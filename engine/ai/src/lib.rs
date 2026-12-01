@@ -1,4 +1,4 @@
-//! Seruritai Security — local model inference.
+//! Securitai Security — local model inference.
 //!
 //! This crate serves the HTTP classifier that ships as sklearn joblib files.
 //! The joblib is converted once by `scripts/export_models.py` into a plain
@@ -16,11 +16,15 @@ pub mod analyzer;
 pub mod bundle;
 pub mod features;
 pub mod logistic;
+pub mod semantic;
 pub mod text;
 
-pub use analyzer::{applies_to, ClassProbability, ModelScore, ModelSummary, StaticModelAnalyzer, ANALYZER_ID};
+pub use analyzer::{
+    applies_to, ClassProbability, ModelScore, ModelSummary, StaticModelAnalyzer, ANALYZER_ID,
+};
 pub use bundle::{Bundle, BundleError, ParityReport};
 pub use features::EventRow;
+pub use semantic::{request_document, SemanticError, SemanticHttpAnalyzer, SEMANTIC_ANALYZER_ID};
 
 use std::path::PathBuf;
 

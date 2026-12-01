@@ -3,7 +3,7 @@
 use crate::process::{PlatformAgent, ProcessDiff, ProcessInfo};
 use securitai_adapter_file::{FileEventSource, WatchFilter};
 use securitai_core::{EventSource, EventType, SecurityEvent, Subject};
-use securitai_runtime::{EvaluatedEvent, SecurityEngine, PolicyDecision};
+use securitai_runtime::{EvaluatedEvent, PolicyDecision, SecurityEngine};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -131,8 +131,7 @@ where
                     let current: Vec<ProcessInfo> = current
                         .into_iter()
                         .filter(|process| {
-                            process.pid != std::process::id()
-                                && !is_snapshot_tool(&process.command)
+                            process.pid != std::process::id() && !is_snapshot_tool(&process.command)
                         })
                         .collect();
                     for process in diff.diff(&current) {

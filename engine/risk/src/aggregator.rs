@@ -13,6 +13,11 @@
 //! uncert = clamp(max(1 - conf, Σ u_i * w_i / Σ w_i), 0, 1)
 //! ```
 //!
+//! Analysers that return zero confidence contribute no evidence and are left
+//! out of the confidence and uncertainty averages. Otherwise an inapplicable
+//! model (for example a flow model given an HTTP-only event) could drown out a
+//! confident deterministic rule simply by returning no opinion.
+//!
 //! Why not an average: averaging lets a confident benign signal cancel a
 //! critical one (`84` from SQL injection plus `0` from a second analyser would
 //! become `42`, i.e. "allow and log"). Taking the strongest signal preserves
@@ -205,7 +210,10 @@ impl RiskEngine {
     }
 
     pub fn analyzer_ids(&self) -> Vec<&'static str> {
-        self.analyzers.iter().map(|analyzer| analyzer.id()).collect()
+        self.analyzers
+            .iter()
+            .map(|analyzer| analyzer.id())
+            .collect()
     }
 
     /// Replaces the analyser list (used when a Premium model is (un)loaded).
@@ -296,31 +304,49 @@ impl RiskEngine {
             .iter()
             .enumerate()
             .filter(|(index, entry)| {
-                *index != best_index && entry.output.risk_score >= self.config.corroboration_min_score
+                *index != best_index
+                    && entry.output.risk_score >= self.config.corroboration_min_score
             })
             .count() as f32;
         let bonus = (self.config.corroboration_bonus * corroborating)
             .min(self.config.max_corroboration_bonus);
         let risk_score = (base + bonus).clamp(0.0, 100.0);
 
-        let weight_sum: f32 = scored
-            .iter()
-            .map(|entry| entry.reliability.max(0.01))
-            .sum::<f32>();
-        let weighted_confidence: f32 = scored
-            .iter()
-            .map(|entry| entry.output.confidence.clamp(0.0, 1.0) * entry.reliability.max(0.01))
-            .sum::<f32>()
-            / weight_sum;
-        let failure_ratio = failed as f32 / attempted.max(1) as f32;
-        let confidence = (weighted_confidence * event_weight * (1.0 - 0.30 * failure_ratio))
-            .clamp(0.0, 1.0);
+        let mut confidence_weight_sum = 0.0f32;
+        let mut weighted_confidence = 0.0f32;
+        let mut weighted_uncertainty = 0.0f32;
+        for entry in &scored {
+            let confidence = entry.output.confidence.clamp(0.0, 1.0);
+            if confidence == 0.0 {
+                continue;
+            }
+            let weight = entry.reliability.max(0.01);
+            confidence_weight_sum += weight;
+            weighted_confidence += confidence * weight;
+            weighted_uncertainty += entry.output.uncertainty.clamp(0.0, 1.0) * weight;
+        }
+        if confidence_weight_sum > 0.0 {
+            weighted_confidence /= confidence_weight_sum;
+            weighted_uncertainty /= confidence_weight_sum;
+        } else {
+            weighted_confidence = 0.0;
+            weighted_uncertainty = 1.0;
+        }
 
-        let weighted_uncertainty: f32 = scored
+        let failure_ratio = failed as f32 / attempted.max(1) as f32;
+        let mut confidence =
+            (weighted_confidence * event_weight * (1.0 - 0.30 * failure_ratio)).clamp(0.0, 1.0);
+
+        // A high-risk signature match is deterministic evidence. Probabilistic
+        // models that disagree must not pull it below the block-confidence gate,
+        // otherwise a precise rule match is downgraded to review and forwarded.
+        let signature_floor = rules
+            .matches
             .iter()
-            .map(|entry| entry.output.uncertainty.clamp(0.0, 1.0) * entry.reliability.max(0.01))
-            .sum::<f32>()
-            / weight_sum;
+            .filter(|matched| matched.risk_score >= 80)
+            .map(|_| 0.90f32)
+            .fold(0.0f32, f32::max);
+        confidence = confidence.max(signature_floor);
         let uncertainty = (1.0 - confidence).max(weighted_uncertainty).clamp(0.0, 1.0);
 
         let status = if failed == 0 {
@@ -418,12 +444,13 @@ mod tests {
             id,
             reliability: 1.0,
             available: true,
-            result: Ok(AnalyzerOutput::new(score, 0.8, 0.2)
-                .with_recommendation(if score >= 80.0 {
+            result: Ok(AnalyzerOutput::new(score, 0.8, 0.2).with_recommendation(
+                if score >= 80.0 {
                     Recommendation::Block
                 } else {
                     Recommendation::Allow
-                })),
+                },
+            )),
         })
     }
 
@@ -438,12 +465,40 @@ mod tests {
     }
 
     #[test]
+    fn zero_confidence_analyzers_do_not_dilute_rule_confidence() {
+        let silent = |id| {
+            Box::new(Stub {
+                id,
+                reliability: 1.0,
+                available: true,
+                result: Ok(AnalyzerOutput::new(0.0, 0.0, 1.0)),
+            }) as Box<dyn RiskAnalyzer>
+        };
+        let engine = RiskEngine::new(vec![
+            Box::new(Stub {
+                id: "rules",
+                reliability: 1.0,
+                available: true,
+                result: Ok(AnalyzerOutput::new(84.0, 0.72, 0.28)
+                    .with_recommendation(Recommendation::Block)),
+            }),
+            silent("inapplicable-a"),
+            silent("inapplicable-b"),
+        ]);
+
+        let assessment = engine.analyze(&event(EventType::HttpRequest), &RuleEvaluation::default());
+        assert!(
+            assessment.confidence > 0.6,
+            "zero-confidence models diluted the rule: {}",
+            assessment.confidence
+        );
+        assert!(assessment.risk_score > 79.0);
+    }
+
+    #[test]
     fn strongest_signal_is_not_averaged_away() {
         let engine = RiskEngine::new(vec![ok("rules", 84.0), ok("weak", 0.0)]);
-        let assessment = engine.analyze(
-            &event(EventType::HttpRequest),
-            &RuleEvaluation::default(),
-        );
+        let assessment = engine.analyze(&event(EventType::HttpRequest), &RuleEvaluation::default());
         assert!(
             assessment.risk_score > 79.0,
             "an average would have produced 42, got {}",
@@ -483,10 +538,7 @@ mod tests {
             })
         };
         let engine = RiskEngine::new(vec![ok("rules", 0.0), failing()]);
-        let assessment = engine.analyze(
-            &event(EventType::FileCreated),
-            &RuleEvaluation::default(),
-        );
+        let assessment = engine.analyze(&event(EventType::FileCreated), &RuleEvaluation::default());
         assert_eq!(assessment.status, AnalysisStatus::Partial);
         assert!(assessment.uncertainty > 0.2);
         assert!(assessment
@@ -506,10 +558,7 @@ mod tests {
                 result: Ok(AnalyzerOutput::new(90.0, 0.9, 0.1)),
             }),
         ]);
-        let assessment = engine.analyze(
-            &event(EventType::FileCreated),
-            &RuleEvaluation::default(),
-        );
+        let assessment = engine.analyze(&event(EventType::FileCreated), &RuleEvaluation::default());
         assert_eq!(assessment.status, AnalysisStatus::Partial);
         assert!(assessment.risk_score < 40.0);
         assert!(assessment.analysis_source.contains("rules"));
@@ -524,10 +573,7 @@ mod tests {
             available: false,
             result: Err(AnalyzerError::new("broken", "no model")),
         })]);
-        let assessment = engine.analyze(
-            &event(EventType::FileCreated),
-            &RuleEvaluation::default(),
-        );
+        let assessment = engine.analyze(&event(EventType::FileCreated), &RuleEvaluation::default());
         assert_eq!(assessment.status, AnalysisStatus::Failed);
         assert_eq!(assessment.analysis_source, "none");
         assert_eq!(assessment.uncertainty, 1.0);
@@ -546,16 +592,16 @@ mod tests {
     #[test]
     fn event_type_weight_reduces_remote_confidence_not_the_score() {
         let engine = RiskEngine::new(vec![ok("rules", 60.0)]);
-        let local = engine.analyze(
-            &event(EventType::FileCreated),
-            &RuleEvaluation::default(),
+        let local = engine.analyze(&event(EventType::FileCreated), &RuleEvaluation::default());
+        let remote = engine.analyze(&event(EventType::DnsQuery), &RuleEvaluation::default());
+        assert_eq!(
+            local.risk_score, remote.risk_score,
+            "evidence is not diluted"
         );
-        let remote = engine.analyze(
-            &event(EventType::DnsQuery),
-            &RuleEvaluation::default(),
+        assert!(
+            local.confidence > remote.confidence,
+            "remote channels are trusted less"
         );
-        assert_eq!(local.risk_score, remote.risk_score, "evidence is not diluted");
-        assert!(local.confidence > remote.confidence, "remote channels are trusted less");
         assert!(remote.uncertainty > local.uncertainty);
     }
 

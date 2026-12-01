@@ -113,8 +113,8 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | 계획서 경로 | 상태 |
 |---|---|
 | `apps/cli` | 구현 |
-| `apps/dashboard` | 구현 (loopback 읽기 전용 웹 대시보드, 토큰 인증) |
-| `apps/desktop` | **미구현** (데스크톱 GUI. SwiftUI/Tauri 빌드·서명 비용 때문에 이번 범위에서 제외) |
+| `apps/dashboard` | 구현 (loopback 웹 대시보드, 토큰·Origin·CSRF 검증, 전 CLI 명령 제어 + 프로세스 감독) |
+| `apps/desktop` | Tauri v2 데스크톱 콘솔. macOS `cargo check` 검증, Windows NSIS/MSI 설정(`tauri.windows.conf.json`), CLI sidecar 포함. Windows 번들은 Windows 호스트에서 빌드 |
 | `engine/core`, `event`, `rules`, `policy`, `risk`, `storage` | 구현 |
 | `engine/context` | 구현 (상한/TTL 문맥, 폭주 탐지, 사건 그룹화) |
 | `engine/inference` | `engine/ai`로 구현 (TF-IDF·수치·원-핫·OvR 추론, 번들 SHA-256 검증) |
@@ -149,7 +149,7 @@ SecurityEvent ─► EventRow(24컬럼) ─┬─ 텍스트 13열 조합 ─► 
 
 - 위험도 = `100 × (1 − P(normal))`, 신뢰도 = 최대 클래스 확률. 모델 신뢰도 0.65 → 모델 단독 최대 65점, **block(80) 불가**.
 - HTTP 요청 이벤트 외에는 0점·신뢰도 0을 반환해 집계에 영향을 주지 않습니다.
-- 로드는 두 조건을 모두 만족할 때만: `EngineConfig.models_dir`(=`SECURITAI_MODELS_DIR`/`--models`) 설정 **그리고** 라이선스의 `allows_ai_analysis()`. 상태는 `AiState::{Active, Locked, Disabled, Failed}`로 `status.ai`·`diagnostics.notes`·`engine.model` 감사 항목에 남습니다.
+- Premium은 `EngineConfig.models_dir`/`nexus_bundle`이 비어 있으면 기본 경로의 정적 AI와 NEXUS 번들을 자동으로 로드합니다. 규칙 전용 실행은 `--no-ai`(=`SECURITAI_NO_AI`)를 명시한 경우뿐입니다. 상태는 `AiState::{Active, Locked, Disabled, Failed}`로 `status.ai`·`diagnostics.notes`·`engine.model` 감사 항목에 남고, NEXUS는 `status.nexus`에 별도로 남습니다.
 - 패리티: `model verify`가 sklearn 1.9.1 기준 5행을 재생해 확률(≤1e-6)과 첫 행 희소 벡터(≤1e-9)를 비교합니다. 현재 최대 편차는 각각 2.2e-16 / 4.4e-16입니다.
 - 확률 정규화 차이: sklearn의 OvR은 **single-label multiclass**일 때만 시그모이드를 행 합으로 나누고, multilabel(서빙 모델)은 원값을 돌려줍니다. 번들의 `classifier.probability_normalization`(`row`/`none`)을 읽어 두 경우를 모두 재현합니다. 이 차이는 커밋된 픽스처 테스트가 처음 잡아냈습니다.
 - 테스트는 저장소에 커밋된 28KB 픽스처(`engine/ai/tests/fixtures/http-bundle`, `scripts/make_test_fixture.py`로 생성)로 상시 수행하고, 4.4GB joblib 기반 프로덕션 번들 패리티는 `cargo test -p securitai-ai --lib -- --ignored`로 명시 실행합니다.

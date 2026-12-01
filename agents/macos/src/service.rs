@@ -1,7 +1,7 @@
 //! LaunchAgent installation for the macOS observe-only agent.
 //!
-//! `seruritai agent service install` writes
-//! `~/Library/LaunchAgents/com.seruritai.agent.plist` and validates it with
+//! `securitai agent service install` writes
+//! `~/Library/LaunchAgents/com.securitai.agent.plist` and validates it with
 //! `plutil -lint`. It deliberately does **not** load the service: starting a
 //! persistent background daemon is the operator's decision, and the printed
 //! `launchctl bootstrap` command is theirs to run.
@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 /// Launchd label of the agent.
-pub const LABEL: &str = "com.seruritai.agent";
+pub const LABEL: &str = "com.securitai.agent";
 
 /// Where the plist lives.
 pub fn plist_path() -> Result<PathBuf, std::io::Error> {
@@ -115,10 +115,7 @@ pub fn is_installed() -> bool {
 
 /// Command the operator can run to start/stop the service.
 pub fn load_command(plist: &Path) -> String {
-    format!(
-        "launchctl bootstrap gui/$(id -u) {}",
-        plist.display()
-    )
+    format!("launchctl bootstrap gui/$(id -u) {}", plist.display())
 }
 
 pub fn unload_command() -> String {
@@ -154,11 +151,11 @@ mod tests {
     #[test]
     fn plist_contains_the_agent_command_and_log_path() {
         let plist = render_plist(
-            Path::new("/usr/local/bin/seruritai"),
+            Path::new("/usr/local/bin/securitai"),
             Path::new("/tmp/data/securitai.db"),
             &[PathBuf::from("/Users/x/Downloads")],
         );
-        assert!(plist.contains("<string>com.seruritai.agent</string>"));
+        assert!(plist.contains("<string>com.securitai.agent</string>"));
         assert!(plist.contains("<string>agent</string>"));
         assert!(plist.contains("<string>run</string>"));
         assert!(plist.contains("<string>--watch</string>"));
@@ -170,11 +167,11 @@ mod tests {
     #[test]
     fn plist_escapes_xml_metacharacters() {
         let plist = render_plist(
-            Path::new("/tmp/a&b/seruritai"),
+            Path::new("/tmp/a&b/securitai"),
             Path::new("/tmp/d/securitai.db"),
             &[PathBuf::from("/tmp/<watch>")],
         );
-        assert!(plist.contains("/tmp/a&amp;b/seruritai"));
+        assert!(plist.contains("/tmp/a&amp;b/securitai"));
         assert!(plist.contains("/tmp/&lt;watch&gt;"));
         assert!(!plist.contains("<watch>"));
     }
@@ -189,7 +186,7 @@ mod tests {
             return; // plutil is macOS-only
         }
         let dir = std::env::temp_dir().join(format!(
-            "seruritai-plist-{}-{}",
+            "securitai-plist-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -201,7 +198,7 @@ mod tests {
         std::fs::write(
             &path,
             render_plist(
-                Path::new("/usr/local/bin/seruritai"),
+                Path::new("/usr/local/bin/securitai"),
                 &dir.join("securitai.db"),
                 &[],
             ),
@@ -216,13 +213,15 @@ mod tests {
         let path = plist_path().expect("HOME should be set");
         assert!(path.starts_with(std::env::var("HOME").unwrap()));
         assert!(path.to_string_lossy().contains("Library/LaunchAgents"));
-        assert!(path.to_string_lossy().ends_with("com.seruritai.agent.plist"));
+        assert!(path
+            .to_string_lossy()
+            .ends_with("com.securitai.agent.plist"));
     }
 
     #[test]
     fn load_and_unload_commands_use_the_user_domain() {
         let plist = PathBuf::from("/tmp/agent.plist");
         assert!(load_command(&plist).contains("gui/$(id -u)"));
-        assert!(unload_command().contains("com.seruritai.agent"));
+        assert!(unload_command().contains("com.securitai.agent"));
     }
 }

@@ -1,4 +1,4 @@
-//! Seruritai Security — web protection: HTTP parsing and normalisation.
+//! Securitai Security — web protection: HTTP parsing and normalisation.
 //!
 //! This crate does not decide anything. It turns bytes into a validated
 //! [`ParsedRequest`] and from that into a [`SecurityEvent`] the engine already
@@ -19,13 +19,14 @@
 pub mod http;
 pub mod response;
 
-pub use response::{
-    build_response_event, decode_for_analysis, parse_response_head, redact_headers,
-    ParsedResponse, SENSITIVE_HEADERS,
-};
 pub use http::{
-    build_event, declared_content_length, decode_component, inspect, parse_head, HttpError,
-    HttpLimits, ParsedRequest, DEFAULT_HEADER_LIMIT, DEFAULT_MAX_BODY, DEFAULT_MAX_HEADERS,
+    build_event, declared_content_length, decode_component, inspect, parse_head, request_analysis,
+    request_semantic, HttpError, HttpLimits, ParsedRequest, DEFAULT_HEADER_LIMIT, DEFAULT_MAX_BODY,
+    DEFAULT_MAX_HEADERS,
+};
+pub use response::{
+    build_response_event, decode_for_analysis, parse_response_head, redact_headers, ParsedResponse,
+    SENSITIVE_HEADERS,
 };
 
 /// Normalised request plus the event built from it.

@@ -87,9 +87,16 @@ impl BodyCipher {
         Ok((ciphertext, nonce))
     }
 
-    pub fn open(&self, aad: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+    pub fn open(
+        &self,
+        aad: &[u8],
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, StorageError> {
         if nonce.len() != 12 {
-            return Err(StorageError::Decode("stored nonce is malformed".to_string()));
+            return Err(StorageError::Decode(
+                "stored nonce is malformed".to_string(),
+            ));
         }
         self.cipher
             .decrypt(
@@ -153,6 +160,10 @@ fn restrict(path: &Path) -> std::io::Result<()> {
         let mut permissions = std::fs::metadata(path)?.permissions();
         permissions.set_mode(0o600);
         std::fs::set_permissions(path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
     Ok(())
 }

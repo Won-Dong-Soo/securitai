@@ -1,4 +1,4 @@
-//! Seruritai Security — behaviour context (Phase 5).
+//! Securitai Security — behaviour context (Phase 5).
 //!
 //! Keeps a **bounded** amount of recent activity per correlation context
 //! (process tree, request session, watched directory) and uses it for two
@@ -35,11 +35,10 @@ pub fn context_of(event: &securitai_core::SecurityEvent) -> String {
     match event.event_type {
         securitai_core::EventType::HttpRequest
         | securitai_core::EventType::ApiRequest
-        | securitai_core::EventType::HttpResponse => {
-            "source:web".to_string()
+        | securitai_core::EventType::HttpResponse => "source:web".to_string(),
+        securitai_core::EventType::DnsQuery | securitai_core::EventType::NetworkConnection => {
+            "source:network".to_string()
         }
-        securitai_core::EventType::DnsQuery
-        | securitai_core::EventType::NetworkConnection => "source:network".to_string(),
         securitai_core::EventType::FileCreated
         | securitai_core::EventType::FileModified
         | securitai_core::EventType::FileDeleted => "source:endpoint".to_string(),

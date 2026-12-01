@@ -57,8 +57,14 @@ pub fn ember_features(bytes: &[u8]) -> Option<Vec<f32>> {
 
     // 3) general (10)
     let optional = pe.header.optional_header;
-    let image_size = optional.map(|header| header.windows_fields.size_of_image as f64).unwrap_or(0.0);
-    let vsize = pe.sections.iter().map(|section| section.virtual_size as f64).sum::<f64>();
+    let image_size = optional
+        .map(|header| header.windows_fields.size_of_image as f64)
+        .unwrap_or(0.0);
+    let vsize = pe
+        .sections
+        .iter()
+        .map(|section| section.virtual_size as f64)
+        .sum::<f64>();
     let characteristics = pe.header.coff_header.characteristics;
     out.push((bytes.len() as f64).ln_1p() as f32);
     out.push(vsize.max(image_size).ln_1p() as f32);
@@ -84,10 +90,22 @@ pub fn ember_features(bytes: &[u8]) -> Option<Vec<f32>> {
     out.push(pe.header.coff_header.machine as f32);
     out.push(characteristic_count(characteristics) as f32);
     out.push(optional.map(|h| h.windows_fields.subsystem).unwrap_or(0) as f32);
-    out.push(optional.map(|h| h.windows_fields.dll_characteristics).unwrap_or(0) as f32);
+    out.push(
+        optional
+            .map(|h| h.windows_fields.dll_characteristics)
+            .unwrap_or(0) as f32,
+    );
     out.push(optional.map(|h| h.standard_fields.magic).unwrap_or(0) as f32);
-    out.push(optional.map(|h| h.standard_fields.major_linker_version).unwrap_or(0) as f32);
-    out.push(optional.map(|h| h.standard_fields.minor_linker_version).unwrap_or(0) as f32);
+    out.push(
+        optional
+            .map(|h| h.standard_fields.major_linker_version)
+            .unwrap_or(0) as f32,
+    );
+    out.push(
+        optional
+            .map(|h| h.standard_fields.minor_linker_version)
+            .unwrap_or(0) as f32,
+    );
 
     // 5) sections (4)
     let entropies: Vec<f64> = pe
@@ -200,7 +218,8 @@ impl StringStats {
         let mut printable = 0usize;
 
         for byte in bytes.iter().copied().chain(std::iter::once(0)) {
-            let is_printable = (0x20..=0x7e).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n');
+            let is_printable =
+                (0x20..=0x7e).contains(&byte) || matches!(byte, b'\t' | b'\r' | b'\n');
             if is_printable {
                 printable += 1;
             }
@@ -309,7 +328,7 @@ mod tests {
         bytes[coff + 4..coff + 8].copy_from_slice(&0u32.to_le_bytes()); // timestamp
         bytes[coff + 16..coff + 18].copy_from_slice(&0x00f0u16.to_le_bytes()); // size of optional header
         bytes[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes()); // characteristics
-        // Optional header (PE32+)
+                                                                               // Optional header (PE32+)
         let optional = coff + 20;
         bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         bytes[optional + 16..optional + 20].copy_from_slice(&0x1000u32.to_le_bytes());

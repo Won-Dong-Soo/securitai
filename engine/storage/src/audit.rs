@@ -165,7 +165,16 @@ mod tests {
         let base = compute_entry_hash(None, "id", 1, "engine", "boot", None, "success", None);
         assert_ne!(
             base,
-            compute_entry_hash(Some("prev"), "id", 1, "engine", "boot", None, "success", None)
+            compute_entry_hash(
+                Some("prev"),
+                "id",
+                1,
+                "engine",
+                "boot",
+                None,
+                "success",
+                None
+            )
         );
         assert_ne!(
             base,

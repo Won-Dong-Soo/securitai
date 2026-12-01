@@ -88,10 +88,12 @@ impl EventRow {
         let request_line = event
             .feature("path")
             .and_then(|value| value.as_str())
-            .map(|path| match event.feature("query").and_then(|value| value.as_str()) {
-                Some(query) if !query.is_empty() => format!("{path}?{query}"),
-                _ => path.to_string(),
-            })
+            .map(
+                |path| match event.feature("query").and_then(|value| value.as_str()) {
+                    Some(query) if !query.is_empty() => format!("{path}?{query}"),
+                    _ => path.to_string(),
+                },
+            )
             .or_else(|| feature_text(event, &["request", "url"]));
 
         let headers = event.feature("headers");
@@ -129,23 +131,25 @@ impl EventRow {
 
         row.numeric[0] = feature_number(event, &["src_port", "source_port"]);
         row.numeric[1] = feature_number(event, &["dst_port", "port", "server_port"]);
-        row.numeric[2] = header("dnt").map(|value| if value == "1" || value.eq_ignore_ascii_case("true") {
-            1.0
-        } else {
-            0.0
+        row.numeric[2] = header("dnt").map(|value| {
+            if value == "1" || value.eq_ignore_ascii_case("true") {
+                1.0
+            } else {
+                0.0
+            }
         });
         row.numeric[3] = feature_number(
             event,
-            &["status_code", "status", "response_status", "response_http_status_code"],
+            &[
+                "status_code",
+                "status",
+                "response_status",
+                "response_http_status_code",
+            ],
         );
         row.numeric[4] = feature_number(
             event,
-            &[
-                "content_length",
-                "response_content_length",
-                "bytes",
-                "size",
-            ],
+            &["content_length", "response_content_length", "bytes", "size"],
         );
 
         row.categorical[0] = Some(format_csic(event.timestamp));
@@ -153,16 +157,10 @@ impl EventRow {
             event,
             &["src_ip", "client_ip", "remote_address", "source_ip"],
         );
-        row.categorical[2] = feature_text(
-            event,
-            &["dst_ip", "dest_ip", "server_ip", "host_ip"],
-        );
+        row.categorical[2] = feature_text(event, &["dst_ip", "dest_ip", "server_ip", "host_ip"]);
         row.categorical[3] = feature_text(event, &["method", "request_http_method"]);
         row.categorical[4] = feature_text(event, &["protocol", "http_protocol"]);
-        row.categorical[5] = feature_text(
-            event,
-            &["response_protocol", "response_http_protocol"],
-        );
+        row.categorical[5] = feature_text(event, &["response_protocol", "response_http_protocol"]);
         row
     }
 
@@ -265,7 +263,10 @@ impl NumericBlock {
     ) -> Result<Self, String> {
         let expected = NUMERIC_COLUMNS.len() + indicator_columns.len();
         if medians.len() != NUMERIC_COLUMNS.len() {
-            return Err(format!("{} medians for five numeric columns", medians.len()));
+            return Err(format!(
+                "{} medians for five numeric columns",
+                medians.len()
+            ));
         }
         if scale.len() != expected || center.len() != expected {
             return Err(format!(
@@ -298,7 +299,14 @@ impl NumericBlock {
         let mut out = Vec::with_capacity(self.width());
         for (index, median) in self.medians.iter().enumerate() {
             let raw = values.get(index).copied().flatten().unwrap_or(*median);
-            push_scaled(&mut out, index, raw, &self.scale, &self.center, self.with_mean);
+            push_scaled(
+                &mut out,
+                index,
+                raw,
+                &self.scale,
+                &self.center,
+                self.with_mean,
+            );
         }
         let offset = self.medians.len();
         for (position, column) in self.indicator_columns.iter().enumerate() {
@@ -362,13 +370,14 @@ impl CategoricalBlock {
             ));
         }
         if offsets.len() != categories.len() {
-            return Err(format!("{} offsets for {} columns", offsets.len(), categories.len()));
+            return Err(format!(
+                "{} offsets for {} columns",
+                offsets.len(),
+                categories.len()
+            ));
         }
-        let width = offsets
-            .last()
-            .copied()
-            .unwrap_or(0)
-            + categories.last().map(Vec::len).unwrap_or(0);
+        let width =
+            offsets.last().copied().unwrap_or(0) + categories.last().map(Vec::len).unwrap_or(0);
         let maps = categories
             .into_iter()
             .map(|column| {
@@ -411,7 +420,10 @@ impl CategoricalBlock {
 
     /// The categories of one column, for diagnostics.
     pub fn categories(&self, column: usize) -> usize {
-        self.categories.get(column).map(std::collections::HashMap::len).unwrap_or(0)
+        self.categories
+            .get(column)
+            .map(std::collections::HashMap::len)
+            .unwrap_or(0)
     }
 }
 
@@ -431,7 +443,16 @@ mod tests {
         .unwrap();
         let vector = block.transform(&[Some(30.0), None, Some(1.0), Some(500.0), None]);
         // numeric: 30/2, 20/5 (imputed), 1, 500/100, 0
-        assert_eq!(vector, vec![(0, 15.0), (1, 4.0), (2, 1.0), (3, 5.0), (5, 588.2352941176471)]);
+        assert_eq!(
+            vector,
+            vec![
+                (0, 15.0),
+                (1, 4.0),
+                (2, 1.0),
+                (3, 5.0),
+                (5, 588.2352941176471)
+            ]
+        );
     }
 
     #[test]
@@ -476,14 +497,16 @@ mod tests {
             .with_feature("query", "buscar=1")
             .with_feature("remote_address", "172.26.0.1");
         let mut headers = serde_json::Map::new();
-        headers.insert(
-            "user-agent".into(),
-            Value::String("curl/8.0".to_string()),
-        );
-        event.features.insert("headers".into(), Value::Object(headers));
+        headers.insert("user-agent".into(), Value::String("curl/8.0".to_string()));
+        event
+            .features
+            .insert("headers".into(), Value::Object(headers));
 
         let row = EventRow::from_event(&event);
-        assert_eq!(row.text[0].as_deref(), Some("/tienda1/publico/buscar.jsp?buscar=1"));
+        assert_eq!(
+            row.text[0].as_deref(),
+            Some("/tienda1/publico/buscar.jsp?buscar=1")
+        );
         assert_eq!(row.text[1].as_deref(), Some("curl/8.0"));
         assert_eq!(row.categorical[1].as_deref(), Some("172.26.0.1"));
         assert_eq!(row.categorical[3].as_deref(), Some("GET"));

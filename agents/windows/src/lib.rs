@@ -1,4 +1,4 @@
-//! Seruritai Security — Windows agent (Phase 9).
+//! Securitai Security — Windows agent (Phase 9).
 //!
 //! ## What is implemented
 //!
@@ -20,10 +20,10 @@
 //! * No execution blocking, no automatic quarantine and no WFP network filter:
 //!   those need a signed minifilter/callout driver and are not implemented.
 
+use securitai_adapter_file::WatchFilter;
 use securitai_agent_platform::{
     AgentOptions, AgentSummary, PlatformAgent, PlatformCapabilities, PlatformError, ProcessInfo,
 };
-use securitai_adapter_file::WatchFilter;
 use securitai_runtime::{EvaluatedEvent, SecurityEngine};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,14 +146,23 @@ impl PlatformAgent for WindowsAgent {
 ///
 /// On a Windows build this is the normal observe-only loop; on any other target
 /// it returns immediately and says why, instead of pretending to observe.
-pub async fn run<F>(engine: Arc<SecurityEngine>, options: AgentOptions, on_result: F) -> AgentSummary
+pub async fn run<F>(
+    engine: Arc<SecurityEngine>,
+    options: AgentOptions,
+    on_result: F,
+) -> AgentSummary
 where
     F: FnMut(&EvaluatedEvent),
 {
     #[cfg(target_os = "windows")]
     {
-        return securitai_agent_platform::run_agent(engine, WindowsAgent::new(), options, on_result)
-            .await;
+        return securitai_agent_platform::run_agent(
+            engine,
+            WindowsAgent::new(),
+            options,
+            on_result,
+        )
+        .await;
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -215,7 +224,10 @@ mod tests {
         let capabilities = WindowsAgent.capabilities();
         assert_eq!(capabilities.os, "windows");
         assert_eq!(capabilities.file_observation, cfg!(target_os = "windows"));
-        assert_eq!(capabilities.process_observation, cfg!(target_os = "windows"));
+        assert_eq!(
+            capabilities.process_observation,
+            cfg!(target_os = "windows")
+        );
         assert!(!capabilities.execution_blocking);
         assert!(!capabilities.system_network_filtering);
         assert!(capabilities.manual_quarantine);

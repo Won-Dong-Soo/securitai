@@ -180,8 +180,8 @@ mod tests {
 
     #[test]
     fn a_wrong_coefficient_count_is_rejected() {
-        let error = Logistic::new(vec![0], vec!["0".into()], 3, vec![1.0], vec![0.0], false)
-            .unwrap_err();
+        let error =
+            Logistic::new(vec![0], vec!["0".into()], 3, vec![1.0], vec![0.0], false).unwrap_err();
         assert!(error.contains("expected 3"));
     }
 

@@ -73,8 +73,8 @@ pub struct TreeEnsemble {
 impl TreeEnsemble {
     /// Parses the first `TreeEnsembleClassifier` in an ONNX file.
     pub fn from_onnx(bytes: &[u8]) -> Result<Self, TreeError> {
-        let model = ModelProto::decode(bytes)
-            .map_err(|error| TreeError::Decode(error.to_string()))?;
+        let model =
+            ModelProto::decode(bytes).map_err(|error| TreeError::Decode(error.to_string()))?;
         let graph = model.graph.ok_or(TreeError::NotATreeEnsemble)?;
         let node = graph
             .node
@@ -156,21 +156,14 @@ impl TreeEnsemble {
                     )))
                 }
             };
-            index.insert(
-                (nodes_treeids[position], nodes_nodeids[position]),
-                position,
-            );
+            index.insert((nodes_treeids[position], nodes_nodeids[position]), position);
             nodes.push(Node {
                 mode,
                 feature: nodes_featureids[position].max(0) as usize,
                 value: nodes_values[position],
                 truthy: nodes_truenodeids[position],
                 falsy: nodes_falsenodeids[position],
-                missing_tracks_true: nodes_missing
-                    .get(position)
-                    .copied()
-                    .unwrap_or(0)
-                    != 0,
+                missing_tracks_true: nodes_missing.get(position).copied().unwrap_or(0) != 0,
                 weights: Vec::new(),
             });
         }
@@ -194,10 +187,7 @@ impl TreeEnsemble {
             if nodes[position].mode == Mode::Leaf {
                 continue;
             }
-            is_child.insert(
-                (nodes_treeids[position], nodes[position].truthy),
-                true,
-            );
+            is_child.insert((nodes_treeids[position], nodes[position].truthy), true);
             is_child.insert((nodes_treeids[position], nodes[position].falsy), true);
         }
         let mut roots: Vec<(i64, i64)> = nodes_treeids
@@ -271,10 +261,7 @@ impl TreeEnsemble {
                     }
                     break;
                 }
-                let value = features
-                    .get(node.feature)
-                    .copied()
-                    .unwrap_or(f32::NAN);
+                let value = features.get(node.feature).copied().unwrap_or(f32::NAN);
                 let go_true = if value.is_nan() {
                     node.missing_tracks_true
                 } else {

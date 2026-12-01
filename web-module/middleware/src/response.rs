@@ -78,10 +78,7 @@ impl ParsedResponse {
 
 /// Parses a status line plus headers from `head` (without the trailing blank
 /// line). The optional body limit is applied by the caller.
-pub fn parse_response_head(
-    head: &[u8],
-    limits: &HttpLimits,
-) -> Result<ParsedResponse, HttpError> {
+pub fn parse_response_head(head: &[u8], limits: &HttpLimits) -> Result<ParsedResponse, HttpError> {
     if head.len() > limits.max_head_bytes {
         return Err(HttpError::HeadTooLarge(limits.max_head_bytes));
     }
@@ -167,7 +164,10 @@ pub fn build_response_event(
     let mut features = Map::new();
     features.insert("status".into(), Value::from(response.status));
     if !response.reason.is_empty() {
-        features.insert("status_message".into(), Value::String(response.reason.clone()));
+        features.insert(
+            "status_message".into(),
+            Value::String(response.reason.clone()),
+        );
     }
     features.insert(
         "url".into(),
@@ -193,15 +193,15 @@ pub fn build_response_event(
         );
     }
     if let Some(encoding) = response.content_encoding() {
-        features.insert("content_encoding".into(), Value::String(encoding.to_string()));
+        features.insert(
+            "content_encoding".into(),
+            Value::String(encoding.to_string()),
+        );
     }
     if response.truncated {
         features.insert("truncated".into(), Value::Bool(true));
     }
-    features.insert(
-        "direction".into(),
-        Value::String("response".to_string()),
-    );
+    features.insert("direction".into(), Value::String("response".to_string()));
     features.insert(
         "transaction_id".into(),
         Value::String(transaction_id.to_string()),
@@ -271,14 +271,8 @@ pub fn decode_for_analysis<'a>(
     };
     let name = encoding.trim().to_ascii_lowercase();
     let (kind, reader): (&'static str, Box<dyn Read + '_>) = match name.as_str() {
-        "gzip" | "x-gzip" => (
-            "gzip",
-            Box::new(flate2::read::GzDecoder::new(body)),
-        ),
-        "deflate" => (
-            "deflate",
-            Box::new(flate2::read::ZlibDecoder::new(body)),
-        ),
+        "gzip" | "x-gzip" => ("gzip", Box::new(flate2::read::GzDecoder::new(body))),
+        "deflate" => ("deflate", Box::new(flate2::read::ZlibDecoder::new(body))),
         _ => return (Cow::Borrowed(body), None),
     };
     let mut out = Vec::new();
@@ -305,10 +299,7 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
             if SENSITIVE_HEADERS.contains(&key.as_str()) {
                 (name.clone(), "[redacted]".to_string())
             } else {
-                (
-                    name.clone(),
-                    value.chars().take(MAX_HEADER_VALUE).collect(),
-                )
+                (name.clone(), value.chars().take(MAX_HEADER_VALUE).collect())
             }
         })
         .collect()
@@ -392,13 +383,8 @@ mod tests {
         let mut response =
             parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Type: text/html", &limits()).unwrap();
         response.body = b"<html>ok</html>".to_vec();
-        let event = build_response_event(
-            &response,
-            &request,
-            "127.0.0.1",
-            "txn-1",
-            Priority::Normal,
-        );
+        let event =
+            build_response_event(&response, &request, "127.0.0.1", "txn-1", Priority::Normal);
         assert_eq!(event.event_type, EventType::HttpResponse);
         assert_eq!(event.feature_i64("status"), Some(200));
         assert_eq!(event.feature_str("method"), Some("GET"));

@@ -1,4 +1,4 @@
-//! Shared harness for Seruritai Security integration tests.
+//! Shared harness for Securitai Security integration tests.
 //!
 //! Every test gets its own temporary data directory and therefore its own
 //! SQLite database, so tests never share state and never touch the user's real
@@ -14,10 +14,8 @@ pub struct TestWorkspace {
 
 impl TestWorkspace {
     pub fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "seruritai-it-{label}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("securitai-it-{label}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
         Self { dir }
     }
@@ -83,8 +81,8 @@ pub fn process_event(path: &str) -> SecurityEvent {
 }
 
 pub fn dns_event(query: &str) -> SecurityEvent {
-    let mut event = SecurityEvent::new(EventSource::Network, EventType::DnsQuery)
-        .with_feature("query", query);
+    let mut event =
+        SecurityEvent::new(EventSource::Network, EventType::DnsQuery).with_feature("query", query);
     event = event.with_feature("query_len", query.len() as i64);
     event
 }

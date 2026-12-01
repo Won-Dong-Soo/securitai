@@ -1,4 +1,4 @@
-//! Seruritai Security — policy engine.
+//! Securitai Security — policy engine.
 //!
 //! Translates a [`securitai_risk::RiskAssessment`] into a decision:
 //! allow, allow-and-log, hold (review) or block. Free users always have a

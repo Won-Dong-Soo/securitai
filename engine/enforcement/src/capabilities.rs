@@ -5,7 +5,7 @@ use serde::Serialize;
 /// What the current build can actually enforce.
 ///
 /// Every field is reported honestly at runtime and surfaced by
-/// `seruritai status` / `seruritai diagnostics`, so an operator can never
+/// `securitai status` / `securitai diagnostics`, so an operator can never
 /// mistake a recorded decision for an applied block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EnforcementCapabilities {

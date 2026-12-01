@@ -1,4 +1,4 @@
-//! Seruritai Security — local SQLite storage.
+//! Securitai Security — local SQLite storage.
 //!
 //! * one connection guarded by a mutex (a local agent has a small, well-known
 //!   workload; SQLite WAL plus a busy timeout is sufficient and keeps the
@@ -21,7 +21,7 @@ pub use audit::{AuditChainStatus, AuditEntry, AuditPin};
 pub use export::ExportSummary;
 pub use records::{
     DetectionRecord, DeviceInfo, HttpMessageRecord, IncidentRecord, LicenseCacheEntry,
-    ModelInferenceRecord, ModelRegistryEntry, QuarantinedFileRecord, StorageStats,
-    StoredDetection, StoredEvent, TransactionFilter, TransactionRecord, TransactionSummary,
+    ModelInferenceRecord, ModelRegistryEntry, QuarantinedFileRecord, StorageStats, StoredDetection,
+    StoredEvent, TransactionFilter, TransactionRecord, TransactionSummary,
 };
 pub use storage::{Storage, StorageError, SUPPORTED_SCHEMA_VERSION};

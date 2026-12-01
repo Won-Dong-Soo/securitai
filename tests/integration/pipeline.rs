@@ -14,7 +14,7 @@ fn malicious_http_request_is_blocked_end_to_end() {
     let engine = workspace.engine();
 
     let result = engine
-        .evaluate(&http_event("id=1 union select password from users"))
+        .evaluate(&http_event("id=1' union select password from users"))
         .unwrap();
 
     assert_eq!(result.decision(), PolicyDecision::Block);
@@ -158,14 +158,23 @@ fn behaviour_and_dns_events_flow_through_the_same_pipeline() {
 fn a_rule_can_be_disabled_and_the_decision_changes() {
     let workspace = TestWorkspace::new("disable");
     let engine = workspace.engine();
-    let event = http_event("id=1 union select password from users");
+    let event = http_event("id=1' union select password from users");
 
-    assert_eq!(engine.evaluate(&event).unwrap().decision(), PolicyDecision::Block);
+    assert_eq!(
+        engine.evaluate(&event).unwrap().decision(),
+        PolicyDecision::Block
+    );
     engine.set_rule_enabled("sec.http.sqli", false).unwrap();
-    assert_ne!(engine.evaluate(&event).unwrap().decision(), PolicyDecision::Block);
+    assert_ne!(
+        engine.evaluate(&event).unwrap().decision(),
+        PolicyDecision::Block
+    );
 
     engine.set_rule_enabled("sec.http.sqli", true).unwrap();
-    assert_eq!(engine.evaluate(&event).unwrap().decision(), PolicyDecision::Block);
+    assert_eq!(
+        engine.evaluate(&event).unwrap().decision(),
+        PolicyDecision::Block
+    );
 }
 
 #[test]
@@ -185,7 +194,9 @@ fn custom_rule_can_be_installed_and_signed() {
         "action": "block"
     }]"#;
     let rules = securitai_rules::load_rules(document).unwrap();
-    let installed = engine.install_rule(rules.into_iter().next().unwrap()).unwrap();
+    let installed = engine
+        .install_rule(rules.into_iter().next().unwrap())
+        .unwrap();
     assert!(installed.integrity.is_some(), "installed rules are signed");
 
     let result = engine
@@ -230,9 +241,7 @@ async fn queued_events_are_processed_in_priority_order() {
     let critical = http_event("q=critical").with_priority(securitai_core::Priority::Critical);
     let normal = http_event("q=normal");
 
-    let summary = engine
-        .ingest_batch(vec![low, critical, normal])
-        .await;
+    let summary = engine.ingest_batch(vec![low, critical, normal]).await;
     assert_eq!(summary.accepted, 3);
     assert_eq!(summary.processed, 3);
 
@@ -355,7 +364,7 @@ fn restrictive_events_are_grouped_into_one_incident() {
     let engine = workspace.engine();
 
     engine
-        .evaluate(&http_event("id=1 union select password from users").with_context_id("ctx:it"))
+        .evaluate(&http_event("id=1' union select password from users").with_context_id("ctx:it"))
         .unwrap();
     let incidents = engine.storage().list_incidents(10).unwrap();
     assert_eq!(incidents.len(), 1);
@@ -369,7 +378,7 @@ fn restrictive_events_are_grouped_into_one_incident() {
     // A second restrictive event in the same context refreshes the incident
     // instead of creating a duplicate row.
     engine
-        .evaluate(&http_event("id=2 union select password from users").with_context_id("ctx:it"))
+        .evaluate(&http_event("id=2' union select password from users").with_context_id("ctx:it"))
         .unwrap();
     assert_eq!(
         engine.storage().list_incidents(10).unwrap().len(),

@@ -41,7 +41,9 @@ fn http_event(path: &str, query: Option<&str>, user_agent: &str, status: i64) ->
 #[test]
 fn the_committed_fixture_reproduces_its_sklearn_reference() {
     let bundle = Bundle::load(fixture_dir()).expect("fixture bundle loads");
-    let report = bundle.verify_parity().expect("fixture carries a parity file");
+    let report = bundle
+        .verify_parity()
+        .expect("fixture carries a parity file");
 
     assert_eq!(report.rows, 4, "four reference rows are committed");
     assert_eq!(bundle.model_version(), "fixture-tiny-1.0");
@@ -106,7 +108,7 @@ fn an_unknown_header_case_still_maps_onto_the_user_agent_column() {
 fn a_tampered_blob_is_refused() {
     let original = fixture_dir();
     let copied = std::env::temp_dir().join(format!(
-        "seruritai-ai-fixture-{}-{}",
+        "securitai-ai-fixture-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

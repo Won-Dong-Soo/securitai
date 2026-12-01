@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seruritai Security uninstaller.
+# Securitai Security uninstaller.
 #
 # Removes the installed binary only. Detection data, quarantine copies and
 # licences are intentionally left in place; pass --purge to remove the data
@@ -7,10 +7,10 @@
 set -euo pipefail
 
 PREFIX="${SECURITAI_PREFIX:-$HOME/.local/bin}"
-DATA_DIR="${SECURITAI_HOME:-$HOME/Library/Application Support/Seruritai Security}"
+DATA_DIR="${SECURITAI_HOME:-$HOME/Library/Application Support/Securitai Security}"
 
-rm -f "$PREFIX/seruritai"
-echo "removed $PREFIX/seruritai"
+rm -f "$PREFIX/securitai"
+echo "removed $PREFIX/securitai"
 
 if [ "${1:-}" = "--purge" ]; then
   echo "purging data directory $DATA_DIR (detections, quarantine copies, licences)"

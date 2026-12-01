@@ -4,6 +4,12 @@ use crate::RedactionPolicy;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Operator opt-out used by the global `--no-ai` flag.
+pub const NO_AI_ENV: &str = "SECURITAI_NO_AI";
+
+/// Operator opt-in used by the global `--ai-only` flag.
+pub const AI_ONLY_ENV: &str = "SECURITAI_AI_ONLY";
+
 /// Enforcement capability of the engine.
 ///
 /// Phase 1 only implements [`EnforcementMode::Observe`]: decisions and
@@ -44,14 +50,32 @@ pub struct EngineConfig {
     pub enforcement: EnforcementMode,
     pub redaction: RedactionPolicy,
     /// Directory of an exported local model bundle (see
-    /// `scripts/export_models.py`). `None` keeps the engine rule-only; a
-    /// configured bundle is loaded only when the licence allows AI analysis.
+    /// `scripts/export_models.py`). A Premium engine fills this in from the
+    /// conventional location when it is left `None`; `--no-ai` is the explicit
+    /// way to keep the engine rule-only.
     #[serde(default)]
     pub models_dir: Option<PathBuf>,
-    /// Directory of the NEXUS bundle (models A–E). Read-only input from the
-    /// training project; never copied or modified.
+    /// Directory of the NEXUS bundle (models A–F). Read-only input from the
+    /// training project; never copied or modified. Premium fills this in from
+    /// the conventional location when it is left `None`.
     #[serde(default)]
     pub nexus_bundle: Option<PathBuf>,
+    /// Explicit operator opt-out. When true no local model is loaded, even for
+    /// a Premium licence. `--no-ai` maps to this through `SECURITAI_NO_AI`.
+    #[serde(default)]
+    pub no_ai: bool,
+    /// Require HTTP decisions to come from the AI analyzers. Built-in rules
+    /// remain available for non-HTTP events and for rule-only installs, but
+    /// they are not evaluated for HTTP transactions in this mode.
+    #[serde(default)]
+    pub ai_only: bool,
+    /// Beta: accumulate recent holds per client address with an exponential
+    /// half-life, and raise the next hold from that client to block once the
+    /// decayed score crosses the threshold. Off by default because a shared
+    /// NAT address would share the score; enable per gateway with
+    /// `--adaptive-hold`.
+    #[serde(default)]
+    pub adaptive_hold: bool,
     /// Whether request/response bodies are written to the database. The
     /// operator chose full capture; `encrypt_bodies` protects them at rest.
     #[serde(default = "default_capture_bodies")]
@@ -84,24 +108,34 @@ impl EngineConfig {
             redaction: RedactionPolicy::default(),
             models_dir: None,
             nexus_bundle: None,
+            no_ai: false,
+            ai_only: false,
+            adaptive_hold: false,
             capture_bodies: default_capture_bodies(),
         }
     }
 
     /// Default location:
     /// 1. `$SECURITAI_HOME`
-    /// 2. `~/Library/Application Support/Seruritai Security` on macOS
+    /// 2. `~/Library/Application Support/Securitai Security` on macOS
     /// 3. `$XDG_DATA_HOME/securitai` or `~/.local/share/securitai` elsewhere
     /// 4. `./.securitai` when no home directory is known
     pub fn resolve_default() -> Self {
         let mut config = Self::resolve_data_dir();
-        // Opt-in: a bundle is used only when it has been placed explicitly.
+        // Explicit bundle paths still win. When neither is set, a Premium
+        // engine loads the conventional bundles automatically.
         config.models_dir = std::env::var_os("SECURITAI_MODELS_DIR")
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty());
         config.nexus_bundle = std::env::var_os("SECURITAI_NEXUS_BUNDLE")
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty());
+        config.no_ai = std::env::var_os(NO_AI_ENV)
+            .map(|value| env_flag(&value))
+            .unwrap_or(false);
+        config.ai_only = std::env::var_os(AI_ONLY_ENV)
+            .map(|value| env_flag(&value))
+            .unwrap_or(false);
         config
     }
 
@@ -121,7 +155,10 @@ impl EngineConfig {
         #[cfg(target_os = "macos")]
         {
             if let Some(home) = home {
-                return home.join("Library").join("Application Support").join("Seruritai Security");
+                return home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Securitai Security");
             }
             return PathBuf::from(".securitai");
         }
@@ -140,18 +177,29 @@ impl EngineConfig {
     }
 }
 
+/// Environment form of the operator opt-out. A value of `0`, `false`, `no` or
+/// `off` leaves AI enabled; every other non-empty value disables it.
+fn env_flag(value: &std::ffi::OsStr) -> bool {
+    let text = value.to_string_lossy();
+    !matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off" | ""
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn with_data_dir_places_the_database_inside() {
-        let config = EngineConfig::with_data_dir("/tmp/seruritai-test");
+        let config = EngineConfig::with_data_dir("/tmp/securitai-test");
         assert_eq!(
             config.database_path,
-            PathBuf::from("/tmp/seruritai-test/securitai.db")
+            PathBuf::from("/tmp/securitai-test/securitai.db")
         );
         assert_eq!(config.enforcement, EnforcementMode::Observe);
         assert_eq!(config.retention_days, 30);
+        assert!(!config.ai_only);
     }
 }

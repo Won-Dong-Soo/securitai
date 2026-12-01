@@ -110,10 +110,7 @@ mod tests {
 
     #[test]
     fn builds_an_event_with_size_and_extension() {
-        let dir = std::env::temp_dir().join(format!(
-            "seruritai-adapter-file-{}",
-            uuid_like()
-        ));
+        let dir = std::env::temp_dir().join(format!("securitai-adapter-file-{}", uuid_like()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("notes.TXT");
         std::fs::write(&path, b"hello").unwrap();

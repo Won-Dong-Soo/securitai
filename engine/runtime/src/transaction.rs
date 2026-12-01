@@ -140,10 +140,8 @@ impl SecurityEngine {
         body: &[u8],
     ) -> Result<DirectionOutcome, EngineError> {
         let evaluated = self.evaluate(event)?;
-        self.storage().set_detection_transaction(
-            &evaluated.detection_id,
-            &meta.transaction_id,
-        )?;
+        self.storage()
+            .set_detection_transaction(&evaluated.detection_id, &meta.transaction_id)?;
         self.storage().set_transaction_decision(
             &meta.transaction_id,
             direction.as_str(),
@@ -153,9 +151,9 @@ impl SecurityEngine {
 
         // Body + message metadata.
         let (body_sha256, body_size) = if self.config().capture_bodies && !body.is_empty() {
-            let (_, digest) = self
-                .storage()
-                .store_body(&meta.transaction_id, direction.as_str(), body)?;
+            let (_, digest) =
+                self.storage()
+                    .store_body(&meta.transaction_id, direction.as_str(), body)?;
             (Some(digest), body.len() as i64)
         } else {
             (
@@ -225,7 +223,10 @@ impl SecurityEngine {
                     .get("model_version")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                label: detail.get("label").and_then(Value::as_str).map(str::to_string),
+                label: detail
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 risk_score: Some(contribution.risk_score),
                 confidence: Some(contribution.confidence),
                 ood: detail.get("ood").and_then(Value::as_bool).unwrap_or(false),

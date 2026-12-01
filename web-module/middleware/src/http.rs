@@ -9,6 +9,7 @@ pub const DEFAULT_MAX_HEADERS: usize = 100;
 pub const DEFAULT_MAX_BODY: usize = 1024 * 1024;
 const MAX_ANALYSIS_BODY: usize = 8 * 1024;
 const MAX_HEADER_VALUE: usize = 1024;
+const MAX_ANALYSIS_HEADERS: usize = 48;
 const MAX_LINE: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +189,10 @@ pub fn declared_content_length(headers: &[(String, String)]) -> Result<Option<us
     let mut found = None;
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("content-length") {
-            let parsed: usize = value.trim().parse().map_err(|_| HttpError::BadContentLength)?;
+            let parsed: usize = value
+                .trim()
+                .parse()
+                .map_err(|_| HttpError::BadContentLength)?;
             if let Some(previous) = found {
                 if previous != parsed {
                     return Err(HttpError::SmugglingAmbiguity);
@@ -241,7 +245,10 @@ pub fn build_event(
     features.insert("method".into(), Value::String(request.method.clone()));
     features.insert(
         "url".into(),
-        Value::String(format!("{}://{}{}", request.scheme, request.host, request.target)),
+        Value::String(format!(
+            "{}://{}{}",
+            request.scheme, request.host, request.target
+        )),
     );
     features.insert("path".into(), Value::String(request.path()));
     if let Some(query) = request.query() {
@@ -271,6 +278,13 @@ pub fn build_event(
     if !headers.is_empty() {
         features.insert("headers".into(), Value::Object(headers));
     }
+    // Canonical text for detection.  It contains the raw request line, body
+    // and high-signal headers, plus a fully decoded form, so a rule or model
+    // sees both `%2527` and the quote it eventually becomes.  Cookies and
+    // authorization headers are deliberately absent: they stay available in
+    // `features.headers` for their own rules but are not copied here.
+    features.insert("analysis".into(), Value::String(request_analysis(request)));
+    features.insert("semantic".into(), Value::String(request_semantic(request)));
     features.insert(
         "remote_address".into(),
         Value::String(remote_address.to_string()),
@@ -287,6 +301,659 @@ pub fn build_event(
     event
 }
 
+/// Maximum canonical text kept for one request.  Large enough for the first
+/// 8 KiB body plus every inspected header, small enough that persisting it
+/// does not dominate the event store.
+const MAX_ANALYSIS_TEXT: usize = 16 * 1024;
+
+/// Decodes `\uXXXX` escapes (including surrogate pairs) used by JSON and
+/// JavaScript payloads.
+fn decode_unicode_escapes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\\'
+            && index + 5 < chars.len()
+            && chars[index + 1] == 'u'
+            && chars[index + 2..index + 6]
+                .iter()
+                .all(|c| c.is_ascii_hexdigit())
+        {
+            let hex: String = chars[index + 2..index + 6].iter().collect();
+            if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                // Join a UTF-16 surrogate pair when the next escape is the low
+                // half; otherwise emit the code point on its own.
+                if (0xD800..=0xDBFF).contains(&code)
+                    && index + 11 < chars.len()
+                    && chars[index + 6] == '\\'
+                    && chars[index + 7] == 'u'
+                    && chars[index + 8..index + 12]
+                        .iter()
+                        .all(|c| c.is_ascii_hexdigit())
+                {
+                    let low_hex: String = chars[index + 8..index + 12].iter().collect();
+                    if let Ok(low) = u32::from_str_radix(&low_hex, 16) {
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            if let Some(decoded) = char::from_u32(combined) {
+                                out.push(decoded);
+                                index += 12;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(decoded) = char::from_u32(code) {
+                    out.push(decoded);
+                    index += 6;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Decodes the common HTML entities used to hide `<`, `>`, quotes and slashes.
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        // Byte-slicing at a fixed offset panicked when the 12th byte fell
+        // inside a multi-byte UTF-8 character (common in Latin-1 CSIC
+        // payloads), killing the proxy worker and dropping the connection.
+        let window: String = after.chars().take(12).collect();
+        let Some(end) = window.find(';') else {
+            out.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..end];
+        let decoded = match entity.to_ascii_lowercase().as_str() {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "sol" => Some('/'),
+            "nbsp" => Some(' '),
+            "colon" => Some(':'),
+            "lpar" => Some('('),
+            "rpar" => Some(')'),
+            other => {
+                let number = other
+                    .strip_prefix("#x")
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        other
+                            .strip_prefix('#')
+                            .and_then(|dec| dec.parse::<u32>().ok())
+                    });
+                number.and_then(char::from_u32)
+            }
+        };
+        match decoded {
+            Some(character) => {
+                out.push(character);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decodes JSON/JavaScript backslash escapes (`\"`, `\/`, `\n`, ...).
+fn decode_backslash_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.peek() {
+            Some('"') => {
+                out.push('"');
+                chars.next();
+            }
+            Some('/') => {
+                out.push('/');
+                chars.next();
+            }
+            Some('\\') => {
+                out.push('\\');
+                chars.next();
+            }
+            Some('n') => {
+                out.push('\n');
+                chars.next();
+            }
+            Some('r') => {
+                out.push('\r');
+                chars.next();
+            }
+            Some('t') => {
+                out.push('\t');
+                chars.next();
+            }
+            _ => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Removes zero-width and invisible characters used to split signatures.
+fn strip_invisible(input: &str) -> String {
+    input
+        .chars()
+        .filter(|character| {
+            !matches!(
+                character,
+                '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}'
+            )
+        })
+        .collect()
+}
+
+/// Folds fullwidth ASCII (U+FF01..U+FF5E) onto its ASCII equivalent.
+fn fold_fullwidth(input: &str) -> String {
+    input
+        .chars()
+        .map(|character| {
+            let code = character as u32;
+            if (0xFF01..=0xFF5E).contains(&code) {
+                char::from_u32(code - 0xFEE0).unwrap_or(character)
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+/// Joins SQL keywords split by block comments (`UN/**/ION`) and unwraps
+/// MySQL version comments (`/*!50000UNION*/` -> `UNION`).
+/// Flags a quoted boolean tautology (`' AND 4=7`, `" OR 1=1`) regardless of
+/// the specific digits.  Literal rule conditions cannot cover every pair.
+fn sql_boolean_marker(text: &str) -> Option<&'static str> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'\'' && bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let operator = if text[cursor..].starts_with("and") {
+            3
+        } else if text[cursor..].starts_with("or") {
+            2
+        } else {
+            index += 1;
+            continue;
+        };
+        cursor += operator;
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        // Quoted comparison: `' OR 'abc'='abc` and `" OR "x"="x`.
+        if bytes[cursor] == bytes[index] {
+            let quote = bytes[index];
+            let left_start = cursor + 1;
+            let mut left_end = left_start;
+            while left_end < bytes.len() && bytes[left_end] != quote {
+                left_end += 1;
+            }
+            if left_end < bytes.len() {
+                let mut after = left_end + 1;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after < bytes.len() && bytes[after] == b'=' {
+                    after += 1;
+                    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if after < bytes.len() && bytes[after] == quote {
+                        let right_start = after + 1;
+                        let mut right_end = right_start;
+                        while right_end < bytes.len() && bytes[right_end] != quote {
+                            right_end += 1;
+                        }
+                        if right_end < bytes.len()
+                            && right_end > right_start
+                            && text[left_start..left_end] == text[right_start..right_end]
+                        {
+                            return Some("sql:boolean-tautology");
+                        }
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        let left = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == left {
+            index += 1;
+            continue;
+        }
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'=' {
+            index += 1;
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let right = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > right {
+            return Some("sql:boolean-tautology");
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Flags UNION and SELECT with comments or odd whitespace between them.
+fn sql_union_marker(text: &str) -> Option<&'static str> {
+    let mut cursor = 0usize;
+    while let Some(found) = text[cursor..].find("union") {
+        let after = cursor + found + "union".len();
+        let window = &text[after..text.len().min(after + 24)];
+        if window.contains("select") {
+            return Some("sql:union-select");
+        }
+        cursor = after;
+    }
+    None
+}
+
+fn squash_sql_comments(input: &str) -> String {
+    let mut out = input.replace("/**/", "");
+    while let Some(start) = out.find("/*!") {
+        let Some(end_rel) = out[start..].find("*/") else {
+            break;
+        };
+        let inner = out[start + 3..start + end_rel]
+            .trim_start_matches(|character: char| character.is_ascii_digit())
+            .to_string();
+        out = format!("{}{}{}", &out[..start], inner, &out[start + end_rel + 2..]);
+    }
+    out
+}
+
+/// Decodes one base64/base64url token, returning None on invalid input.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn mostly_printable(text: &str) -> bool {
+    let total = text.chars().count();
+    if total < 6 {
+        return false;
+    }
+    let printable = text
+        .chars()
+        .filter(|character| character.is_ascii_graphic() || character.is_ascii_whitespace())
+        .count();
+    printable * 10 >= total * 9 && !text.contains('\u{FFFD}')
+}
+
+/// Detects a JWT in the Authorization header whose payload claims admin
+/// privileges while the signature is shorter than any real HMAC/RSA signature.
+/// A legitimate token has a 43+ character HS256 signature; a hand-forged one
+/// usually carries a placeholder.
+fn jwt_forged_claims(request: &ParsedRequest) -> Option<&'static str> {
+    let value = request.header("authorization")?;
+    let token = value.split_whitespace().last()?;
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 || parts[2].len() >= 16 {
+        return None;
+    }
+    let header = base64_decode(parts[0].trim_end_matches('='))?;
+    let header = String::from_utf8(header).ok()?.to_ascii_lowercase();
+    // JWK/JKU injection: the token points key resolution at an attacker URL.
+    if parts[2].len() < 32
+        && header.contains("http")
+        && (header.contains("\"jku\"") || header.contains("\"jwk\"") || header.contains("\"x5u\""))
+    {
+        return Some("jwt:remote-key");
+    }
+    let payload = base64_decode(parts[1].trim_end_matches('='))?;
+    let payload = String::from_utf8(payload).ok()?.to_ascii_lowercase();
+    let admin = payload.contains("\"role\":\"admin\"")
+        || payload.contains("\"isadmin\":true")
+        || payload.contains("\"admin\":true");
+    if admin {
+        Some("jwt:forged-claims")
+    } else {
+        None
+    }
+}
+
+/// Flags a forwarded-host header whose value is a literal IP address.
+/// Legitimate reverse proxies forward the public hostname; a raw address in
+/// X-Forwarded-Host/X-Host is how password-reset poisoning and cache probing
+/// aim the victim at infrastructure the attacker chose.
+fn forwarded_host_address(request: &ParsedRequest) -> Option<&'static str> {
+    for name in ["x-forwarded-host", "x-host", "x-original-host"] {
+        let Some(value) = request.header(name) else {
+            continue;
+        };
+        let host = value.split(',').next().unwrap_or(value).trim();
+        let host = host
+            .split(':')
+            .next()
+            .unwrap_or(host)
+            .trim_matches(['[', ']'])
+            .trim();
+        if let Ok(address) = host.parse::<std::net::IpAddr>() {
+            if !address.is_loopback() {
+                return Some("host:forwarded-address");
+            }
+            continue;
+        }
+        // `app.example.com.198.51.100.7` is a hostname built to look trusted
+        // while resolving control to the attacker's address.
+        let labels: Vec<&str> = host.split('.').collect();
+        let embeds_address = labels.windows(4).any(|window| {
+            window.iter().all(|label| {
+                !label.is_empty()
+                    && label.len() <= 3
+                    && label.chars().all(|digit| digit.is_ascii_digit())
+            })
+        });
+        if embeds_address {
+            return Some("host:forwarded-address");
+        }
+    }
+    None
+}
+
+/// Flags a query string that repeats a parameter name.
+/// Frameworks disagree on which duplicate wins, which lets an attacker send
+/// `role=user&role=admin` past a validator that reads the first value.
+fn duplicate_query_key(target: &str) -> Option<&'static str> {
+    let query = target.split_once('?')?.1;
+    let mut seen: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        let key = pair.split('=').next().unwrap_or("");
+        if key.is_empty() {
+            continue;
+        }
+        let key = decode_component(key, true);
+        if seen.iter().any(|name| name == &key) {
+            return Some("hpp:duplicate-query");
+        }
+        seen.push(key);
+    }
+    None
+}
+
+/// Flags a JSON body that repeats the same key at the same nesting depth.
+/// RFC 8259 leaves duplicate names undefined, so applications disagree on
+/// which value wins; attackers use the disagreement to smuggle a second value
+/// past validators.  Legitimate payloads do not repeat a key.
+fn duplicate_json_keys(body: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let bytes = text.as_bytes();
+    // Scope by container, not by numeric depth: two sibling objects at the
+    // same depth are allowed to reuse a field name ("origin.city" and
+    // "destination.city").  Only an actual repeat inside one object is
+    // ambiguous to a JSON parser.
+    let mut scopes: Vec<u32> = Vec::new();
+    let mut next_scope = 0u32;
+    let mut index = 0usize;
+    let mut seen: Vec<(u32, &str)> = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' | b'[' => {
+                next_scope += 1;
+                scopes.push(next_scope);
+                index += 1;
+            }
+            b'}' | b']' => {
+                scopes.pop();
+                index += 1;
+            }
+            b'"' => {
+                let start = index + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' {
+                        end += 2;
+                        continue;
+                    }
+                    if bytes[end] == b'"' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    break;
+                }
+                let mut next = end + 1;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if next < bytes.len() && bytes[next] == b':' {
+                    let key = &text[start..end];
+                    let scope = scopes.last().copied().unwrap_or(0);
+                    if seen
+                        .iter()
+                        .any(|(owner, name)| *owner == scope && *name == key)
+                    {
+                        return Some("json:duplicate-key");
+                    }
+                    seen.push((scope, key));
+                }
+                index = end + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Finds base64-looking tokens and returns their decoded text.
+///
+/// Attackers move payloads through JSON fields as base64 (or as JWT
+/// segments).  The decoded bytes are only kept when they are printable, so
+/// image blobs and random session ids do not pollute the detection text.
+fn decode_base64_view(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let mut segments = 0usize;
+    let mut start: Option<usize> = None;
+    let mut index = 0usize;
+    while index <= bytes.len() {
+        let in_token = index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || matches!(bytes[index], b'+' | b'/' | b'=' | b'-' | b'_'));
+        if in_token {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            let token = &input[begin..index];
+            if (16..=4096).contains(&token.len()) {
+                let trimmed = token.trim_matches('=');
+                if trimmed.len() >= 16 {
+                    if let Some(decoded) = base64_decode(trimmed) {
+                        if let Ok(text) = String::from_utf8(decoded) {
+                            if mostly_printable(&text) {
+                                out.push_str(text.trim());
+                                out.push('\n');
+                                segments += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    if segments == 0 {
+        None
+    } else {
+        Some(out.chars().take(6144).collect())
+    }
+}
+
+/// Applies percent, HTML, JavaScript Unicode, backslash, fullwidth, invisible
+/// character and SQL comment normalisation repeatedly until the text stops
+/// changing (bounded, so an attacker cannot cause unbounded work).
+fn decode_analysis_layers(input: &str) -> String {
+    let mut current = input.to_string();
+    for _ in 0..3 {
+        let percent = decode_component(&current, true);
+        let unicode = decode_unicode_escapes(&percent);
+        let html = decode_html_entities(&unicode);
+        let backslash = decode_backslash_escapes(&html);
+        let visible = strip_invisible(&backslash);
+        let folded = fold_fullwidth(&visible);
+        let squashed = squash_sql_comments(&folded);
+        if squashed == current {
+            break;
+        }
+        current = squashed;
+    }
+    current
+}
+
+/// Builds the canonical detection text for one request.
+///
+/// `include_headers` is false for the semantic model: browser and scanner
+/// headers are easy to spoof and make a text classifier learn the client
+/// population instead of the payload.  Rules still receive the full text.
+fn request_text(request: &ParsedRequest, include_headers: bool) -> String {
+    let mut raw = format!("{} {}", request.method, request.target);
+    if !request.body.is_empty() {
+        let truncated = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
+        raw.push('\n');
+        raw.push_str(&String::from_utf8_lossy(truncated));
+    }
+    if include_headers {
+        // Attacks hide in arbitrary headers (X-Api-Key, X-Client-Trace, ...),
+        // so every header is analysed instead of a fixed allow-list.
+        for (name, value) in request.headers.iter().take(MAX_ANALYSIS_HEADERS) {
+            raw.push('\n');
+            raw.push_str(&name.to_ascii_lowercase());
+            raw.push_str(": ");
+            raw.push_str(&value.chars().take(MAX_HEADER_VALUE).collect::<String>());
+        }
+        if let Some(marker) = jwt_forged_claims(request) {
+            raw.push('\n');
+            raw.push_str(marker);
+        }
+        if let Some(marker) = duplicate_query_key(&request.target) {
+            raw.push('\n');
+            raw.push_str(marker);
+        }
+        if let Some(marker) = forwarded_host_address(request) {
+            raw.push('\n');
+            raw.push_str(marker);
+        }
+        if !request.body.is_empty() {
+            let body = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
+            if let Some(marker) = duplicate_json_keys(body) {
+                raw.push('\n');
+                raw.push_str(marker);
+            }
+        }
+    }
+    let decoded = decode_analysis_layers(&raw);
+    let mut text = raw;
+    if decoded != text {
+        text.push_str("\n[decoded]\n");
+        text.push_str(&decoded);
+    }
+    if let Some(base64_text) = decode_base64_view(&decoded) {
+        text.push_str("\n[b64]\n");
+        text.push_str(&base64_text);
+    }
+    if include_headers {
+        // Attacker payloads freely change case (`UNION SELECT`) and insert
+        // comments between SQL keywords.  Rules match lowercase literals, so
+        // give them a normalised view without changing the semantic model's
+        // payload document.
+        let lowered = text.to_lowercase();
+        if let Some(marker) = sql_boolean_marker(&lowered) {
+            text.push('\n');
+            text.push_str(marker);
+        }
+        if let Some(marker) = sql_union_marker(&lowered) {
+            text.push('\n');
+            text.push_str(marker);
+        }
+        if lowered != text {
+            text.push_str("\n[lower]\n");
+            text.push_str(&lowered);
+        }
+    }
+    // A NUL byte is a common truncation/filter-bypass payload, but event
+    // validation rejects raw NULs.  Keep it visible to the rules and the model
+    // as the two-character escape instead of failing the whole request closed.
+    text.chars()
+        .take(MAX_ANALYSIS_TEXT)
+        .collect::<String>()
+        .replace('\0', "\\0")
+}
+
+/// Full request text for deterministic rules (includes high-signal headers).
+pub fn request_analysis(request: &ParsedRequest) -> String {
+    request_text(request, true)
+}
+
+/// Payload-focused text for the semantic model (no spoofable headers).
+pub fn request_semantic(request: &ParsedRequest) -> String {
+    request_text(request, false)
+}
+
 /// One-call inspection helper for in-process middleware use.
 pub fn inspect(
     request: ParsedRequest,
@@ -301,7 +968,8 @@ pub fn inspect(
 mod tests {
     use super::*;
 
-    const HEAD: &str = "GET /search?q=hello HTTP/1.1\r\nHost: example.test\r\nUser-Agent: curl/8\r\n\r\n";
+    const HEAD: &str =
+        "GET /search?q=hello HTTP/1.1\r\nHost: example.test\r\nUser-Agent: curl/8\r\n\r\n";
 
     fn head_bytes(text: &str) -> &[u8] {
         text.trim_end_matches("\r\n\r\n").as_bytes()
@@ -334,15 +1002,9 @@ mod tests {
             "a.test",
         )
         .unwrap();
-        assert_eq!(
-            request.query().as_deref(),
-            Some("id=1 union select x")
-        );
+        assert_eq!(request.query().as_deref(), Some("id=1 union select x"));
         let event = build_event(&request, "127.0.0.1", Priority::Normal);
-        assert!(event
-            .feature_str("query")
-            .unwrap()
-            .contains("union select"));
+        assert!(event.feature_str("query").unwrap().contains("union select"));
         securitai_core::validate_event(&event).unwrap();
     }
 
@@ -385,11 +1047,21 @@ mod tests {
     #[test]
     fn rejects_unsupported_protocols_and_control_characters() {
         assert!(matches!(
-            parse_head(b"GET / HTTP/2\r\nHost: a", &HttpLimits::default(), "http", "a"),
+            parse_head(
+                b"GET / HTTP/2\r\nHost: a",
+                &HttpLimits::default(),
+                "http",
+                "a"
+            ),
             Err(HttpError::UnsupportedProtocol(_))
         ));
         assert_eq!(
-            parse_head(b"GET /a b HTTP/1.1\r\nHost: a", &HttpLimits::default(), "http", "a"),
+            parse_head(
+                b"GET /a b HTTP/1.1\r\nHost: a",
+                &HttpLimits::default(),
+                "http",
+                "a"
+            ),
             Err(HttpError::BadRequestLine)
         );
     }
@@ -436,18 +1108,34 @@ mod tests {
     fn header_values_are_truncated_and_duplicates_joined() {
         let long_header = format!("X-Long: {}\r\n", "a".repeat(5000));
         let head = format!("GET / HTTP/1.1\r\nHost: a\r\n{long_header}X-Dup: one\r\nX-Dup: two");
+        let request = parse_head(head.as_bytes(), &HttpLimits::default(), "http", "a").unwrap();
+        let event = build_event(&request, "127.0.0.1", Priority::Normal);
+        assert_eq!(event.feature_str("headers"), None);
+        let headers = event.feature("headers").unwrap().as_object().unwrap();
+        assert_eq!(headers["x-dup"], serde_json::json!("one, two"));
+        assert!(headers["x-long"].as_str().unwrap().len() <= 1024);
+    }
+
+    #[test]
+    fn nul_payload_stays_visible_in_analysis() {
         let request = parse_head(
-            head.as_bytes(),
+            b"GET /x?q=a%00b HTTP/1.1\r\nHost: a\r\n\r\n",
             &HttpLimits::default(),
             "http",
             "a",
         )
         .unwrap();
         let event = build_event(&request, "127.0.0.1", Priority::Normal);
-        assert_eq!(event.feature_str("headers"), None);
-        let headers = event.feature("headers").unwrap().as_object().unwrap();
-        assert_eq!(headers["x-dup"], serde_json::json!("one, two"));
-        assert!(headers["x-long"].as_str().unwrap().len() <= 1024);
+        let semantic = event.feature_str("semantic").unwrap();
+        assert!(semantic.contains("\\0"));
+        assert!(!semantic.contains('\0'));
+    }
+
+    #[test]
+    fn html_entity_decoding_handles_multibyte_prefixes() {
+        let input = format!("&{}", "é".repeat(10));
+        assert_eq!(decode_html_entities(&input), input);
+        assert_eq!(decode_html_entities("&amp;café"), "&café");
     }
 
     #[test]

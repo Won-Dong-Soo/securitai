@@ -8,7 +8,8 @@
 //! has not been encrypted yet.
 
 use crate::records::{
-    HttpMessageRecord, ModelInferenceRecord, TransactionFilter, TransactionRecord, TransactionSummary,
+    HttpMessageRecord, ModelInferenceRecord, TransactionFilter, TransactionRecord,
+    TransactionSummary,
 };
 use crate::storage::{Storage, StorageError};
 use rusqlite::{params, OptionalExtension};
@@ -191,10 +192,9 @@ impl Storage {
             .optional()?;
         match row {
             None => Ok(None),
-            Some((transaction_id, direction, content, cipher, nonce)) => {
-                self.open_stored_body(&transaction_id, &direction, content, &cipher, nonce)
-                    .map(Some)
-            }
+            Some((transaction_id, direction, content, cipher, nonce)) => self
+                .open_stored_body(&transaction_id, &direction, content, &cipher, nonce)
+                .map(Some),
         }
     }
 
@@ -215,9 +215,8 @@ impl Storage {
                 "body is encrypted but no key is loaded; set SECURITAI_BODY_KEY".to_string(),
             )
         })?;
-        let nonce = nonce.ok_or_else(|| {
-            StorageError::Decode("encrypted body has no nonce".to_string())
-        })?;
+        let nonce =
+            nonce.ok_or_else(|| StorageError::Decode("encrypted body has no nonce".to_string()))?;
         let aad = crate::crypto::aad(transaction_id, direction);
         sealer.open(&aad, &nonce, &content)
     }
@@ -324,7 +323,10 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn transaction(&self, transaction_id: &str) -> Result<Option<TransactionSummary>, StorageError> {
+    pub fn transaction(
+        &self,
+        transaction_id: &str,
+    ) -> Result<Option<TransactionSummary>, StorageError> {
         let conn = self.connection();
         Ok(conn
             .query_row(
@@ -415,7 +417,8 @@ impl Storage {
     /// Counts of transactions by status/decision, for the dashboard overview.
     pub fn transaction_overview(&self) -> Result<serde_json::Value, StorageError> {
         let conn = self.connection();
-        let total: i64 = conn.query_row("SELECT COUNT(*) FROM transactions", [], |row| row.get(0))?;
+        let total: i64 =
+            conn.query_row("SELECT COUNT(*) FROM transactions", [], |row| row.get(0))?;
         let blocked: i64 = conn.query_row(
             "SELECT COUNT(*) FROM transactions
               WHERE request_decision = 'block' OR response_decision = 'block'",
@@ -433,7 +436,8 @@ impl Storage {
             [],
             |row| row.get(0),
         )?;
-        let bodied: i64 = conn.query_row("SELECT COUNT(*) FROM body_blobs", [], |row| row.get(0))?;
+        let bodied: i64 =
+            conn.query_row("SELECT COUNT(*) FROM body_blobs", [], |row| row.get(0))?;
         Ok(serde_json::json!({
             "transactions": total,
             "blocked": blocked,

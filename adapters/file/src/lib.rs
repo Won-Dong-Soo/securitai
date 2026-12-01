@@ -1,4 +1,4 @@
-//! Seruritai Security — file system adapter (Endpoint Protection, observe mode).
+//! Securitai Security — file system adapter (Endpoint Protection, observe mode).
 //!
 //! Uses the operating system's file-watching API (FSEvents on macOS, inotify on
 //! Linux, via the `notify` crate) to observe file creation, modification and

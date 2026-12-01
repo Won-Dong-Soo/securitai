@@ -111,8 +111,7 @@ impl RiskAnalyzer for StaticModelAnalyzer {
                 format!("{ANALYZER_ID}:label"),
                 format!(
                     "model predicted '{}' (p={:.3})",
-                    score.label,
-                    score.probabilities[score.predicted].probability
+                    score.label, score.probabilities[score.predicted].probability
                 ),
                 score.confidence,
             ),
@@ -142,7 +141,10 @@ impl RiskAnalyzer for StaticModelAnalyzer {
 /// The classifier only sees HTTP request events; scoring file or process events
 /// with it would be meaningless.
 pub fn applies_to(event: &SecurityEvent) -> bool {
-    matches!(event.event_type, EventType::HttpRequest | EventType::ApiRequest)
+    matches!(
+        event.event_type,
+        EventType::HttpRequest | EventType::ApiRequest
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]

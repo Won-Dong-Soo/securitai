@@ -261,16 +261,23 @@ impl SecurityEvent {
 
     /// Short single-line description used in logs and CLI output.
     pub fn summary(&self) -> String {
-        let detail = ["path", "url", "query", "remote_address", "executable", "behavior"]
-            .iter()
-            .find_map(|key| self.feature_str(key).map(|value| format!("{key}={value}")))
-            .or_else(|| {
-                self.subject
-                    .executable
-                    .as_ref()
-                    .map(|exe| format!("executable={exe}"))
-            })
-            .unwrap_or_else(|| "no-detail".to_string());
+        let detail = [
+            "path",
+            "url",
+            "query",
+            "remote_address",
+            "executable",
+            "behavior",
+        ]
+        .iter()
+        .find_map(|key| self.feature_str(key).map(|value| format!("{key}={value}")))
+        .or_else(|| {
+            self.subject
+                .executable
+                .as_ref()
+                .map(|exe| format!("executable={exe}"))
+        })
+        .unwrap_or_else(|| "no-detail".to_string());
         format!("{} {detail}", self.event_type)
     }
 
@@ -280,7 +287,11 @@ impl SecurityEvent {
         let features = serde_json::to_string(&self.features).unwrap_or_default();
         format!(
             "{}|{}|{:?}|{:?}|{}",
-            self.event_type, self.source.as_str(), self.subject, self.context_id, features
+            self.event_type,
+            self.source.as_str(),
+            self.subject,
+            self.context_id,
+            features
         )
     }
 
@@ -323,7 +334,10 @@ mod tests {
                 serde_json::to_string(event_type.as_str()).unwrap(),
                 "serde name must match as_str for {event_type}"
             );
-            assert_eq!(event_type.as_str().parse::<EventType>().unwrap(), event_type);
+            assert_eq!(
+                event_type.as_str().parse::<EventType>().unwrap(),
+                event_type
+            );
         }
     }
 
@@ -354,6 +368,9 @@ mod tests {
     fn summary_prefers_primary_detail() {
         let event = SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
             .with_feature("url", "https://example.test/admin");
-        assert_eq!(event.summary(), "http_request url=https://example.test/admin");
+        assert_eq!(
+            event.summary(),
+            "http_request url=https://example.test/admin"
+        );
     }
 }

@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn ignores_build_and_vcs_directories() {
-        let filter = WatchFilter::default_for("/tmp/seruritai-data");
+        let filter = WatchFilter::default_for("/tmp/securitai-data");
         assert!(filter.should_ignore(Path::new("/Users/x/project/target/debug/app")));
         assert!(filter.should_ignore(Path::new("/Users/x/project/.git/index")));
         assert!(filter.should_ignore(Path::new("/Users/x/project/node_modules/a.js")));
@@ -101,17 +101,15 @@ mod tests {
 
     #[test]
     fn ignores_its_own_data_directory() {
-        let filter = WatchFilter::default_for("/tmp/seruritai-data");
-        assert!(filter.should_ignore(Path::new("/tmp/seruritai-data/securitai.db")));
+        let filter = WatchFilter::default_for("/tmp/securitai-data");
+        assert!(filter.should_ignore(Path::new("/tmp/securitai-data/securitai.db")));
         // A sibling that merely shares the prefix must still be watched.
-        assert!(!filter.should_ignore(Path::new(
-            "/tmp/seruritai-data-backup/report.pdf"
-        )));
+        assert!(!filter.should_ignore(Path::new("/tmp/securitai-data-backup/report.pdf")));
     }
 
     #[test]
     fn keeps_normal_user_files() {
-        let filter = WatchFilter::default_for("/tmp/seruritai-data");
+        let filter = WatchFilter::default_for("/tmp/securitai-data");
         assert!(!filter.should_ignore(Path::new("/Users/x/Documents/report.pdf")));
         assert!(!filter.should_ignore(Path::new("/Users/x/my-target-notes.txt")));
         assert!(!filter.should_ignore(Path::new("/tmp/installer.sh")));

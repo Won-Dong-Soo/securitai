@@ -41,6 +41,10 @@ pub struct ModelEntry {
     pub seq_len: Option<usize>,
     #[serde(default)]
     pub preprocessing: Option<Preprocessing>,
+    /// Minimum probability before this model may contribute risk. Absent means
+    /// every probability is used, as before.
+    #[serde(default)]
+    pub risk_threshold: Option<f32>,
     #[serde(default)]
     pub metrics: Option<serde_json::Value>,
     #[serde(default)]
@@ -168,10 +172,9 @@ mod tests {
 
     #[test]
     fn test_auc_is_read_from_the_manifest_metrics() {
-        let entry: ModelEntry = serde_json::from_str(
-            r#"{"onnx":"a.onnx","metrics":{"test":{"roc_auc":0.9214}}}"#,
-        )
-        .unwrap();
+        let entry: ModelEntry =
+            serde_json::from_str(r#"{"onnx":"a.onnx","metrics":{"test":{"roc_auc":0.9214}}}"#)
+                .unwrap();
         assert!((entry.test_roc_auc().unwrap() - 0.9214).abs() < 1e-9);
     }
 }

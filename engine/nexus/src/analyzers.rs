@@ -8,6 +8,7 @@
 //! | `pe_features` (97 floats) | proxy, only when a body parses as a PE | A |
 //! | `flow_window` (≤16 observations) | proxy ring buffer per destination | B |
 //! | `flow_now` (one observation) | proxy | C |
+//! | `http_window` (16 requests × 16 features) | proxy per-client HTTP session | F |
 //! | `host_graph` (x/src/dst/weight) | proxy host window | E |
 //!
 //! A model whose input is absent contributes **nothing** (`confidence 0`,
@@ -33,6 +34,33 @@ fn risk_ceiling(role: ModelRole) -> f32 {
     }
 }
 
+/// A model may declare an operating threshold in the bundle. Scores below it
+/// remain visible in the evidence but cannot raise a hold on their own.
+fn calibrated_risk(positive: f32, threshold: Option<f32>, ceiling: f32) -> f32 {
+    if matches!(threshold, Some(threshold) if positive < threshold) {
+        0.0
+    } else {
+        (positive * 100.0).min(ceiling)
+    }
+}
+
+#[cfg(test)]
+mod risk_tests {
+    use super::calibrated_risk;
+
+    #[test]
+    fn below_threshold_scores_do_not_become_risk() {
+        assert_eq!(calibrated_risk(0.70, Some(0.9), 79.0), 0.0);
+        assert_eq!(calibrated_risk(0.899, Some(0.9), 79.0), 0.0);
+    }
+
+    #[test]
+    fn above_threshold_scores_keep_their_probability_risk() {
+        assert!((calibrated_risk(0.95, Some(0.9), 79.0) - 79.0).abs() < 0.001);
+        assert!((calibrated_risk(0.95, None, 100.0) - 95.0).abs() < 0.001);
+    }
+}
+
 /// One model bound to one direction.
 pub struct NexusAnalyzer {
     runner: Arc<Runner>,
@@ -41,10 +69,7 @@ pub struct NexusAnalyzer {
 }
 
 impl NexusAnalyzer {
-    pub fn new(
-        runner: Arc<Runner>,
-        app: &'static crate::applicability::Applicability,
-    ) -> Self {
+    pub fn new(runner: Arc<Runner>, app: &'static crate::applicability::Applicability) -> Self {
         Self {
             runner,
             model_id: app.model_id,
@@ -63,6 +88,7 @@ impl RiskAnalyzer for NexusAnalyzer {
         match self.model_id {
             "A_static_ember" => "nexus:A_static_ember",
             "B_temporal_cse2018" => "nexus:B_temporal_cse2018",
+            "F_http_sequence" => "nexus:F_http_sequence",
             "C_flow_cicids2017" => "nexus:C_flow_cicids2017",
             "C_flow_unsw_nb15" => "nexus:C_flow_unsw_nb15",
             "D_semantic_hdfs" => "nexus:D_semantic_hdfs",
@@ -83,10 +109,9 @@ impl RiskAnalyzer for NexusAnalyzer {
     fn analyze(&self, input: &AnalysisInput<'_>) -> Result<AnalyzerOutput, AnalyzerError> {
         let direction = direction_of(input.event);
         if !self.applies_to(input.event) {
-            return Ok(self.not_applicable(
-                "this direction is not inspected by this model",
-                direction,
-            ));
+            return Ok(
+                self.not_applicable("this direction is not inspected by this model", direction)
+            );
         }
         if self.app.role == ModelRole::NotApplicable {
             return Ok(self.not_applicable(self.app.reason, direction));
@@ -112,7 +137,9 @@ impl RiskAnalyzer for NexusAnalyzer {
         let positive = output.positive_probability.unwrap_or(0.0).clamp(0.0, 1.0);
         let confidence = output.confidence().clamp(0.0, 1.0);
         let ceiling = risk_ceiling(self.app.role);
-        let risk = (positive * 100.0).min(ceiling);
+        let threshold = self.decision_threshold();
+        let risk = calibrated_risk(positive, threshold, ceiling);
+        let below_threshold = matches!(threshold, Some(threshold) if positive < threshold);
 
         let detail = serde_json::json!({
             "model_id": self.model_id,
@@ -122,6 +149,8 @@ impl RiskAnalyzer for NexusAnalyzer {
             "ood": ood,
             "role": format!("{:?}", self.app.role).to_lowercase(),
             "ceiling": ceiling,
+            "threshold": threshold,
+            "above_threshold": !below_threshold,
             "processing_us": output.elapsed_us,
             "engine": self.runner.engine_for(self.model_id),
             "note": note,
@@ -136,11 +165,17 @@ impl RiskAnalyzer for NexusAnalyzer {
                 positive,
                 risk,
                 ceiling,
-                if ood { ", out-of-distribution input" } else { "" }
+                if ood {
+                    ", out-of-distribution input"
+                } else if below_threshold {
+                    ", below the model's validated threshold"
+                } else {
+                    ""
+                }
             ),
             confidence,
         )];
-        for missing in &note_missing(&feeds) {
+        for missing in &note_missing(self.model_id, &feeds) {
             evidence.push(Evidence::new(
                 format!("{}:missing", self.id()),
                 format!("not observable from web traffic: {missing}"),
@@ -169,7 +204,12 @@ fn describe(error: &NexusError) -> String {
     error.to_string()
 }
 
-fn note_missing(feeds: &Feeds) -> Vec<&'static str> {
+fn note_missing(model_id: &str, feeds: &Feeds) -> Vec<&'static str> {
+    if model_id == "F_http_sequence" {
+        // F is built entirely from what the proxy observes, so nothing in its
+        // input is a placeholder.
+        return Vec::new();
+    }
     match feeds {
         Feeds::Sequence { .. } => vec!["packet counts, inter-arrival times, TCP flags"],
         Feeds::Features { .. } => vec!["packet-level flow statistics"],
@@ -224,6 +264,78 @@ impl NexusAnalyzer {
                     "features recomputed from the transferred file; EMBER instrumentation values are approximated",
                 )))
             }
+            "F_http_sequence" => {
+                let Some(window) = event.feature("http_window") else {
+                    return Ok(None);
+                };
+                let time = window.get("time").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let width = window.get("width").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let values: Vec<f32> = window
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_f64)
+                            .map(|value| value as f32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if time != 16
+                    || width != crate::http::FEATURES.len()
+                    || values.len() != time * width
+                {
+                    return Err(NexusError::Input(
+                        self.model_id.to_string(),
+                        format!(
+                            "http_window has shape {time}x{width} with {} values, expected 16x{}",
+                            values.len(),
+                            crate::http::FEATURES.len()
+                        ),
+                    ));
+                }
+                let preprocessing = self
+                    .runner
+                    .entry(self.model_id)
+                    .and_then(|entry| entry.preprocessing.as_ref())
+                    .ok_or_else(|| {
+                        NexusError::Input(
+                            self.model_id.to_string(),
+                            "bundle entry has no mean/std preprocessing".to_string(),
+                        )
+                    })?;
+                if preprocessing.mean.len() != width || preprocessing.std.len() != width {
+                    return Err(NexusError::Input(
+                        self.model_id.to_string(),
+                        format!(
+                            "preprocessing has {} mean / {} std values, expected {width}",
+                            preprocessing.mean.len(),
+                            preprocessing.std.len()
+                        ),
+                    ));
+                }
+                let mut normalized = Vec::with_capacity(values.len());
+                for (index, value) in values.iter().enumerate() {
+                    let column = index % width;
+                    let std = preprocessing.std[column];
+                    if !value.is_finite() || !std.is_finite() || std <= 0.0 {
+                        return Err(NexusError::Input(
+                            self.model_id.to_string(),
+                            format!("http_window column {column} has a non-finite value or scale"),
+                        ));
+                    }
+                    normalized.push((value - preprocessing.mean[column]) / std);
+                }
+                Ok(Some((
+                    Feeds::Sequence {
+                        time,
+                        width,
+                        values: normalized,
+                    },
+                    false,
+                    "16-request HTTP window; the newest timestep is response-blind, as in training",
+                )))
+            }
             "B_temporal_cse2018" => {
                 let Some(window) = event.feature("flow_window").and_then(Value::as_array) else {
                     return Ok(None);
@@ -248,7 +360,8 @@ impl NexusAnalyzer {
                 )))
             }
             "C_flow_cicids2017" | "C_flow_unsw_nb15" => {
-                let Some(observation) = event.feature("flow_now").and_then(parse_observation) else {
+                let Some(observation) = event.feature("flow_now").and_then(parse_observation)
+                else {
                     return Ok(None);
                 };
                 let features = if self.model_id == "C_flow_cicids2017" {
@@ -270,7 +383,11 @@ impl NexusAnalyzer {
                 let Some(graph) = event.feature("host_graph").and_then(parse_graph) else {
                     return Ok(None);
                 };
-                let width = if self.model_id.ends_with("hdfs") { 5 } else { 17 };
+                let width = if self.model_id.ends_with("hdfs") {
+                    5
+                } else {
+                    17
+                };
                 Ok(Some((
                     Feeds::Graph {
                         x_width: width,
@@ -287,16 +404,31 @@ impl NexusAnalyzer {
         }
     }
 
+    /// Gating is opt-in: only an explicit `risk_threshold` in the bundle may
+    /// suppress a model's risk. Validation metrics stay descriptive and must
+    /// not silently change another model's decision behavior.
+    fn decision_threshold(&self) -> Option<f32> {
+        self.runner
+            .entry(self.model_id)
+            .and_then(|entry| entry.risk_threshold)
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0)
+    }
+
     fn sequence_preprocessing(&self) -> (Vec<f32>, Vec<f32>) {
         match self.runner.entry(self.model_id) {
             Some(entry) => match entry.preprocessing.as_ref() {
-                Some(preprocessing) if !preprocessing.mean.is_empty() => (
-                    preprocessing.mean.clone(),
-                    preprocessing.std.clone(),
+                Some(preprocessing) if !preprocessing.mean.is_empty() => {
+                    (preprocessing.mean.clone(), preprocessing.std.clone())
+                }
+                _ => (
+                    vec![0.0; flow::CSE_FEATURES.len()],
+                    vec![1.0; flow::CSE_FEATURES.len()],
                 ),
-                _ => (vec![0.0; flow::CSE_FEATURES.len()], vec![1.0; flow::CSE_FEATURES.len()]),
             },
-            None => (vec![0.0; flow::CSE_FEATURES.len()], vec![1.0; flow::CSE_FEATURES.len()]),
+            None => (
+                vec![0.0; flow::CSE_FEATURES.len()],
+                vec![1.0; flow::CSE_FEATURES.len()],
+            ),
         }
     }
 }
@@ -357,16 +489,19 @@ fn parse_graph(value: &Value) -> Option<HostGraph> {
     })
 }
 
-/// Builds one analyzer per executable model. Each analyzer inspects the event
-/// types listed in its applicability row, so registering a model twice (once
-/// per direction) would double every inference and every recorded row.
+/// Builds one analyzer per executable model that can contribute. Each analyzer
+/// inspects the event types listed in its applicability row, so registering a
+/// model twice (once per direction) would double every inference and every
+/// recorded row. Models marked `NotApplicable` are deliberately excluded: they
+/// would otherwise report an unavailable analyzer on every transaction and
+/// downgrade the whole assessment to `partial`.
 pub fn analyzers_for(runner: Arc<Runner>) -> Vec<Box<dyn RiskAnalyzer>> {
     APPLICABILITY
         .iter()
-        .filter(|entry| runner.is_available(entry.model_id))
-        .map(|entry| {
-            Box::new(NexusAnalyzer::new(runner.clone(), entry)) as Box<dyn RiskAnalyzer>
+        .filter(|entry| {
+            entry.role != ModelRole::NotApplicable && runner.is_available(entry.model_id)
         })
+        .map(|entry| Box::new(NexusAnalyzer::new(runner.clone(), entry)) as Box<dyn RiskAnalyzer>)
         .collect()
 }
 

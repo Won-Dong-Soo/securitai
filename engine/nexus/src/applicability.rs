@@ -8,7 +8,11 @@
 //!   reads as "no evidence", which is the behaviour a detector should have.
 //! * `B_temporal_cse2018` — all-zero window → malicious 0.9995, and its test set
 //!   is 99.85 % positive. It is a *sequence-of-attacks* model, not a per-request
-//!   classifier; on HTTP-derived features it is out of distribution.
+//!   classifier; on HTTP-derived features it is out of distribution, so it is
+//!   recorded but no longer allowed to add a constant risk to every request.
+//! * `F_http_sequence` — the HTTP-native 16-request GRU. Its input is built
+//!   from the same request features the proxy records, including a
+//!   response-blind newest timestep, so its domain matches the traffic it sees.
 //! * `C_flow_*` — zero flows → benign, but a uniform 0.1 vector → malicious
 //!   0.82. Arbitrary numeric inputs flip it, so it is capped at review.
 //! * `D_semantic_hdfs` — all tokens out-of-vocabulary → anomaly 0.992. Its
@@ -59,8 +63,8 @@ impl Direction {
     }
 }
 
-/// The honest applicability matrix for the seven exported graphs.
-pub const APPLICABILITY: [Applicability; 7] = [
+/// The honest applicability matrix for the eight exported graphs.
+pub const APPLICABILITY: [Applicability; 8] = [
     Applicability {
         model_id: "A_static_ember",
         role: ModelRole::Payload,
@@ -71,11 +75,19 @@ pub const APPLICABILITY: [Applicability; 7] = [
     },
     Applicability {
         model_id: "B_temporal_cse2018",
+        role: ModelRole::RecordOnly,
+        directions: &[Direction::Request],
+        max_recommendation: Recommendation::Allow,
+        weight: 0.0,
+        reason: "16-flow GRU trained on CSE-CIC-IDS2018; every HTTP-derived window is out of distribution (neutral input scores 0.9995), so its score is recorded but never decisive",
+    },
+    Applicability {
+        model_id: "F_http_sequence",
         role: ModelRole::ContextCapped,
         directions: &[Direction::Request],
         max_recommendation: Recommendation::Review,
-        weight: 0.25,
-        reason: "16-flow GRU trained on CSE-CIC-IDS2018; HTTP flow statistics are out of distribution (neutral input scores 0.9995)",
+        weight: 0.6,
+        reason: "HTTP-native 16-request GRU trained on the CAPEC HTTP corpus; the newest timestep is response-blind so training matches request-time inference",
     },
     Applicability {
         model_id: "C_flow_cicids2017",
@@ -158,7 +170,22 @@ mod tests {
 
     #[test]
     fn every_model_in_the_bundle_has_an_entry() {
-        assert_eq!(APPLICABILITY.len(), 7);
+        assert_eq!(APPLICABILITY.len(), 8);
+    }
+
+    #[test]
+    fn the_http_sequence_model_is_request_only_and_capped_at_review() {
+        let entry = for_model("F_http_sequence").unwrap();
+        assert_eq!(entry.role, ModelRole::ContextCapped);
+        assert_eq!(entry.directions, &[Direction::Request]);
+        assert_eq!(entry.max_recommendation, Recommendation::Review);
+    }
+
+    #[test]
+    fn the_out_of_domain_flow_model_no_longer_contributes_risk() {
+        let entry = for_model("B_temporal_cse2018").unwrap();
+        assert_eq!(entry.role, ModelRole::RecordOnly);
+        assert_eq!(entry.weight, 0.0);
     }
 
     #[test]

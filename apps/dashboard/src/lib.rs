@@ -1,8 +1,9 @@
-//! Seruritai Security — local web dashboard (Phase 8).
+//! Securitai Security — local web dashboard (Phase 8).
 //!
-//! A read-only HTTP server bound to loopback. It exists so an operator can see
-//! detections, incidents, rules, policy and quarantine state in a browser
-//! without a desktop app.
+//! A local HTTP server bound to loopback. It exists so an operator can see
+//! detections, incidents, rules, policy, traffic and quarantine state in a
+//! browser without a desktop app, and can run every CLI command from the same
+//! screen (the control plane lives in [`actions`]).
 //!
 //! ## Security model
 //!
@@ -14,16 +15,23 @@
 //! * a cross-site `Origin` is refused,
 //! * responses are `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`
 //!   and served with a restrictive CSP,
-//! * there is **no** state-changing endpoint, so there is no CSRF surface;
-//!   mutations stay in the CLI, where they are audited.
+//! * `POST` endpoints also require the `X-Securitai-Csrf` header, which a
+//!   cross-site form or `fetch` cannot send without a CORS preflight this
+//!   server never approves;
+//! * every control action is passed to the same binary as separate `argv`
+//!   entries (never a shell), and every call is appended to the audit chain;
+//! * long-running commands (gateway, agent, DNS proxy) are supervised as child
+//!   processes whose output can be read and stopped from the UI.
 //!
 //! The UI is plain HTML + one ES module written in TypeScript and compiled to
 //! `web/app.js` (`npx tsc web/app.ts --target es2020 --module es2020`). The
 //! compiled file is embedded in the binary.
 
-use serde_json::json;
 use securitai_runtime::{SecurityEngine, DEFAULT_POLICY_ID};
-use securitai_waf::{parse_head, HttpLimits};
+use securitai_waf::{declared_content_length, parse_head, HttpLimits};
+use serde_json::json;
+
+mod actions;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,11 +44,14 @@ use tokio::sync::Notify;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const HEAD_LIMIT: usize = 16 * 1024;
+const BODY_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DashboardConfig {
     pub listen: SocketAddr,
     pub token: String,
+    /// Binary the control plane executes. Defaults to the running executable.
+    pub cli_binary: Option<PathBuf>,
 }
 
 impl DashboardConfig {
@@ -48,23 +59,36 @@ impl DashboardConfig {
         Self {
             listen,
             token: token.into(),
+            cli_binary: None,
         }
+    }
+
+    /// Points the control plane at a specific binary (tests).
+    pub fn with_cli_binary(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cli_binary = Some(path.into());
+        self
     }
 }
 
-/// Read-only dashboard server.
+/// Loopback dashboard: read views plus the CLI control plane.
 pub struct Dashboard {
     engine: Arc<SecurityEngine>,
     config: DashboardConfig,
     requests: Arc<AtomicU64>,
+    actions: actions::ActionRunner,
 }
 
 impl Dashboard {
     pub fn new(engine: Arc<SecurityEngine>, config: DashboardConfig) -> Self {
+        let binary = config.cli_binary.clone().unwrap_or_else(|| {
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("securitai"))
+        });
+        let actions = actions::ActionRunner::new(binary, engine.config().database_path.clone());
         Self {
             engine,
             config,
             requests: Arc::new(AtomicU64::new(0)),
+            actions,
         }
     }
 
@@ -103,7 +127,7 @@ impl Dashboard {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 2048];
-        loop {
+        let head_end = loop {
             match stream.read(&mut chunk).await {
                 Ok(0) => return,
                 Ok(read) => buffer.extend_from_slice(&chunk[..read]),
@@ -113,13 +137,13 @@ impl Dashboard {
                 respond(&mut stream, 431, "text/plain", b"request head too large").await;
                 return;
             }
-            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
+            if let Some(index) = find_head_end(&buffer) {
+                break index;
             }
-        }
+        };
 
         let limits = HttpLimits::default();
-        let request = match parse_head(&buffer, &limits, "http", "127.0.0.1") {
+        let mut request = match parse_head(&buffer[..head_end], &limits, "http", "127.0.0.1") {
             Ok(request) => request,
             Err(_) => {
                 respond(&mut stream, 400, "text/plain", b"malformed request").await;
@@ -127,13 +151,46 @@ impl Dashboard {
             }
         };
 
+        if let Ok(Some(length)) = declared_content_length(&request.headers) {
+            if length > BODY_LIMIT {
+                respond(&mut stream, 413, "text/plain", b"request body too large").await;
+                return;
+            }
+            let mut body: Vec<u8> = buffer[head_end..].to_vec();
+            while body.len() < length {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => body.extend_from_slice(&chunk[..read]),
+                    Err(_) => break,
+                }
+            }
+            if body.len() < length {
+                respond(&mut stream, 400, "text/plain", b"incomplete request body").await;
+                return;
+            }
+            body.truncate(length);
+            request.body = body;
+        }
+
         if !is_loopback_host(&request.host) {
-            respond(&mut stream, 403, "text/plain", b"dashboard only answers loopback hosts").await;
+            respond(
+                &mut stream,
+                403,
+                "text/plain",
+                b"dashboard only answers loopback hosts",
+            )
+            .await;
             return;
         }
         if let Some(origin) = request.header("origin") {
             if !origin_allowed(origin) {
-                respond(&mut stream, 403, "text/plain", b"cross-origin request refused").await;
+                respond(
+                    &mut stream,
+                    403,
+                    "text/plain",
+                    b"cross-origin request refused",
+                )
+                .await;
                 return;
             }
         }
@@ -142,17 +199,30 @@ impl Dashboard {
         let target = request.target.clone();
         match path.as_str() {
             "/" | "/index.html" => {
-                respond(&mut stream, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
+                respond(
+                    &mut stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    INDEX_HTML.as_bytes(),
+                )
+                .await
             }
-            "/app.js" => respond(
-                &mut stream,
-                200,
-                "text/javascript; charset=utf-8",
-                APP_JS.as_bytes(),
-            )
-            .await,
+            "/app.js" => {
+                respond(
+                    &mut stream,
+                    200,
+                    "text/javascript; charset=utf-8",
+                    APP_JS.as_bytes(),
+                )
+                .await
+            }
             "/api/health" => {
-                respond_json(&mut stream, 200, &json!({ "ok": true, "engine": "seruritai" })).await
+                respond_json(
+                    &mut stream,
+                    200,
+                    &json!({ "ok": true, "engine": "securitai" }),
+                )
+                .await
             }
             _ if path.starts_with("/api/") => {
                 if !self.authorized(&request) {
@@ -164,14 +234,22 @@ impl Dashboard {
                     .await;
                     return;
                 }
-                let body = match self.api(&path, &target) {
-                    Ok(body) => body,
-                    Err(error) => {
-                        respond_json(&mut stream, 500, &json!({ "error": error })).await;
-                        return;
-                    }
-                };
-                respond_json(&mut stream, 200, &body).await;
+                let method = request.method.as_str();
+                if method != "GET" && method != "POST" {
+                    respond_json(&mut stream, 405, &json!({ "error": "method not allowed" })).await;
+                    return;
+                }
+                if method == "POST" && !self.csrf_ok(&request) {
+                    respond_json(
+                        &mut stream,
+                        403,
+                        &json!({ "error": "missing X-Securitai-Csrf header" }),
+                    )
+                    .await;
+                    return;
+                }
+                let (status, body) = self.api(method, &path, &target, &request.body).await;
+                respond_json(&mut stream, status, &body).await;
             }
             _ => respond(&mut stream, 404, "text/plain", b"not found").await,
         }
@@ -183,13 +261,114 @@ impl Dashboard {
                 return constant_time_eq(token.trim(), &self.config.token);
             }
         }
-        if let Some(token) = request.header("x-seruritai-token") {
+        if let Some(token) = request.header("x-securitai-token") {
             return constant_time_eq(token.trim(), &self.config.token);
         }
         false
     }
 
-    fn api(&self, path: &str, target: &str) -> Result<serde_json::Value, String> {
+    /// Dispatches one authenticated API call: GET reads, POST executes an
+    /// action from the CLI command tree.
+    async fn api(
+        &self,
+        method: &str,
+        path: &str,
+        target: &str,
+        body: &[u8],
+    ) -> (u16, serde_json::Value) {
+        match (method, path) {
+            ("GET", "/api/actions") => {
+                return (200, json!({ "actions": actions::catalog() }));
+            }
+            ("POST", "/api/actions") => return self.run_action(body).await,
+            ("GET", "/api/processes") => {
+                return (200, json!({ "processes": self.actions.list() }));
+            }
+            ("GET", other) if other.starts_with("/api/processes/") => {
+                let id = &other["/api/processes/".len()..];
+                return match self.actions.describe(id) {
+                    Ok(value) => (200, value),
+                    Err(error) => (404, json!({ "error": error })),
+                };
+            }
+            ("POST", other) if other.starts_with("/api/processes/") => {
+                let rest = &other["/api/processes/".len()..];
+                let Some(id) = rest.strip_suffix("/stop") else {
+                    return (404, json!({ "error": "not found" }));
+                };
+                return match self.actions.stop(id).await {
+                    Ok(value) => (200, value),
+                    Err(error) => (404, json!({ "error": error })),
+                };
+            }
+            ("GET", _) => {}
+            _ => return (405, json!({ "error": "method not allowed" })),
+        }
+        match self.read_api(path, target) {
+            Ok(value) => (200, value),
+            Err(error) => (500, json!({ "error": error })),
+        }
+    }
+
+    async fn run_action(&self, body: &[u8]) -> (u16, serde_json::Value) {
+        let request: actions::ActionRequest = match serde_json::from_slice(body) {
+            Ok(request) => request,
+            Err(error) => {
+                return (
+                    400,
+                    json!({ "error": format!("invalid action body: {error}") }),
+                )
+            }
+        };
+        let (spec, argv) = match actions::prepare(&request.name, &request.params) {
+            Ok(prepared) => prepared,
+            Err(error) => return (400, json!({ "error": error })),
+        };
+        let background = request.background || spec.long_running;
+        let command_line = argv.join(" ");
+        let outcome = if background {
+            self.actions.start(&spec.name, &argv)
+        } else {
+            self.actions.run(&argv).await
+        };
+        let (status, value) = match outcome {
+            Ok(value) => (200, value),
+            Err(error) => (500, json!({ "error": error })),
+        };
+        let detail = value
+            .get("stdout")
+            .and_then(serde_json::Value::as_str)
+            .map(|text| truncate(text, 500))
+            .unwrap_or_default();
+        let _ = self.engine.storage().append_audit(
+            "dashboard",
+            &format!("action:{}", spec.name),
+            Some(&command_line),
+            if status == 200 { "accepted" } else { "error" },
+            Some(&detail),
+        );
+        (
+            status,
+            json!({
+                "action": spec.name,
+                "argv": argv,
+                "background": background,
+                "result": value,
+            }),
+        )
+    }
+
+    fn csrf_ok(&self, request: &securitai_waf::ParsedRequest) -> bool {
+        match request.header(actions::CSRF_HEADER) {
+            Some(value) => {
+                let value = value.trim();
+                value == "1" || constant_time_eq(value, &self.config.token)
+            }
+            None => false,
+        }
+    }
+
+    fn read_api(&self, path: &str, target: &str) -> Result<serde_json::Value, String> {
         let limit = query_param(target, "limit")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(20)
@@ -213,10 +392,10 @@ impl Dashboard {
             "/api/incidents" => {
                 serde_json::to_value(storage.list_incidents(limit).map_err(err)?).map_err(err)
             }
-            "/api/quarantine" => serde_json::to_value(
-                storage.list_quarantined_files(limit).map_err(err)?,
-            )
-            .map_err(err),
+            "/api/quarantine" => {
+                serde_json::to_value(storage.list_quarantined_files(limit).map_err(err)?)
+                    .map_err(err)
+            }
             "/api/policy" => {
                 let policy = storage
                     .load_policy(DEFAULT_POLICY_ID)
@@ -253,7 +432,7 @@ impl Dashboard {
     }
 }
 
-/// The A–E bundle state, for the models tab.
+/// The A–F bundle state, for the models tab.
 fn models_report(engine: &securitai_runtime::SecurityEngine) -> serde_json::Value {
     let Some(dir) = securitai_nexus::default_bundle_dir() else {
         return json!({
@@ -389,6 +568,22 @@ async fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: 
     let _ = stream.shutdown().await;
 }
 
+fn find_head_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -396,6 +591,8 @@ fn status_text(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "Error",
@@ -409,7 +606,7 @@ mod tests {
 
     fn workspace(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "seruritai-dashboard-{label}-{}-{}",
+            "securitai-dashboard-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -435,9 +632,8 @@ mod tests {
     #[tokio::test]
     async fn api_requires_the_token_and_serves_read_only_data() {
         let dir = workspace("api");
-        let engine = Arc::new(
-            SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"),
-        );
+        let engine =
+            Arc::new(SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"));
         let dashboard = Arc::new(Dashboard::new(
             engine.clone(),
             DashboardConfig::new("127.0.0.1:0".parse().unwrap(), token()),
@@ -479,9 +675,8 @@ mod tests {
     #[tokio::test]
     async fn serves_the_ui_and_refuses_foreign_hosts_and_origins() {
         let dir = workspace("ui");
-        let engine = Arc::new(
-            SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"),
-        );
+        let engine =
+            Arc::new(SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"));
         let dashboard = Arc::new(Dashboard::new(
             engine,
             DashboardConfig::new("127.0.0.1:0".parse().unwrap(), token()),
@@ -495,7 +690,7 @@ mod tests {
         )
         .await;
         assert!(index.starts_with("HTTP/1.1 200"), "{index}");
-        assert!(index.contains("Seruritai"));
+        assert!(index.contains("Securitai"));
         assert!(index.contains("Content-Security-Policy"));
 
         let rebinding = request(
@@ -511,6 +706,61 @@ mod tests {
         )
         .await;
         assert!(cross_origin.starts_with("HTTP/1.1 403"), "{cross_origin}");
+
+        handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutations_need_the_csrf_header_and_execute_the_cli() {
+        let dir = workspace("actions");
+        let engine =
+            Arc::new(SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"));
+        // `/bin/echo` stands in for the CLI so the test checks the bridge, not
+        // the engine: it exits 0 and echoes the argv it was given.
+        let dashboard = Arc::new(Dashboard::new(
+            engine,
+            DashboardConfig::new("127.0.0.1:0".parse().unwrap(), token())
+                .with_cli_binary("/bin/echo"),
+        ));
+        let handle = dashboard.bind().await.unwrap();
+        let addr = handle.local_addr;
+        let body = r#"{"name":"status"}"#;
+
+        let without_csrf = request(
+            addr,
+            &format!(
+                "POST /api/actions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                token(),
+                body.len()
+            ),
+        )
+        .await;
+        assert!(without_csrf.starts_with("HTTP/1.1 403"), "{without_csrf}");
+
+        let accepted = request(
+            addr,
+            &format!(
+                "POST /api/actions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nX-Securitai-Csrf: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                token(),
+                body.len()
+            ),
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+        assert!(accepted.contains("\"exit_code\":0"), "{accepted}");
+        assert!(accepted.contains("status"), "{accepted}");
+
+        let catalog = request(
+            addr,
+            &format!(
+                "GET /api/actions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        assert!(catalog.starts_with("HTTP/1.1 200"), "{catalog}");
+        assert!(catalog.contains("proxy run"), "{catalog}");
 
         handle.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();

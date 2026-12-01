@@ -22,6 +22,13 @@ const PREVIEW_LIMIT: usize = 120;
 
 /// Resolves a documented field path against an event.
 pub fn resolve_field(event: &SecurityEvent, path: &str) -> Option<Value> {
+    // Events built by the HTTP middleware carry the canonical `analysis`
+    // text.  In-process callers and older ingests may only provide the raw
+    // fields, so rebuild an equivalent document instead of silently failing
+    // every `features.analysis` rule.
+    if path == "features.analysis" && !event.features.contains_key("analysis") {
+        return Some(Value::String(synthetic_analysis(event)));
+    }
     match path {
         "event_type" => Some(Value::String(event.event_type.as_str().to_string())),
         "source" => Some(Value::String(event.source.as_str().to_string())),
@@ -62,7 +69,10 @@ pub fn evaluate_condition(condition: &Condition, event: &SecurityEvent) -> Condi
 
     let mut matched = match condition.op {
         ConditionOp::Exists => actual.as_ref().map(is_present).unwrap_or(false),
-        ConditionOp::Missing => actual.as_ref().map(|value| !is_present(value)).unwrap_or(true),
+        ConditionOp::Missing => actual
+            .as_ref()
+            .map(|value| !is_present(value))
+            .unwrap_or(true),
         _ => match &actual {
             Some(actual) => compare(actual, condition.op, &condition.value, case_sensitive),
             None => false,
@@ -129,6 +139,77 @@ fn decoded_web_feature(event: &SecurityEvent, field: &str) -> Option<String> {
     let raw = event.features.get(key)?.as_str()?;
     let decoded = percent_decode(raw, plus_as_space);
     (decoded != raw).then_some(decoded)
+}
+
+/// Builds the analysis text from individual event fields when the middleware
+/// did not supply it.  It includes header values because log4shell and
+/// shellshock payloads commonly arrive in `User-Agent` or `Referer`.
+fn synthetic_analysis(event: &SecurityEvent) -> String {
+    let text = |name: &str| {
+        event
+            .feature(name)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+    };
+    let mut raw = String::new();
+    let method = text("method");
+    if !method.is_empty() {
+        raw.push_str(method);
+        raw.push(' ');
+    }
+    let is_response =
+        event.feature("direction").and_then(|value| value.as_str()) == Some("response");
+    // A response event carries the *request* URL for correlation.  Including
+    // it here made every response to `http://127.0.0.1` look like SSRF; the
+    // response-side text is its status, headers and body, not the origin URL.
+    let path = if is_response {
+        ""
+    } else {
+        event
+            .feature("path")
+            .and_then(|value| value.as_str())
+            .or_else(|| event.feature("url").and_then(|value| value.as_str()))
+            .unwrap_or("/")
+    };
+    raw.push_str(path);
+    let query = text("query");
+    if !query.is_empty() {
+        raw.push('?');
+        raw.push_str(query);
+    }
+    let body = event
+        .feature("body")
+        .and_then(|value| value.as_str())
+        .or_else(|| {
+            event
+                .feature("request_body")
+                .and_then(|value| value.as_str())
+        })
+        .unwrap_or("");
+    if !body.is_empty() {
+        raw.push('\n');
+        raw.push_str(body);
+    }
+    if let Some(headers) = event.feature("headers").and_then(|value| value.as_object()) {
+        for (name, value) in headers {
+            if let Some(value) = value.as_str() {
+                raw.push('\n');
+                raw.push_str(name);
+                raw.push_str(": ");
+                raw.push_str(value);
+            }
+        }
+    }
+    let mut decoded = percent_decode(&raw, true);
+    let second = percent_decode(&decoded, true);
+    if second != decoded {
+        decoded = second;
+    }
+    if decoded != raw {
+        raw.push_str("\n[decoded]\n");
+        raw.push_str(&decoded);
+    }
+    raw.chars().take(16 * 1024).collect()
 }
 
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
@@ -230,7 +311,9 @@ fn contains(actual: &Value, expected: &Value, case_sensitive: bool) -> bool {
         (Value::String(haystack), Value::String(needle)) => {
             normalise(haystack, case_sensitive).contains(&normalise(needle, case_sensitive))
         }
-        (Value::Array(items), _) => items.iter().any(|item| values_equal(item, expected, case_sensitive)),
+        (Value::Array(items), _) => items
+            .iter()
+            .any(|item| values_equal(item, expected, case_sensitive)),
         (Value::Object(map), Value::String(key)) => {
             let needle = normalise(key, case_sensitive);
             map.keys()
@@ -312,10 +395,22 @@ mod tests {
     #[test]
     fn resolves_root_and_subject_fields() {
         let event = event();
-        assert_eq!(resolve_field(&event, "event_type"), Some(json!("process_execution")));
-        assert_eq!(resolve_field(&event, "subject.process_id"), Some(json!(4711)));
-        assert_eq!(resolve_field(&event, "subject.executable"), Some(json!("/bin/zsh")));
-        assert_eq!(resolve_field(&event, "context_id"), Some(json!("proc-tree:4711")));
+        assert_eq!(
+            resolve_field(&event, "event_type"),
+            Some(json!("process_execution"))
+        );
+        assert_eq!(
+            resolve_field(&event, "subject.process_id"),
+            Some(json!(4711))
+        );
+        assert_eq!(
+            resolve_field(&event, "subject.executable"),
+            Some(json!("/bin/zsh"))
+        );
+        assert_eq!(
+            resolve_field(&event, "context_id"),
+            Some(json!("proc-tree:4711"))
+        );
         assert_eq!(resolve_field(&event, "subject.unknown"), None);
         assert_eq!(resolve_field(&event, "nonsense"), None);
     }
@@ -344,56 +439,76 @@ mod tests {
     #[test]
     fn numeric_comparisons_work() {
         let event = event();
-        assert!(evaluate_condition(
-            &Condition::new("features.count", ConditionOp::GreaterOrEqual, json!(20)),
-            &event
-        )
-        .matched);
-        assert!(!evaluate_condition(
-            &Condition::new("features.count", ConditionOp::LessThan, json!(20)),
-            &event
-        )
-        .matched);
-        assert!(evaluate_condition(
-            &Condition::new("features.remote_port", ConditionOp::In, json!([4444, 1337])),
-            &event
-        )
-        .matched);
+        assert!(
+            evaluate_condition(
+                &Condition::new("features.count", ConditionOp::GreaterOrEqual, json!(20)),
+                &event
+            )
+            .matched
+        );
+        assert!(
+            !evaluate_condition(
+                &Condition::new("features.count", ConditionOp::LessThan, json!(20)),
+                &event
+            )
+            .matched
+        );
+        assert!(
+            evaluate_condition(
+                &Condition::new("features.remote_port", ConditionOp::In, json!([4444, 1337])),
+                &event
+            )
+            .matched
+        );
     }
 
     #[test]
     fn contains_and_affix_operators() {
         let event = event();
-        assert!(evaluate_condition(
-            &Condition::new("features.path", ConditionOp::EndsWith, json!(".sh")),
-            &event
-        )
-        .matched);
-        assert!(evaluate_condition(
-            &Condition::new("features.path", ConditionOp::Contains, json!("installer")),
-            &event
-        )
-        .matched);
-        assert!(evaluate_condition(
-            &Condition::new("features.headers", ConditionOp::Contains, json!("user-agent")),
-            &event
-        )
-        .matched);
+        assert!(
+            evaluate_condition(
+                &Condition::new("features.path", ConditionOp::EndsWith, json!(".sh")),
+                &event
+            )
+            .matched
+        );
+        assert!(
+            evaluate_condition(
+                &Condition::new("features.path", ConditionOp::Contains, json!("installer")),
+                &event
+            )
+            .matched
+        );
+        assert!(
+            evaluate_condition(
+                &Condition::new(
+                    "features.headers",
+                    ConditionOp::Contains,
+                    json!("user-agent")
+                ),
+                &event
+            )
+            .matched
+        );
     }
 
     #[test]
     fn exists_and_missing_operators() {
         let event = event();
-        assert!(evaluate_condition(
-            &Condition::new("features.path", ConditionOp::Exists, Value::Null),
-            &event
-        )
-        .matched);
-        assert!(evaluate_condition(
-            &Condition::new("features.sha256", ConditionOp::Missing, Value::Null),
-            &event
-        )
-        .matched);
+        assert!(
+            evaluate_condition(
+                &Condition::new("features.path", ConditionOp::Exists, Value::Null),
+                &event
+            )
+            .matched
+        );
+        assert!(
+            evaluate_condition(
+                &Condition::new("features.sha256", ConditionOp::Missing, Value::Null),
+                &event
+            )
+            .matched
+        );
     }
 
     #[test]
@@ -447,7 +562,11 @@ mod tests {
         assert!(evaluate_condition(&condition, &literal).matched);
         let trace = evaluate_condition(&condition, &encoded);
         assert!(trace.matched);
-        assert!(trace.detail.contains("[percent-decoded]"), "{}", trace.detail);
+        assert!(
+            trace.detail.contains("[percent-decoded]"),
+            "{}",
+            trace.detail
+        );
     }
 
     #[test]
@@ -479,7 +598,11 @@ mod tests {
         // Regression guard: traces must stay plain data.
         let event = event();
         let trace = evaluate_condition(
-            &Condition::new("event_type", ConditionOp::Equals, json!("process_execution")),
+            &Condition::new(
+                "event_type",
+                ConditionOp::Equals,
+                json!("process_execution"),
+            ),
             &event,
         );
         assert!(trace.matched);

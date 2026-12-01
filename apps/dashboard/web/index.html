@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Seruritai Security — Dashboard</title>
+    <title>Securitai Security — Dashboard</title>
     <style>
       :root {
         color-scheme: dark;
@@ -18,6 +18,7 @@
         --allow: #56d38a;
       }
       * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
       body {
         margin: 0;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -25,14 +26,53 @@
         color: var(--text);
       }
       header {
-        padding: 24px 32px 12px;
+        padding: 22px 32px 16px;
         border-bottom: 1px solid var(--line);
       }
+      .shell {
+        display: grid;
+        grid-template-columns: 190px minmax(0, 1fr) 380px;
+        align-items: start;
+      }
+      .sidebar {
+        position: sticky;
+        top: 0;
+        max-height: 100vh;
+        overflow: auto;
+        padding: 20px 16px 32px;
+        background: #0d141b;
+      }
+      .sidebar-left { border-right: 1px solid var(--line); }
+      .sidebar-right { border-left: 1px solid var(--line); }
+      .sidebar-title {
+        margin: 0 0 10px;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        color: var(--muted);
+      }
+      .sidebar-note { margin: 0 0 10px; font-size: 11px; line-height: 1.5; }
+      .nav { display: flex; flex-direction: column; gap: 4px; }
       h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: 0.02em; }
       .banner { margin: 0; color: var(--muted); font-size: 13px; }
       .banner.error { color: var(--block); }
-      main { padding: 20px 32px 48px; display: grid; gap: 24px; }
-      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+      .tab {
+        width: 100%;
+        text-align: left;
+        background: transparent;
+        border: 1px solid transparent;
+        color: var(--muted);
+        padding: 9px 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .tab:hover { color: var(--text); background: var(--panel); }
+      .tab.active { color: #08111a; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+      main { padding: 22px 26px 48px; min-width: 0; overflow-x: auto; }
+      .panel { display: grid; gap: 24px; }
+      .panel[hidden] { display: none; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 0; }
       .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
       .card dt { color: var(--muted); font-size: 12px; margin: 0 0 6px; }
       .card dd { margin: 0; font-size: 22px; font-variant-numeric: tabular-nums; }
@@ -44,61 +84,340 @@
       .decision-block { color: var(--block); }
       .decision-hold { color: var(--hold); }
       .decision-allow, .decision-allow_and_log { color: var(--allow); }
+      tr.clickable { cursor: pointer; }
+      tr.clickable:hover td { background: #16202b; }
+      tr.clickable:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+      .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 14px; }
+      .filters input, .filters select {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        padding: 7px 10px;
+        border-radius: 8px;
+        font-size: 13px;
+      }
+      .filters button {
+        background: var(--accent);
+        color: #08111a;
+        border: 0;
+        padding: 8px 15px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px 20px; margin: 0; }
+      .meta > div { display: flex; gap: 10px; font-size: 13px; min-width: 0; }
+      .meta dt { color: var(--muted); min-width: 88px; margin: 0; }
+      .meta dd { margin: 0; overflow-wrap: anywhere; }
+      details.headers summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+      details.headers pre { border: 0; padding: 6px 0 0; background: transparent; max-height: 200px; }
       pre { margin: 0; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: auto; font-size: 12px; }
+      .search {
+        width: 100%;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        padding: 8px 10px;
+        border-radius: 8px;
+        font-size: 13px;
+        margin: 0 0 12px;
+      }
+      .action-list { column-count: 2; column-gap: 10px; }
+      .action-item {
+        display: block;
+        width: 100%;
+        break-inside: avoid;
+        margin: 0 0 10px;
+        text-align: left;
+        background: #26262b;
+        border: 1px solid transparent;
+        border-radius: 18px;
+        padding: 14px 14px 16px;
+        color: var(--text);
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .action-item:hover { background: #2f2f35; }
+      .action-item.active {
+        border-color: var(--allow);
+        box-shadow: inset 0 0 0 1px var(--allow);
+      }
+      .action-group {
+        display: block;
+        margin-bottom: 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      .action-name {
+        display: block;
+        margin-bottom: 8px;
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.25;
+        color: var(--text);
+      }
+      .action-desc {
+        display: -webkit-box;
+        -webkit-line-clamp: 4;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+      @media (max-width: 1180px) {
+        .shell { grid-template-columns: 150px minmax(0, 1fr) 340px; }
+        .sidebar { padding: 18px 10px 24px; }
+        main { padding: 18px 16px 40px; }
+      }
+      @media (max-width: 640px) {
+        .shell { grid-template-columns: 1fr; }
+        .sidebar-left {
+          position: static;
+          max-height: none;
+          border-right: 0;
+          border-bottom: 1px solid var(--line);
+        }
+        .sidebar-right {
+          grid-column: 1;
+          position: static;
+          max-height: none;
+          border-left: 0;
+          border-top: 1px solid var(--line);
+        }
+        .nav { flex-direction: row; flex-wrap: wrap; }
+        .tab { width: auto; }
+        main { overflow-x: visible; }
+      }
+      .fields { display: grid; gap: 10px; }
+      form.fields[hidden] { display: none; }
+      .field { display: grid; gap: 4px; font-size: 13px; }
+      .field label { color: var(--muted); font-size: 12px; }
+      .field input[type="text"], .field select, .field textarea {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        color: var(--text);
+        padding: 7px 10px;
+        border-radius: 8px;
+        font-size: 13px;
+      }
+      .field textarea { min-height: 90px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+      .field .hint { color: var(--muted); font-size: 11px; }
+      .field.inline { display: flex; align-items: center; gap: 8px; }
+      .actions-row { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+      .actions-row button {
+        background: var(--accent);
+        color: #08111a;
+        border: 0;
+        padding: 9px 18px;
+        border-radius: 8px;
+        font-weight: 600;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .inline { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+      button.link { background: none; border: 0; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0; }
       .empty { color: var(--muted); font-size: 13px; }
       footer { padding: 0 32px 32px; color: var(--muted); font-size: 12px; }
     </style>
   </head>
   <body>
     <header>
-      <h1>Seruritai Security</h1>
+      <h1>Securitai Security</h1>
       <p id="banner" class="banner">관찰 모드 · 모든 결정은 기록되지만 운영체제에서 차단되지는 않습니다</p>
     </header>
-    <main>
-      <dl class="cards" id="cards">
-        <div class="card"><dt>등급</dt><dd id="card-tier">—</dd></div>
-        <div class="card"><dt>차단</dt><dd id="card-blocked">—</dd></div>
-        <div class="card"><dt>보류</dt><dd id="card-held">—</dd></div>
-        <div class="card"><dt>허용</dt><dd id="card-allowed">—</dd></div>
-        <div class="card"><dt>규칙</dt><dd id="card-rules">—</dd></div>
-        <div class="card"><dt>인시던트</dt><dd id="card-incidents">—</dd></div>
-      </dl>
+    <div class="shell">
+      <aside class="sidebar sidebar-left">
+        <h2 class="sidebar-title">보기</h2>
+        <nav class="nav" id="tabs" aria-label="대시보드 탭">
+          <button type="button" class="tab active" data-tab="overview">개요</button>
+          <button type="button" class="tab" data-tab="traffic">트래픽</button>
+          <button type="button" class="tab" data-tab="detail">상세</button>
+          <button type="button" class="tab" data-tab="models">모델</button>
+          <button type="button" class="tab" data-tab="actions">제어</button>
+        </nav>
+      </aside>
+      <main>
+      <div class="panel" id="panel-overview">
+        <dl class="cards" id="cards">
+          <div class="card"><dt>등급</dt><dd id="card-tier">—</dd></div>
+          <div class="card"><dt>차단</dt><dd id="card-blocked">—</dd></div>
+          <div class="card"><dt>보류</dt><dd id="card-held">—</dd></div>
+          <div class="card"><dt>허용</dt><dd id="card-allowed">—</dd></div>
+          <div class="card"><dt>규칙</dt><dd id="card-rules">—</dd></div>
+          <div class="card"><dt>인시던트</dt><dd id="card-incidents">—</dd></div>
+        </dl>
 
-      <section>
-        <h2>최근 탐지</h2>
-        <table>
-          <thead>
-            <tr><th>시각</th><th>결정</th><th>위험도</th><th>신뢰도</th><th>사유</th></tr>
-          </thead>
-          <tbody id="detections"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
-        </table>
-      </section>
+        <section>
+          <h2>최근 탐지</h2>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>결정</th><th>위험도</th><th>신뢰도</th><th>사유</th></tr>
+            </thead>
+            <tbody id="detections"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
 
-      <section>
-        <h2>인시던트</h2>
-        <table>
-          <thead>
-            <tr><th>제목</th><th>심각도</th><th>상태</th><th>이벤트</th><th>마지막</th></tr>
-          </thead>
-          <tbody id="incidents"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
-        </table>
-      </section>
+        <section>
+          <h2>인시던트</h2>
+          <table>
+            <thead>
+              <tr><th>제목</th><th>심각도</th><th>상태</th><th>이벤트</th><th>마지막</th></tr>
+            </thead>
+            <tbody id="incidents"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
 
-      <section>
-        <h2>격리된 파일</h2>
-        <table>
-          <thead>
-            <tr><th>시각</th><th>원본 경로</th><th>SHA-256</th><th>복원</th></tr>
-          </thead>
-          <tbody id="quarantine"><tr><td colspan="4" class="empty">불러오는 중…</td></tr></tbody>
-        </table>
-      </section>
+        <section>
+          <h2>격리된 파일</h2>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>원본 경로</th><th>SHA-256</th><th>복원</th></tr>
+            </thead>
+            <tbody id="quarantine"><tr><td colspan="4" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
 
-      <section>
-        <h2>진단</h2>
-        <pre id="diagnostics">불러오는 중…</pre>
-      </section>
-    </main>
+        <section>
+          <h2>진단</h2>
+          <pre id="diagnostics">불러오는 중…</pre>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-traffic" hidden>
+        <section>
+          <h2>트래픽 개요</h2>
+          <dl class="cards">
+            <div class="card"><dt>트랜잭션</dt><dd id="t-card-total">—</dd></div>
+            <div class="card"><dt>차단</dt><dd id="t-card-blocked">—</dd></div>
+            <div class="card"><dt>보류</dt><dd id="t-card-held">—</dd></div>
+            <div class="card"><dt>터널(미복호화)</dt><dd id="t-card-tunneled">—</dd></div>
+            <div class="card"><dt>저장된 본문</dt><dd id="t-card-bodies">—</dd></div>
+          </dl>
+        </section>
+
+        <section>
+          <h2>트랜잭션</h2>
+          <form class="filters" id="traffic-filter">
+            <input id="filter-host" placeholder="호스트" autocomplete="off" />
+            <select id="filter-decision">
+              <option value="">결정 전체</option>
+              <option value="block">block</option>
+              <option value="hold">hold</option>
+              <option value="allow">allow</option>
+              <option value="allow_and_log">allow_and_log</option>
+            </select>
+            <select id="filter-status">
+              <option value="">상태 전체</option>
+              <option value="completed">completed</option>
+              <option value="open">open</option>
+              <option value="request_blocked">request_blocked</option>
+              <option value="response_blocked">response_blocked</option>
+              <option value="tunneled">tunneled</option>
+              <option value="error">error</option>
+            </select>
+            <button type="submit">적용</button>
+          </form>
+          <p class="empty">행을 선택하면 상세 탭에서 요청·응답과 모델 기여도를 볼 수 있습니다.</p>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>호스트</th><th>모드</th><th>상태</th><th>요청</th><th>응답</th><th>지연</th></tr>
+            </thead>
+            <tbody id="transactions"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-detail" hidden>
+        <p id="detail-empty" class="empty">트래픽 탭에서 트랜잭션을 선택하세요.</p>
+        <div class="panel" id="detail-content" hidden>
+          <section>
+            <h2>트랜잭션</h2>
+            <dl class="meta" id="detail-meta"></dl>
+          </section>
+
+          <section>
+            <h2>메시지</h2>
+            <table>
+              <thead>
+                <tr><th>방향</th><th>헤드라인</th><th>본문</th><th>헤더</th></tr>
+              </thead>
+              <tbody id="detail-messages"><tr><td colspan="4" class="empty">불러오는 중…</td></tr></tbody>
+            </table>
+          </section>
+
+          <section>
+            <h2>모델 기여도</h2>
+            <table>
+              <thead>
+                <tr><th>모델</th><th>방향</th><th>라벨</th><th>위험도</th><th>신뢰도</th><th>적용</th><th>비고</th></tr>
+              </thead>
+              <tbody id="detail-inferences"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
+            </table>
+          </section>
+        </div>
+      </div>
+
+      <div class="panel" id="panel-actions" hidden>
+        <section>
+          <h2 id="action-title">명령을 선택하세요</h2>
+          <p id="action-about" class="empty"></p>
+          <form id="action-form" class="fields" hidden>
+            <div id="action-fields" class="fields"></div>
+            <div class="actions-row">
+              <button type="submit">실행</button>
+              <label class="inline"><input type="checkbox" id="action-background" /> 백그라운드로 실행</label>
+            </div>
+          </form>
+          <p id="action-error" class="banner error" hidden></p>
+          <pre id="action-result" hidden></pre>
+        </section>
+
+        <section>
+          <h2>실행 중 프로세스</h2>
+          <table>
+            <thead>
+              <tr><th>시작</th><th>명령</th><th>PID</th><th>상태</th><th>동작</th></tr>
+            </thead>
+            <tbody id="processes"><tr><td colspan="5" class="empty">없음</td></tr></tbody>
+          </table>
+          <pre id="process-output" hidden></pre>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-models" hidden>
+        <section>
+          <h2>NEXUS 번들</h2>
+          <dl class="cards">
+            <div class="card"><dt>모델</dt><dd id="m-card-models">—</dd></div>
+            <div class="card"><dt>실행 가능</dt><dd id="m-card-executable">—</dd></div>
+            <div class="card"><dt>사용 불가</dt><dd id="m-card-unavailable">—</dd></div>
+          </dl>
+          <p id="model-note" class="empty"></p>
+        </section>
+
+        <section>
+          <h2>모델</h2>
+          <table>
+            <thead>
+              <tr><th>모델</th><th>역할</th><th>엔진</th><th>상태</th><th>방향</th><th>가중치</th><th>최대 권고</th><th>사유</th></tr>
+            </thead>
+            <tbody id="models"><tr><td colspan="8" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+      </div>
+      </main>
+      <aside class="sidebar sidebar-right" aria-label="명령">
+        <h2 class="sidebar-title">명령</h2>
+        <p class="empty sidebar-note">CLI의 모든 명령입니다. 선택하면 제어 화면에 인자 양식이 생성됩니다.</p>
+        <input id="action-search" class="search" placeholder="명령 검색" autocomplete="off" />
+        <div id="action-list" class="action-list"><p class="empty">불러오는 중…</p></div>
+      </aside>
+    </div>
     <footer>
       로컬 전용 화면입니다. 데이터는 이 기기의 SQLite 데이터베이스에서만 읽습니다.
     </footer>

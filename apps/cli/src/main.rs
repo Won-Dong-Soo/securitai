@@ -1,20 +1,25 @@
-//! Seruritai Security CLI.
+//! Securitai Security CLI.
 //!
 //! Commands implemented in this phase are wired to the real engine. Commands for
 //! later phases exist so the surface is stable, but print an explicit
 //! "not implemented" message and exit with status 3 instead of pretending to
 //! work.
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
-use securitai_core::{time, EngineConfig, SecurityEvent};
+use securitai_cli_spec::{
+    AgentCommand, AgentServiceCommand, Cli, Command, DashboardCommand, EventsCommand,
+    LicenseCommand, ModelCommand, NetCommand, NexusCommand, PolicyCommand, ProxyCommand,
+    QuarantineCommand, RulesCommand, TransactionsCommand, UpdateCommand,
+};
+use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
 use securitai_enforcement::{platform_capabilities, QuarantineItem, QuarantineStore};
 use securitai_proxy::{Proxy, ProxyConfig};
 use securitai_rules::{load_rules, Rule};
 use securitai_runtime::{SecurityEngine, StatusSnapshot};
 use securitai_storage::{LicenseCacheEntry, QuarantinedFileRecord};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,390 +28,6 @@ const EXIT_OK: u8 = 0;
 const EXIT_ERROR: u8 = 1;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const EXIT_NOT_IMPLEMENTED: u8 = 3;
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "seruritai",
-    version,
-    about = "Seruritai Security — local, rule-based security engine",
-    long_about = "Seruritai Security runs a rule-based detection engine over endpoint, web, \
-network and behaviour events. Phase 1 is observe-only: decisions are recorded and shown, \
-never enforced against the operating system."
-)]
-struct Cli {
-    /// Override the database path (default: macOS Application Support).
-    #[arg(long, global = true, env = "SECURITAI_DB", value_name = "PATH")]
-    db: Option<PathBuf>,
-
-    /// Machine-readable JSON output.
-    #[arg(long, global = true)]
-    json: bool,
-
-    /// Exported model bundle directory (default: $SECURITAI_MODELS_DIR).
-    #[arg(long, global = true, env = "SECURITAI_MODELS_DIR", value_name = "DIR")]
-    models: Option<PathBuf>,
-
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Overall security state of this installation.
-    Status,
-    /// Hash a file and run it through the detection pipeline.
-    Scan { path: PathBuf },
-    /// Stored events.
-    Events {
-        #[command(subcommand)]
-        command: EventsCommand,
-    },
-    /// Detection rules.
-    Rules {
-        #[command(subcommand)]
-        command: RulesCommand,
-    },
-    /// Active policy.
-    Policy {
-        #[command(subcommand)]
-        command: PolicyCommand,
-    },
-    /// Integrity, audit chain, queue and platform report.
-    Diagnostics,
-    /// Long-running observe-only agent (file + process monitoring).
-    Agent {
-        #[command(subcommand)]
-        command: AgentCommand,
-    },
-    /// Grouped incidents (Phase 5).
-    Incidents {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Quarantined files (Phase 2).
-    Quarantine {
-        #[command(subcommand)]
-        command: QuarantineCommand,
-    },
-    /// Local AI model state (Phase 6).
-    Model {
-        #[command(subcommand)]
-        command: ModelCommand,
-    },
-    /// Licence state (Phase 7).
-    License {
-        #[command(subcommand)]
-        command: LicenseCommand,
-    },
-    /// Inspected HTTP transactions recorded by the gateway.
-    Transactions {
-        #[command(subcommand)]
-        command: TransactionsCommand,
-    },
-    /// The A–E ONNX bundle used by the gateway (NEXUS).
-    Nexus {
-        #[command(subcommand)]
-        command: NexusCommand,
-    },
-    /// HTTP gateway with inline WAF, forward or reverse (Phase 3).
-    Proxy {
-        #[command(subcommand)]
-        command: ProxyCommand,
-    },
-    /// Network observation: local DNS proxy and TCP table sampling (Phase 4).
-    Net {
-        #[command(subcommand)]
-        command: NetCommand,
-    },
-    /// Signed update verification, apply and rollback (Phase 8).
-    Update {
-        #[command(subcommand)]
-        command: UpdateCommand,
-    },
-    /// Local read-only web dashboard (Phase 8).
-    Dashboard {
-        #[command(subcommand)]
-        command: DashboardCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum EventsCommand {
-    /// Most recent events first.
-    List {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Ingest event JSON (one object, an array, or {"events": [...]}).
-    Ingest { file: PathBuf },
-    /// Export the database as JSON.
-    Export {
-        #[arg(long, value_name = "PATH")]
-        output: PathBuf,
-    },
-    /// Apply the retention window.
-    Prune {
-        #[arg(long, default_value_t = 30)]
-        days: u32,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum RulesCommand {
-    /// List installed rules.
-    List,
-    /// Evaluate one event JSON file against the rule set.
-    Test { event: PathBuf },
-    /// Report contradictory rules at equal priority.
-    Conflicts,
-    /// Install or replace rules from a JSON document.
-    Install { file: PathBuf },
-    /// Enable a rule.
-    Enable { id: String },
-    /// Disable a rule.
-    Disable { id: String },
-}
-
-#[derive(Debug, Subcommand)]
-enum PolicyCommand {
-    /// Show the active policy.
-    Show,
-}
-
-#[derive(Debug, Subcommand)]
-enum QuarantineCommand {
-    /// List quarantined files.
-    List {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Copy a file into the quarantine store (never deletes unless asked).
-    Add {
-        path: PathBuf,
-        /// Delete the original after the copy has been hash-verified.
-        #[arg(long)]
-        remove_original: bool,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Restore a quarantined file (verifies its hash first).
-    Restore {
-        id: String,
-        /// Restore somewhere else instead of the original path.
-        #[arg(long)]
-        target: Option<PathBuf>,
-    },
-    /// Discard the stored copy of a quarantined file.
-    Delete { id: String },
-}
-
-#[derive(Debug, Subcommand)]
-enum AgentCommand {
-    /// Watch files and the process table, evaluating every observation.
-    Run {
-        /// Directory to watch (repeatable). Defaults to Desktop/Documents/Downloads.
-        #[arg(long = "watch", value_name = "PATH")]
-        watch: Vec<PathBuf>,
-        #[arg(long, default_value_t = 2000)]
-        process_poll_ms: u64,
-        /// Stop after N seconds (0 = run until interrupted).
-        #[arg(long, default_value_t = 0)]
-        duration: u64,
-        /// Stop after N processed events (0 = unlimited).
-        #[arg(long, default_value_t = 0)]
-        max_events: usize,
-        /// Do not poll the process table.
-        #[arg(long, default_value_t = false)]
-        no_processes: bool,
-    },
-    /// Install, remove or inspect the macOS LaunchAgent (user scope).
-    Service {
-        #[command(subcommand)]
-        command: AgentServiceCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum AgentServiceCommand {
-    /// Write ~/Library/LaunchAgents/com.seruritai.agent.plist (does not load it).
-    Install {
-        /// Directory to watch (repeatable). Empty uses the default user folders.
-        #[arg(long = "watch", value_name = "PATH")]
-        watch: Vec<PathBuf>,
-    },
-    /// Remove the LaunchAgent plist.
-    Uninstall,
-    /// Show whether the LaunchAgent is installed.
-    Status,
-}
-
-#[derive(Debug, Subcommand)]
-enum ModelCommand {
-    /// Show the local model bundle and the AI gate state.
-    Status,
-    /// Score one HTTP event JSON file with the bundled model.
-    Score { event: PathBuf },
-    /// Replay the recorded sklearn reference rows against the Rust model.
-    Verify,
-}
-
-#[derive(Debug, Subcommand)]
-enum LicenseCommand {
-    /// Show licence/tier state.
-    Status,
-    /// Verify a signed licence file and store it.
-    Activate { file: PathBuf },
-    /// Remove the stored licence (back to the Free tier).
-    Deactivate,
-    /// Issue a licence with the development key (testing only).
-    Issue {
-        #[arg(long)]
-        user: String,
-        /// Validity in days; 0 means no expiry.
-        #[arg(long, default_value_t = 30)]
-        days: i64,
-        /// Bind the licence to this device id.
-        #[arg(long)]
-        device: Option<String>,
-        #[arg(long, value_name = "PATH")]
-        out: PathBuf,
-        /// Required acknowledgement that the development key is being used.
-        #[arg(long = "dev-key", default_value_t = false)]
-        dev_key: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum ProxyCommand {
-    /// Run the gateway: forward proxy (client-configured) or reverse proxy.
-    Run {
-        #[arg(long, default_value = "127.0.0.1:8787")]
-        listen: std::net::SocketAddr,
-        /// forward: destinations come from the request; reverse: one upstream.
-        #[arg(long, default_value = "forward")]
-        mode: String,
-        /// Upstream for reverse mode.
-        #[arg(long)]
-        upstream: Option<std::net::SocketAddr>,
-        /// Record decisions without blocking (blocks become holds).
-        #[arg(long, default_value_t = false)]
-        observe: bool,
-        /// Hosts whose HTTPS is decrypted for inspection (repeatable).
-        #[arg(long = "mitm-host")]
-        mitm_hosts: Vec<String>,
-        /// Directory holding the inspection CA (defaults to the data dir).
-        #[arg(long)]
-        ca_dir: Option<PathBuf>,
-        /// Development only: grant a tier without a licence. The bundled A–E
-        /// models need the premium AI gate, so evaluations pass "premium".
-        #[arg(long, value_name = "free|premium")]
-        dev_tier: Option<String>,
-        /// Stop after N seconds (0 = run until interrupted).
-        #[arg(long, default_value_t = 0)]
-        duration: u64,
-    },
-    /// Show the inspection CA certificate path (never installed automatically).
-    Ca {
-        #[arg(long)]
-        ca_dir: Option<PathBuf>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum TransactionsCommand {
-    /// Recent transactions with both directions' decisions.
-    List {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        status: Option<String>,
-        #[arg(long)]
-        decision: Option<String>,
-    },
-    /// One transaction: messages, bodies and every model's contribution.
-    Show { id: String },
-}
-
-#[derive(Debug, Subcommand)]
-enum NexusCommand {
-    /// Which models load, their applicability and their limits.
-    Status {
-        #[arg(long)]
-        bundle: Option<PathBuf>,
-    },
-    /// Verify hashes and run every executable model once, reporting latency.
-    Verify {
-        #[arg(long)]
-        bundle: Option<PathBuf>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum NetCommand {
-    /// Run the local DNS forwarder with policy checks.
-    Dns {
-        #[arg(long, default_value = "127.0.0.1:5353")]
-        listen: std::net::SocketAddr,
-        #[arg(long, default_value = "1.1.1.1:53")]
-        upstream: std::net::SocketAddr,
-        #[arg(long, default_value_t = 0)]
-        duration: u64,
-    },
-    /// Sample established TCP connections.
-    Connections {
-        #[arg(long, default_value_t = 40)]
-        limit: usize,
-        /// Evaluate each connection through the engine.
-        #[arg(long, default_value_t = false)]
-        scan: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum UpdateCommand {
-    /// Verify a signed update manifest.
-    Check { manifest: PathBuf },
-    /// Verify a staged artefact and swap it in.
-    Apply {
-        manifest: PathBuf,
-        #[arg(long, value_name = "PATH")]
-        artifact: PathBuf,
-        #[arg(long, default_value = "aarch64-apple-darwin")]
-        target: String,
-        #[arg(long, value_name = "PATH")]
-        current: PathBuf,
-    },
-    /// Restore the previous binary.
-    Rollback {
-        #[arg(long, value_name = "PATH")]
-        current: PathBuf,
-    },
-    /// Produce a manifest with the development key (testing only).
-    SignDev {
-        artifact: PathBuf,
-        #[arg(long)]
-        version: String,
-        #[arg(long, default_value = "aarch64-apple-darwin")]
-        target: String,
-        #[arg(long, value_name = "PATH")]
-        out: PathBuf,
-        #[arg(long = "dev-key", default_value_t = false)]
-        dev_key: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum DashboardCommand {
-    /// Serve the read-only dashboard on loopback.
-    Run {
-        #[arg(long, default_value = "127.0.0.1:8788")]
-        listen: std::net::SocketAddr,
-        #[arg(long, default_value_t = 0)]
-        duration: u64,
-    },
-}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -424,6 +45,12 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
     let json = cli.json;
     let db = cli.db.clone();
     let command = cli.command;
+    if cli.no_ai {
+        std::env::set_var(NO_AI_ENV, "1");
+    }
+    if cli.ai_only {
+        std::env::set_var(AI_ONLY_ENV, "1");
+    }
     if let Some(models) = cli.models.clone() {
         std::env::set_var(securitai_ai::MODELS_ENV, models);
     }
@@ -465,13 +92,15 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                 );
                 println!(
                     "confidence  allow>={:.2}  block>={:.2}",
-                    policy.thresholds.min_confidence_allow,
-                    policy.thresholds.min_confidence_block
+                    policy.thresholds.min_confidence_allow, policy.thresholds.min_confidence_block
                 );
                 println!("tier        {}", engine.entitlement().tier());
                 println!(
                     "advanced    {}",
-                    match (&policy.advanced, engine.entitlement().allows_advanced_policy()) {
+                    match (
+                        &policy.advanced,
+                        engine.entitlement().allows_advanced_policy()
+                    ) {
                         (None, _) => "not configured".to_string(),
                         (Some(_), true) => "configured and applied".to_string(),
                         (Some(_), false) => "configured but ignored (Premium only)".to_string(),
@@ -526,10 +155,7 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                     diagnostics.platform.arch,
                     diagnostics.platform.engine_version
                 );
-                println!(
-                    "redacted keys    {}",
-                    diagnostics.redaction_keys.join(", ")
-                );
+                println!("redacted keys    {}", diagnostics.redaction_keys.join(", "));
                 println!("\nnot implemented in this phase:");
                 for item in &diagnostics.unavailable_capabilities {
                     println!("  - {item}");
@@ -556,7 +182,7 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
 }
 
 fn open_engine(db: Option<&Path>) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
-    open_engine_with(db, None)
+    open_engine_with(db, None, false)
 }
 
 /// Opens the engine, optionally with an explicitly granted tier. The override
@@ -565,8 +191,10 @@ fn open_engine(db: Option<&Path>) -> Result<SecurityEngine, Box<dyn std::error::
 fn open_engine_with(
     db: Option<&Path>,
     entitlement: Option<Arc<dyn securitai_policy::Entitlement>>,
+    adaptive_hold: bool,
 ) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
     let mut config = EngineConfig::resolve_default();
+    config.adaptive_hold = adaptive_hold;
     if let Some(path) = db {
         config.database_path = path.to_path_buf();
         if let Some(parent) = path.parent() {
@@ -666,7 +294,10 @@ async fn handle_events(
                 Some(&format!("days={days}; removed={removed}")),
             )?;
             if json {
-                println!("{}", serde_json::json!({ "removed": removed, "days": days }));
+                println!(
+                    "{}",
+                    serde_json::json!({ "removed": removed, "days": days })
+                );
             } else {
                 println!("removed {removed} event(s) older than {days} day(s)");
             }
@@ -719,7 +350,10 @@ fn handle_rules(
                 for conflict in &conflicts {
                     println!(
                         "{} <-> {}: {} ({})",
-                        conflict.left_rule, conflict.right_rule, conflict.reason, "shared event types"
+                        conflict.left_rule,
+                        conflict.right_rule,
+                        conflict.reason,
+                        "shared event types"
                     );
                 }
             }
@@ -808,18 +442,16 @@ fn handle_quarantine(
             reason,
         } => {
             let item = store.quarantine(&path, reason.clone(), remove_original)?;
-            engine
-                .storage()
-                .insert_quarantine(&QuarantinedFileRecord {
-                    quarantine_id: item.quarantine_id.clone(),
-                    original_path: item.original_path.clone(),
-                    stored_path: item.stored_path.clone(),
-                    sha256: item.sha256.clone(),
-                    size_bytes: item.size_bytes,
-                    reason: item.reason.clone(),
-                    quarantined_at: item.quarantined_at,
-                    restored_at: None,
-                })?;
+            engine.storage().insert_quarantine(&QuarantinedFileRecord {
+                quarantine_id: item.quarantine_id.clone(),
+                original_path: item.original_path.clone(),
+                stored_path: item.stored_path.clone(),
+                sha256: item.sha256.clone(),
+                size_bytes: item.size_bytes,
+                reason: item.reason.clone(),
+                quarantined_at: item.quarantined_at,
+                restored_at: None,
+            })?;
             engine.storage().append_audit(
                 "cli",
                 "quarantine.add",
@@ -934,7 +566,7 @@ async fn handle_agent(
             let engine = Arc::new(open_engine(db)?);
             let capabilities = platform_capabilities();
             if !json {
-                println!("seruritai agent — observe mode (no OS enforcement)");
+                println!("securitai agent — observe mode (no OS enforcement)");
                 println!("database    {}", engine.config().database_path.display());
                 println!(
                     "quarantine  {}",
@@ -942,9 +574,24 @@ async fn handle_agent(
                 );
                 println!(
                     "blocking    unavailable: {}",
-                    capabilities.notes.first().map(String::as_str).unwrap_or("n/a")
+                    capabilities
+                        .notes
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("n/a")
                 );
-                println!("watching    {}", if watch.is_empty() { "default user folders".to_string() } else { watch.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ") });
+                println!(
+                    "watching    {}",
+                    if watch.is_empty() {
+                        "default user folders".to_string()
+                    } else {
+                        watch
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                );
                 println!("policy      decisions are recorded, not enforced\n");
             }
 
@@ -1183,23 +830,36 @@ fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::er
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
-                println!("model            {} ({})", summary.model_version, summary.path);
-                println!("trained at       {}", summary.trained_at.as_deref().unwrap_or("unknown"));
+                println!(
+                    "model            {} ({})",
+                    summary.model_version, summary.path
+                );
+                println!(
+                    "trained at       {}",
+                    summary.trained_at.as_deref().unwrap_or("unknown")
+                );
                 println!(
                     "sklearn          {}",
                     summary.sklearn_version.as_deref().unwrap_or("unknown")
                 );
-                println!("features         {} ({} tf-idf terms, {} classes)", summary.features, summary.text_terms, summary.classes);
+                println!(
+                    "features         {} ({} tf-idf terms, {} classes)",
+                    summary.features, summary.text_terms, summary.classes
+                );
                 println!("reliability      {:.2}", summary.reliability);
-                println!("analyser         {} (HTTP request events only)", securitai_ai::ANALYZER_ID);
+                println!(
+                    "analyser         {} (HTTP request events only)",
+                    securitai_ai::ANALYZER_ID
+                );
                 println!();
                 for (name, status) in &summary.artifacts {
                     println!("  {name:<20} {status}");
                 }
                 println!();
-                println!("gate             the engine loads this bundle only when a licence allows AI");
+                println!(                    "gate             a Premium engine loads this bundle automatically; --no-ai opts out"
+                );
                 println!(
-                    "                 analysis; pass --models or set {} to enable it",
+                    "                 set {} or pass --models to override the location",
                     securitai_ai::MODELS_ENV
                 );
             }
@@ -1208,8 +868,9 @@ fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::er
         ModelCommand::Score { event } => {
             let analyzer = securitai_ai::StaticModelAnalyzer::from_bundle(bundle);
             let raw = std::fs::read_to_string(&event)?;
-            let parsed: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|error| boxed_error(format!("invalid JSON in {}: {error}", event.display())))?;
+            let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+                boxed_error(format!("invalid JSON in {}: {error}", event.display()))
+            })?;
             let value = parsed.get("event").cloned().unwrap_or(parsed);
             let event: SecurityEvent = serde_json::from_value(value)
                 .map_err(|error| boxed_error(format!("not a security event: {error}")))?;
@@ -1237,7 +898,10 @@ fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::er
                 );
                 println!("event type       {:?}", event.event_type);
                 println!("predicted        {}", score.label);
-                println!("risk score       {:.1}  (100 x (1 - P(normal)))", score.risk_score);
+                println!(
+                    "risk score       {:.1}  (100 x (1 - P(normal)))",
+                    score.risk_score
+                );
                 println!("confidence       {:.3}", score.confidence);
                 println!("normal prob      {:.4}", score.normal_probability);
                 let mut ranked = score.probabilities.clone();
@@ -1270,11 +934,30 @@ fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::er
                 );
             } else {
                 println!("reference rows   {}", report.rows);
-                println!("predictions      {}/{} match sklearn", report.predicted_matches, report.rows);
-                println!("probabilities    max deviation {:.3e} (limit 1e-6)", report.max_probability_deviation);
-                println!("feature vector   {}", if report.preprocessed_matches { "identical indices" } else { "indices differ" });
-                println!("                 max deviation {:.3e} (limit 1e-9)", report.max_preprocessed_deviation);
-                println!("result           {}", if pass { "PARITY OK" } else { "PARITY FAILED" });
+                println!(
+                    "predictions      {}/{} match sklearn",
+                    report.predicted_matches, report.rows
+                );
+                println!(
+                    "probabilities    max deviation {:.3e} (limit 1e-6)",
+                    report.max_probability_deviation
+                );
+                println!(
+                    "feature vector   {}",
+                    if report.preprocessed_matches {
+                        "identical indices"
+                    } else {
+                        "indices differ"
+                    }
+                );
+                println!(
+                    "                 max deviation {:.3e} (limit 1e-9)",
+                    report.max_preprocessed_deviation
+                );
+                println!(
+                    "result           {}",
+                    if pass { "PARITY OK" } else { "PARITY FAILED" }
+                );
             }
             Ok(if pass { EXIT_OK } else { EXIT_ERROR })
         }
@@ -1323,7 +1006,7 @@ fn handle_license(
                     }
                 );
                 println!(
-                    "note             the Free tier is fully functional; AI analysis needs a Premium licence and a configured model bundle"
+                    "note             the Free tier is fully functional; Premium loads local AI automatically, and --no-ai opts out"
                 );
             }
             Ok(EXIT_OK)
@@ -1336,27 +1019,25 @@ fn handle_license(
                 &securitai_licensing::active_public_key_hex(),
             )?;
             let engine = open_engine(db)?;
-            engine
-                .storage()
-                .save_license_cache(&LicenseCacheEntry {
-                    license_id: payload.license_id.clone(),
-                    user_id: Some(payload.user_id.clone()),
-                    tier: payload.tier.as_str().to_string(),
-                    status: "active".to_string(),
-                    issued_at: payload.issued_at,
-                    expires_at: payload.expires_at,
-                    offline_grace_ends_at: if payload.expires_at == i64::MAX {
-                        None
-                    } else {
-                        Some(
-                            payload
-                                .expires_at
-                                .saturating_add(securitai_licensing::DEFAULT_OFFLINE_GRACE_MS),
-                        )
-                    },
-                    payload_json: Some(serde_json::to_string(&payload)?),
-                    signature: Some(signed.signature.clone()),
-                })?;
+            engine.storage().save_license_cache(&LicenseCacheEntry {
+                license_id: payload.license_id.clone(),
+                user_id: Some(payload.user_id.clone()),
+                tier: payload.tier.as_str().to_string(),
+                status: "active".to_string(),
+                issued_at: payload.issued_at,
+                expires_at: payload.expires_at,
+                offline_grace_ends_at: if payload.expires_at == i64::MAX {
+                    None
+                } else {
+                    Some(
+                        payload
+                            .expires_at
+                            .saturating_add(securitai_licensing::DEFAULT_OFFLINE_GRACE_MS),
+                    )
+                },
+                payload_json: Some(serde_json::to_string(&payload)?),
+                signature: Some(signed.signature.clone()),
+            })?;
             engine.storage().append_audit(
                 "cli",
                 "license.activate",
@@ -1437,7 +1118,10 @@ fn handle_license(
                     serde_json::json!({ "license_id": license_id, "path": out.display().to_string() })
                 );
             } else {
-                println!("wrote development licence {license_id} to {}", out.display());
+                println!(
+                    "wrote development licence {license_id} to {}",
+                    out.display()
+                );
                 println!(
                     "public key       {}",
                     securitai_licensing::active_public_key_hex()
@@ -1460,6 +1144,7 @@ async fn handle_proxy(
             mode,
             upstream,
             observe,
+            adaptive_hold,
             mitm_hosts,
             ca_dir,
             dev_tier,
@@ -1486,25 +1171,36 @@ async fn handle_proxy(
                 match dev_tier.as_deref() {
                     Some("premium") => {
                         eprintln!(
-                            "seruritai: development tier override (premium) — no licence was verified"
-                        );
+                        "securitai: development tier override (premium) — no licence was verified"
+                    );
                         Some(Arc::new(securitai_policy::StaticEntitlement::premium()))
                     }
                     Some("free") | None => None,
                     Some(other) => return Err(format!("unknown --dev-tier '{other}'").into()),
                 };
-            let engine = Arc::new(open_engine_with(db, entitlement)?);
-            // Fail closed at start-up: a configured bundle that cannot be
-            // verified must not degrade silently into rules-only inspection.
-            if let Some(bundle) = engine.config().nexus_bundle.as_ref() {
-                if engine.nexus_state().is_none() {
-                    return Err(format!(
-                        "the configured model bundle at {} failed verification or could not be loaded; refusing to start",
-                        bundle.display()
-                    )
-                    .into());
+            let engine = Arc::new(open_engine_with(db, entitlement, adaptive_hold)?);
+            // Fail closed at start-up. A Premium gateway must not silently
+            // degrade to rules-only, and a configured bundle that cannot be
+            // verified must not be ignored. `--no-ai` is the explicit opt-out.
+            if !engine.config().no_ai {
+                if let Some(bundle) = engine.config().nexus_bundle.as_ref() {
+                    if engine.nexus_state().is_none() {
+                        return Err(format!(
+                            "the configured model bundle at {} failed verification or could not be loaded; refusing to start (use --no-ai to run rule-only)",
+                            bundle.display()
+                        )
+                        .into());
+                    }
+                }
+                if engine.entitlement().allows_ai_analysis() && !engine.ai_active() {
+                    return Err(
+                        "Premium AI is enabled but no usable model bundle was found; refusing to start (use --no-ai to run rule-only)"
+                            .into(),
+                    );
                 }
             }
+            let ai_summary = engine.ai_state().summary();
+            let nexus_summary = engine.nexus_state().map(|state| state.summary());
             let proxy = Arc::new(Proxy::new(engine, config));
             let ca = proxy.ca_path();
             let handle = proxy.bind().await?;
@@ -1517,6 +1213,13 @@ async fn handle_proxy(
                 println!(
                     "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
                 );
+                println!("AI analysis  {ai_summary}");
+                if adaptive_hold {
+                    println!("adaptive     on (beta: repeated holds per client escalate to block)");
+                }
+                if let Some(nexus) = nexus_summary {
+                    println!("NEXUS         {nexus}");
+                }
                 match &ca {
                     Some(path) => println!(
                         "HTTPS inspection CA: {} (trust it explicitly; it is never installed for you)",
@@ -1618,8 +1321,14 @@ fn handle_transactions(
                         "{:<36}  {:<19}  {:<7}  {:<7}  {:>6.1}  {:<6}  {}:{}",
                         row.transaction_id,
                         started,
-                        row.request_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
-                        row.response_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                        row.request_decision
+                            .as_ref()
+                            .map(|decision| decision.as_str())
+                            .unwrap_or("-"),
+                        row.response_decision
+                            .as_ref()
+                            .map(|decision| decision.as_str())
+                            .unwrap_or("-"),
                         row.request_risk.unwrap_or(0.0),
                         row.status,
                         row.host,
@@ -1644,8 +1353,8 @@ fn handle_transactions(
                         .ok()
                         .flatten()
                         .map(|body| {
-                            let preview = String::from_utf8_lossy(&body[..body.len().min(2048)])
-                                .into_owned();
+                            let preview =
+                                String::from_utf8_lossy(&body[..body.len().min(2048)]).into_owned();
                             (direction.to_string(), preview)
                         })
                 })
@@ -1673,12 +1382,20 @@ fn handle_transactions(
                 );
                 println!(
                     "  request  decision {}  risk {:.1}",
-                    transaction.request_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                    transaction
+                        .request_decision
+                        .as_ref()
+                        .map(|decision| decision.as_str())
+                        .unwrap_or("-"),
                     transaction.request_risk.unwrap_or(0.0)
                 );
                 println!(
                     "  response decision {}  risk {:.1}",
-                    transaction.response_decision.as_ref().map(|decision| decision.as_str()).unwrap_or("-"),
+                    transaction
+                        .response_decision
+                        .as_ref()
+                        .map(|decision| decision.as_str())
+                        .unwrap_or("-"),
                     transaction.response_risk.unwrap_or(0.0)
                 );
                 for message in &messages {
@@ -1834,11 +1551,11 @@ fn neutral_feeds(model_id: &str) -> Option<securitai_nexus::Feeds> {
         'E' => {
             let width = if model_id.ends_with("hdfs") { 5 } else { 17 };
             Some(securitai_nexus::Feeds::Graph {
-            x_width: width,
-            x: vec![0.0; width * 2],
-            src: vec![0, 0],
-            dst: vec![0, 1],
-            weight: vec![1.0, 1.0],
+                x_width: width,
+                x: vec![0.0; width * 2],
+                src: vec![0, 0],
+                dst: vec![0, 1],
+                weight: vec![1.0, 1.0],
             })
         }
         _ => None,
@@ -1887,10 +1604,7 @@ async fn handle_net(
             let engine = Arc::new(open_engine(db)?);
             let handle = DnsProxy::spawn(engine, DnsProxyConfig::new(listen, upstream)).await?;
             if !json {
-                println!(
-                    "dns proxy listening on {} -> {upstream}",
-                    handle.local_addr
-                );
+                println!("dns proxy listening on {} -> {upstream}", handle.local_addr);
                 println!("only clients configured to use this resolver are protected");
             }
             if duration == 0 {
@@ -1911,7 +1625,8 @@ async fn handle_net(
             Ok(EXIT_OK)
         }
         NetCommand::Connections { limit, scan } => {
-            let connections = collect_connections().map_err(|error| boxed_error(error.to_string()))?;
+            let connections =
+                collect_connections().map_err(|error| boxed_error(error.to_string()))?;
             let engine = if scan { Some(open_engine(db)?) } else { None };
             let mut rows = Vec::new();
             for connection in connections.iter().take(limit) {
@@ -2034,7 +1749,10 @@ fn handle_update(command: UpdateCommand, json: bool) -> Result<u8, Box<dyn std::
         UpdateCommand::Rollback { current } => {
             let restored = securitai_update::rollback(&current)?;
             if json {
-                println!("{}", serde_json::json!({ "restored": restored.display().to_string() }));
+                println!(
+                    "{}",
+                    serde_json::json!({ "restored": restored.display().to_string() })
+                );
             } else {
                 println!("restored previous binary at {}", restored.display());
             }
@@ -2067,7 +1785,7 @@ fn handle_update(command: UpdateCommand, json: bool) -> Result<u8, Box<dyn std::
                     file_name: artifact
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "seruritai".to_string()),
+                        .unwrap_or_else(|| "securitai".to_string()),
                     size_bytes,
                 }],
             };
@@ -2096,10 +1814,7 @@ async fn handle_dashboard(
         DashboardCommand::Run { listen, duration } => {
             let engine = Arc::new(open_engine(db)?);
             let token = load_or_create_token(&engine.config().data_dir)?;
-            let dashboard = Arc::new(Dashboard::new(
-                engine,
-                DashboardConfig::new(listen, token),
-            ));
+            let dashboard = Arc::new(Dashboard::new(engine, DashboardConfig::new(listen, token)));
             let handle = dashboard.bind().await?;
             if json {
                 println!(
@@ -2110,10 +1825,12 @@ async fn handle_dashboard(
                     })
                 );
             } else {
-                println!("dashboard (read-only, loopback only)");
+                println!("dashboard (loopback only: read views plus the CLI control plane)");
                 println!("open {}", handle.url());
                 println!("the token is in the URL fragment; it is not sent to the server");
-                println!("no endpoint changes state, so there is no CSRF surface");
+                println!(
+                    "actions need the X-Securitai-Csrf header and are recorded in the audit chain"
+                );
             }
             if duration == 0 {
                 std::future::pending::<()>().await;
@@ -2193,7 +1910,7 @@ fn print_status(status: &StatusSnapshot, json: bool) -> Result<(), Box<dyn std::
         println!("{}", serde_json::to_string_pretty(status)?);
         return Ok(());
     }
-    println!("Seruritai Security {}", status.version);
+    println!("securitai {}", status.version);
     println!(
         "{:<20}{} ({})",
         "mode", status.enforcement, status.enforcement_note
@@ -2243,10 +1960,7 @@ fn print_status(status: &StatusSnapshot, json: bool) -> Result<(), Box<dyn std::
         time::format_duration_millis(status.uptime_ms)
     );
     if let Some(device) = &status.device {
-        println!(
-            "{:<20}{} ({})",
-            "device", device.device_id, device.hostname
-        );
+        println!("{:<20}{} ({})", "device", device.device_id, device.hostname);
     }
     println!(
         "\nsession decisions: {} evaluated, {} block, {} hold, {} allow",
@@ -2269,7 +1983,11 @@ fn print_evaluation(
         println!("{}", serde_json::to_string_pretty(result)?);
         return Ok(());
     }
-    println!("event        {} ({})", result.event.summary(), result.event.event_id);
+    println!(
+        "event        {} ({})",
+        result.event.summary(),
+        result.event.event_id
+    );
     if let Some(path) = result.event.feature_str("path") {
         println!("{:<12}{}", "path", path);
     }
@@ -2288,7 +2006,11 @@ fn print_evaluation(
     if result.outcome.matched_rule_ids.is_empty() {
         println!("{:<12}{}", "matched", "none");
     } else {
-        println!("{:<12}{}", "matched", result.outcome.matched_rule_ids.join(", "));
+        println!(
+            "{:<12}{}",
+            "matched",
+            result.outcome.matched_rule_ids.join(", ")
+        );
     }
     println!("{:<12}{}", "reason", result.outcome.reason);
     if result.outcome.analysis_failure {

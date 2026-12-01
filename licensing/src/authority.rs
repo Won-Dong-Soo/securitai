@@ -11,7 +11,7 @@ pub const LICENSE_VERSION: u32 = 1;
 ///
 /// It exists so the CLI can issue test licences and so the round-trip can be
 /// covered by tests. Production builds must set `SECURITAI_LICENSE_PUBKEY`.
-const DEVELOPMENT_SEED: [u8; 32] = *b"Seruritai-license-dev-key-000000";
+const DEVELOPMENT_SEED: [u8; 32] = *b"Securitai-license-dev-key-000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,7 +67,7 @@ impl LicensePayload {
             issued_at: securitai_core::time::now_millis(),
             expires_at: i64::MAX,
             features: Vec::new(),
-            issuer: "seruritai".to_string(),
+            issuer: "securitai".to_string(),
             version: LICENSE_VERSION,
         }
     }
@@ -176,8 +176,7 @@ pub fn verify(
     let verifying_key = VerifyingKey::from_bytes(&to_array32(&key_bytes))
         .map_err(|error| LicenseError::BadPublicKey(error.to_string()))?;
 
-    let signature_bytes =
-        from_hex(&signed.signature).ok_or(LicenseError::BadSignatureEncoding)?;
+    let signature_bytes = from_hex(&signed.signature).ok_or(LicenseError::BadSignatureEncoding)?;
     if signature_bytes.len() != 64 {
         return Err(LicenseError::BadSignatureEncoding);
     }

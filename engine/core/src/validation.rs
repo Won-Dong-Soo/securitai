@@ -327,7 +327,10 @@ fn measure_value(
         }
         Value::Array(items) => {
             if items.len() > 256 {
-                issues.push(ValidationIssue::new(field, "arrays are limited to 256 items"));
+                issues.push(ValidationIssue::new(
+                    field,
+                    "arrays are limited to 256 items",
+                ));
             }
             items
                 .iter()
@@ -337,13 +340,15 @@ fn measure_value(
         }
         Value::Object(map) => {
             if map.len() > 256 {
-                issues.push(ValidationIssue::new(field, "objects are limited to 256 keys"));
+                issues.push(ValidationIssue::new(
+                    field,
+                    "objects are limited to 256 keys",
+                ));
             }
             map.iter()
                 .map(|(key, item)| {
                     let nested_field = format!("{field}.{key}");
-                    key.len()
-                        + measure_value(issues, &nested_field, item, depth + 1)
+                    key.len() + measure_value(issues, &nested_field, item, depth + 1)
                 })
                 .sum::<usize>()
                 + 2
@@ -351,12 +356,7 @@ fn measure_value(
     }
 }
 
-fn validate_text(
-    issues: &mut Vec<ValidationIssue>,
-    field: &str,
-    value: &str,
-    max_len: usize,
-) {
+fn validate_text(issues: &mut Vec<ValidationIssue>, field: &str, value: &str, max_len: usize) {
     if value.is_empty() {
         issues.push(ValidationIssue::new(field, "must not be empty"));
         return;
@@ -381,7 +381,10 @@ fn require_feature_text(
     let field = format!("features.{key}");
     match event.feature_str(key) {
         Some(value) => validate_text(issues, &field, value, max_len),
-        None => issues.push(ValidationIssue::new(field, "is required for this event type")),
+        None => issues.push(ValidationIssue::new(
+            field,
+            "is required for this event type",
+        )),
     }
 }
 

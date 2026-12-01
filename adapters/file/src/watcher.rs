@@ -104,7 +104,7 @@ mod tests {
 
     fn workspace(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "seruritai-watch-{label}-{}-{}",
+            "securitai-watch-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

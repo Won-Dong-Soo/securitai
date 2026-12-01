@@ -1,18 +1,17 @@
 //! The wired engine.
 
+use crate::adaptive::AdaptiveHoldTracker;
 use crate::status::{Diagnostics, PlatformInfo, StatusSnapshot};
 use crate::EngineError;
+use securitai_ai::{SemanticHttpAnalyzer, StaticModelAnalyzer};
 use securitai_context::{BehaviorAnalyzer, BehaviorConfig, ContextConfig, ContextStore};
 use securitai_core::{
-    validate_event, EngineConfig, EnforcementMode, EventSource, EventType, SecurityEvent, Severity,
+    validate_event, EnforcementMode, EngineConfig, EventSource, EventType, SecurityEvent, Severity,
 };
+use securitai_event::{EventEngine, EventMetricsSnapshot, IngestOutcome, ProcessSummary};
 use securitai_licensing::LicenseState;
-use securitai_event::{
-    EventEngine, EventMetricsSnapshot, IngestOutcome, ProcessSummary,
-};
-use securitai_policy::{Entitlement, Policy, PolicyDecision, PolicyEngine, PolicyOutcome};
-use securitai_ai::StaticModelAnalyzer;
 use securitai_nexus::{analyzers_for, Runner};
+use securitai_policy::{Entitlement, Policy, PolicyDecision, PolicyEngine, PolicyOutcome};
 use securitai_risk::{RiskAnalyzer, RiskAssessment, RiskEngine, RuleAnalyzer};
 use securitai_rules::{Rule, RuleEvaluation, RuleSet};
 use securitai_storage::{DetectionRecord, Storage};
@@ -26,6 +25,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Policy id of the always-present Free default policy.
 pub const DEFAULT_POLICY_ID: &str = "free-default";
+
+/// In AI-only mode a model assessment is actionable above this score. The
+/// context-capped F model tops out below the normal 80-point hold boundary,
+/// so keeping the default threshold would turn every AI-only block into a
+/// hold. The score is still the model's calibrated risk; only the decision
+/// boundary moves.
+const AI_ONLY_HOLD_MAX: f32 = 45.0;
 
 /// Result of evaluating one event end to end.
 #[derive(Debug, Clone, Serialize)]
@@ -120,12 +126,16 @@ pub struct SecurityEngine {
     entitlement: Arc<dyn Entitlement>,
     license_state: LicenseState,
     ai: AiState,
-    /// The A–E bundle, when one is configured and executable.
+    /// The embedded semantic HTTP model is the primary AI signal when loaded.
+    semantic_active: bool,
+    /// The A–F bundle, when one is configured and executable.
     nexus: Option<NexusState>,
     /// Bounded behaviour context used for incident grouping (Phase 5).
     context: Mutex<ContextStore>,
     /// Repeated-abnormality detector (Phase 5).
     behavior: Mutex<BehaviorAnalyzer>,
+    /// Optional beta: time-decayed per-client hold escalation.
+    adaptive: Mutex<AdaptiveHoldTracker>,
     started_at: i64,
     counters: Mutex<Counters>,
 }
@@ -183,6 +193,7 @@ impl SecurityEngine {
         config: EngineConfig,
         entitlement: Option<Arc<dyn Entitlement>>,
     ) -> Result<Self, EngineError> {
+        let mut config = config;
         if config.enforcement != EnforcementMode::Observe {
             return Err(EngineError::EnforcementUnavailable(
                 config.enforcement.as_str().to_string(),
@@ -191,7 +202,8 @@ impl SecurityEngine {
 
         let storage = Arc::new(Storage::open(&config.database_path)?);
 
-        if storage.list_rules()?.is_empty() {
+        let stored_rules = storage.list_rules()?;
+        if stored_rules.is_empty() {
             let defaults = securitai_rules::default_rules()?;
             for rule in &defaults {
                 storage.upsert_rule(rule)?;
@@ -203,6 +215,39 @@ impl SecurityEngine {
                 "success",
                 Some(&format!("{} built-in rules installed", defaults.len())),
             )?;
+        } else {
+            // Rule packs evolve independently of the database. A newer built-in
+            // rule must reach existing installations without overwriting an
+            // operator's enable/disable choice.
+            let mut upgraded = 0usize;
+            for rule in securitai_rules::default_rules()? {
+                let Some(existing) = stored_rules.iter().find(|stored| stored.id == rule.id) else {
+                    continue;
+                };
+                // Early builds wrote `builtin:seruritai` (the old product
+                // spelling). Treat that provenance as the same built-in pack so
+                // existing databases receive rule updates instead of silently
+                // keeping an outdated SQLi signature.
+                let old_source = existing.metadata.source.as_str();
+                let builtin =
+                    old_source == rule.metadata.source || old_source == "builtin:seruritai";
+                if !builtin || existing.version >= rule.version {
+                    continue;
+                }
+                let mut updated = rule;
+                updated.enabled = existing.enabled;
+                storage.upsert_rule(&updated)?;
+                upgraded += 1;
+            }
+            if upgraded > 0 {
+                storage.append_audit(
+                    "engine",
+                    "rules.upgrade",
+                    None,
+                    "success",
+                    Some(&format!("{upgraded} built-in rules upgraded")),
+                )?;
+            }
         }
 
         let rules = RuleSet::new(storage.list_rules()?)?;
@@ -236,7 +281,9 @@ impl SecurityEngine {
             None => {
                 let cached = storage.license_cache()?;
                 let licensed = securitai_licensing::entitlement_with_grace(
-                    cached.as_ref().and_then(|entry| entry.payload_json.as_deref()),
+                    cached
+                        .as_ref()
+                        .and_then(|entry| entry.payload_json.as_deref()),
                     cached.as_ref().and_then(|entry| entry.signature.as_deref()),
                     &device_id,
                     securitai_core::time::now_millis(),
@@ -246,79 +293,123 @@ impl SecurityEngine {
                 (Arc::new(licensed) as Arc<dyn Entitlement>, state)
             }
         };
-        // Local AI analysis is opt-in twice over: a bundle must be configured
-        // *and* the licence must allow it. Otherwise the rule engine runs alone.
-        let mut analyzers: Vec<Box<dyn RiskAnalyzer>> = vec![Box::new(RuleAnalyzer::new())];
-        let ai = match config.models_dir.clone() {
-            None => AiState::Disabled {
-                reason: format!(
-                    "no model bundle configured; set {} to a directory produced by scripts/export_models.py",
-                    securitai_ai::MODELS_ENV
-                ),
-            },
-            Some(dir) if !entitlement.allows_ai_analysis() => AiState::Locked {
-                model_path: dir.display().to_string(),
-                reason: "AI analysis requires a licence that allows it".to_string(),
-            },
-            Some(dir) => match StaticModelAnalyzer::load(&dir) {
-                Ok(analyzer) => {
-                    let summary = analyzer.summary();
-                    analyzers.push(Box::new(analyzer.clone()));
-                    AiState::Active {
-                        analyzer: securitai_ai::ANALYZER_ID.to_string(),
-                        model_version: summary.model_version,
-                        model_path: summary.path,
-                        reliability: summary.reliability,
-                    }
-                }
-                Err(error) => AiState::Failed {
-                    model_path: dir.display().to_string(),
-                    reason: error.to_string(),
-                },
-            },
+        // AI is a Premium capability and is on by default for Premium. The
+        // only way to run rule-only is an explicit opt-out (`--no-ai`, mapped
+        // to `EngineConfig.no_ai`). Explicit bundle paths still win; when
+        // neither path is supplied, use the conventional local bundles.
+        if !config.no_ai
+            && entitlement.allows_ai_analysis()
+            && config.models_dir.is_none()
+            && config.nexus_bundle.is_none()
+        {
+            if let Some(dir) = securitai_nexus::default_bundle_dir() {
+                config.nexus_bundle = Some(dir);
+            }
+            let default_ai = securitai_ai::default_bundle_dir();
+            if default_ai.is_dir() {
+                config.models_dir = Some(default_ai);
+            }
+        }
+        // AI-only intentionally has no rule analyser. AI-centred hybrid mode
+        // keeps the deterministic rule analyser as a secondary guardrail.
+        let mut analyzers: Vec<Box<dyn RiskAnalyzer>> = if config.ai_only {
+            Vec::new()
+        } else {
+            vec![Box::new(RuleAnalyzer::new())]
         };
-        // The five NEXUS models (seven graphs) are a separate bundle with its
-        // own licence gate. They are loaded in addition to the HTTP classifier,
-        // never instead of it.
-        let mut nexus = None;
-        if let Some(dir) = config.nexus_bundle.clone() {
-            if !entitlement.allows_ai_analysis() {
-                storage.append_audit(
-                    "engine",
-                    "engine.nexus",
-                    None,
-                    "skipped",
-                    Some("NEXUS bundle configured but the licence forbids AI analysis"),
-                )?;
-            } else {
-                match Runner::load(&dir) {
-                    Ok(runner) => {
-                        let runner = Arc::new(runner);
-                        let models = runner.model_ids();
-                        analyzers.extend(analyzers_for(runner.clone()));
-                        let state = NexusState {
-                            bundle: dir.display().to_string(),
-                            executable: models.len() - runner.unavailable().len(),
-                            unavailable: runner.unavailable().len(),
-                            models,
-                        };
-                        storage.append_audit(
-                            "engine",
-                            "engine.nexus",
-                            None,
-                            "success",
-                            Some(&state.summary()),
-                        )?;
-                        nexus = Some(state);
+        let ai = if config.no_ai {
+            AiState::Disabled {
+                reason: "disabled by the operator (--no-ai / SECURITAI_NO_AI)".to_string(),
+            }
+        } else {
+            match config.models_dir.clone() {
+                None => AiState::Disabled {
+                    reason: format!(
+                        "no model bundle found; Premium normally loads one automatically from {} or the default location",
+                        securitai_ai::MODELS_ENV
+                    ),
+                },
+                Some(dir) if !entitlement.allows_ai_analysis() => AiState::Locked {
+                    model_path: dir.display().to_string(),
+                    reason: "AI analysis requires a licence that allows it".to_string(),
+                },
+                Some(dir) => match StaticModelAnalyzer::load(&dir) {
+                    Ok(analyzer) => {
+                        let summary = analyzer.summary();
+                        if !config.ai_only {
+                            analyzers.push(Box::new(analyzer.clone()));
+                        }
+                        AiState::Active {
+                            analyzer: securitai_ai::ANALYZER_ID.to_string(),
+                            model_version: summary.model_version,
+                            model_path: summary.path,
+                            reliability: summary.reliability,
+                        }
                     }
-                    Err(error) => {
-                        storage.append_audit(
-                            "engine",
-                            "engine.nexus",
-                            None,
-                            "failure",
-                            Some(&format!("cannot load {}: {error}", dir.display())),
-                        )?;
+                    Err(error) => AiState::Failed {
+                        model_path: dir.display().to_string(),
+                        reason: error.to_string(),
+                    },
+                },
+            }
+        };
+        // The NEXUS A–F models (eight graphs) are a separate bundle with its
+        // own licence gate. They are loaded in addition to the HTTP classifier,
+        // never instead of it, and the same operator opt-out disables both.
+        let mut nexus = None;
+        if !config.no_ai {
+            if let Some(dir) = config.nexus_bundle.clone() {
+                if !entitlement.allows_ai_analysis() {
+                    storage.append_audit(
+                        "engine",
+                        "engine.nexus",
+                        None,
+                        "skipped",
+                        Some("NEXUS bundle configured but the licence forbids AI analysis"),
+                    )?;
+                } else {
+                    match Runner::load(&dir) {
+                        Ok(runner) => {
+                            let runner = Arc::new(runner);
+                            let models = runner.model_ids();
+                            if !config.ai_only {
+                                // F is the old 16-request CAPEC sequence model.
+                                // It is retained in the bundle/status, but is not
+                                // a decision input anymore: on the demo corpus
+                                // it scored benign repeated searches as malicious
+                                // and missed short boolean payloads. The semantic
+                                // model above is the HTTP decision path; keep the
+                                // other NEXUS evidence for diagnostics.
+                                for analyzer in analyzers_for(runner.clone()) {
+                                    if !analyzer.id().ends_with("F_http_sequence") {
+                                        analyzers.push(analyzer);
+                                    }
+                                }
+                            }
+                            let state = NexusState {
+                                bundle: dir.display().to_string(),
+                                executable: models.len() - runner.unavailable().len(),
+                                unavailable: runner.unavailable().len(),
+                                models,
+                            };
+                            storage.append_audit(
+                                "engine",
+                                "engine.nexus",
+                                None,
+                                "success",
+                                Some(&state.summary()),
+                            )?;
+                            nexus = Some(state);
+                        }
+                        Err(error) => {
+                            storage.append_audit(
+                                "engine",
+                                "engine.nexus",
+                                None,
+                                "failure",
+                                Some(&format!("cannot load {}: {error}", dir.display())),
+                            )?;
+                        }
                     }
                 }
             }
@@ -336,6 +427,67 @@ impl SecurityEngine {
                 },
                 Some(&ai.summary()),
             )?;
+        }
+
+        if config.ai_only && config.no_ai {
+            storage.append_audit(
+                "engine",
+                "engine.ai_only",
+                None,
+                "failure",
+                Some("AI-only and no-AI were requested together"),
+            )?;
+            return Err(EngineError::AiOnlyUnavailable);
+        }
+
+        // The semantic model is the AI-centred HTTP signal. It is embedded so
+        // it is available in the installed application as well as in a source
+        // checkout; no external bundle is needed for this path.
+        let mut semantic_active = false;
+        if !config.no_ai && entitlement.allows_ai_analysis() {
+            match SemanticHttpAnalyzer::from_embedded() {
+                Ok(analyzer) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.semantic",
+                        None,
+                        "success",
+                        Some(&format!(
+                            "{} {} loaded from embedded weights",
+                            analyzer.id(),
+                            analyzer.model_version()
+                        )),
+                    )?;
+                    analyzers.push(Box::new(analyzer));
+                    semantic_active = true;
+                }
+                Err(error) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.semantic",
+                        None,
+                        "failure",
+                        Some(&error.to_string()),
+                    )?;
+                    if config.ai_only {
+                        return Err(EngineError::AiOnlyUnavailable);
+                    }
+                }
+            }
+        }
+
+        // AI-only is not a degraded mode: starting without a model would
+        // silently leave every HTTP transaction to the rule analyzer, which is
+        // the opposite of what the operator asked for.
+        if config.ai_only && (!semantic_active || analyzers.is_empty()) {
+            storage.append_audit(
+                "engine",
+                "engine.ai_only",
+                None,
+                "failure",
+                Some("no semantic AI model is available"),
+            )?;
+            return Err(EngineError::AiOnlyUnavailable);
         }
 
         storage.append_audit(
@@ -356,6 +508,7 @@ impl SecurityEngine {
             config.event_queue_capacity,
             config.dedup_window_secs,
         ));
+        let adaptive_hold = config.adaptive_hold;
 
         Ok(Self {
             config,
@@ -367,9 +520,11 @@ impl SecurityEngine {
             entitlement,
             license_state,
             ai,
+            semantic_active,
             nexus,
             context: Mutex::new(ContextStore::new(ContextConfig::default())),
             behavior: Mutex::new(BehaviorAnalyzer::new(BehaviorConfig::default())),
+            adaptive: Mutex::new(AdaptiveHoldTracker::new(adaptive_hold)),
             started_at: securitai_core::time::now_millis(),
             counters: Mutex::new(Counters::default()),
         })
@@ -397,15 +552,36 @@ impl SecurityEngine {
         &self.ai
     }
 
-    /// The A–E bundle state, when one was configured.
+    /// The A–F bundle state, when one was configured.
     pub fn nexus_state(&self) -> Option<&NexusState> {
         self.nexus.as_ref()
+    }
+
+    /// Whether any local model (static classifier, semantic HTTP model or
+    /// NEXUS) is contributing.
+    pub fn ai_active(&self) -> bool {
+        matches!(self.ai, AiState::Active { .. }) || self.semantic_active || self.nexus.is_some()
+    }
+
+    /// Human-readable model state for status/diagnostics. The static HTTP
+    /// classifier and NEXUS are separate bundles, so report both rather than
+    /// saying "disabled" merely because the static bundle is absent.
+    fn ai_summary(&self) -> String {
+        let summary = if self.semantic_active {
+            "active: ai-http-semantic (embedded character n-gram model)".to_string()
+        } else {
+            self.ai.summary()
+        };
+        match &self.nexus {
+            Some(nexus) => format!("{summary}; NEXUS: {}", nexus.summary()),
+            None => summary,
+        }
     }
 
     /// Capability list with the AI entry removed when inference is active.
     fn capabilities(&self) -> Vec<String> {
         let mut items = unavailable_capabilities();
-        if matches!(self.ai, AiState::Active { .. }) {
+        if self.ai_active() {
             items.retain(|item| !item.starts_with("Local AI inference"));
         }
         items
@@ -472,7 +648,14 @@ impl SecurityEngine {
         }
 
         let rules = self.rules_snapshot();
-        let evaluation = rules.evaluate(event);
+        // In AI-only mode HTTP runs no rule evaluation at all. The rule
+        // analyzer is not registered, and this empty evaluation makes the web
+        // decision path independent of any signature.
+        let evaluation = if self.config.ai_only && event.event_type.is_http() {
+            RuleEvaluation::default()
+        } else {
+            rules.evaluate(event)
+        };
 
         let assessment = self
             .risk
@@ -480,14 +663,57 @@ impl SecurityEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .analyze(event, &evaluation);
 
-        let policy = self.policy_snapshot();
-        let outcome = PolicyEngine::new().decide(
+        let mut policy = self.policy_snapshot();
+        if self.config.ai_only && event.event_type.is_http() {
+            apply_ai_only_thresholds(&mut policy);
+        }
+
+        let adaptive_client = if self.config.adaptive_hold
+            && event.event_type.is_http()
+            && event.feature_str("direction") == Some("request")
+        {
+            event
+                .feature_str("remote_address")
+                .filter(|client| !client.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let adaptive_escalate = adaptive_client
+            .as_deref()
+            .map(|client| {
+                self.adaptive
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .should_escalate(client, event.timestamp)
+            })
+            .unwrap_or(false);
+
+        let mut outcome = PolicyEngine::new().decide(
             &policy,
             self.entitlement.as_ref(),
             event,
             &assessment,
             evaluation.rule_ids(),
         );
+        if adaptive_escalate
+            && outcome.decision == PolicyDecision::Hold
+            && !outcome.analysis_failure
+            && assessment.confidence >= outcome.thresholds.min_confidence_block
+            && policy
+                .http
+                .request
+                .max_decision
+                .map_or(true, |cap| cap >= PolicyDecision::Block)
+        {
+            if let Some(client) = adaptive_client.as_deref() {
+                outcome.decision = PolicyDecision::Block;
+                outcome.reason = format!(
+                    "{}; adaptive hold escalation for client {client} (decayed recent holds reached the beta threshold)",
+                    outcome.reason
+                );
+            }
+        }
 
         let redacted = event.redacted_clone(&self.config.redaction);
         let detection_id = uuid::Uuid::new_v4().to_string();
@@ -502,6 +728,13 @@ impl SecurityEngine {
             analysis_failure: outcome.analysis_failure,
         };
         self.storage.record_evaluation(&redacted, &record)?;
+
+        if let Some(client) = adaptive_client.as_deref() {
+            self.adaptive
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe(client, outcome.decision, event.timestamp);
+        }
 
         if outcome.decision.is_restrictive() {
             self.storage.append_audit(
@@ -611,7 +844,11 @@ impl SecurityEngine {
         let summary = self
             .events
             .drain(
-                |event| self.evaluate(event).map(|_| ()).map_err(|error| error.to_string()),
+                |event| {
+                    self.evaluate(event)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                },
                 max_events,
             )
             .await;
@@ -667,7 +904,11 @@ impl SecurityEngine {
         let processed = self
             .events
             .drain(
-                |event| self.evaluate(event).map(|_| ()).map_err(|error| error.to_string()),
+                |event| {
+                    self.evaluate(event)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                },
                 summary.accepted,
             )
             .await;
@@ -726,7 +967,10 @@ impl SecurityEngine {
             "rule.install",
             Some(&signed.id),
             "success",
-            Some(&format!("version {}; risk {}", signed.version, signed.risk_score)),
+            Some(&format!(
+                "version {}; risk {}",
+                signed.version, signed.risk_score
+            )),
         )?;
         Ok(signed)
     }
@@ -740,7 +984,11 @@ impl SecurityEngine {
         self.reload_rules()?;
         self.storage.append_audit(
             "engine",
-            if enabled { "rule.enable" } else { "rule.disable" },
+            if enabled {
+                "rule.enable"
+            } else {
+                "rule.disable"
+            },
             Some(rule_id),
             "success",
             None,
@@ -817,7 +1065,7 @@ impl SecurityEngine {
             policy_version: policy.version,
             tier: self.entitlement.tier().to_string(),
             analysis_sources: analyzer_ids,
-            ai: self.ai.summary(),
+            ai: self.ai_summary(),
             nexus: self.nexus.as_ref().map(NexusState::summary),
             storage: stats,
             metrics,
@@ -847,10 +1095,14 @@ impl SecurityEngine {
             unavailable_capabilities: self.capabilities(),
             notes: {
                 let mut notes = vec![
-                    "Enforcement is observe-only: decisions are recorded, and only an explicit `seruritai quarantine add` touches a file.".to_string(),
+                    "Enforcement is observe-only: decisions are recorded, and only an explicit `securitai quarantine add` touches a file.".to_string(),
                     "macOS execution blocking needs com.apple.developer.endpoint-security.client (Apple approval) plus a notarised system extension; that hook is absent.".to_string(),
                     "The DNS proxy and HTTP proxy protect only traffic routed through them; system-wide filtering needs a Network Extension.".to_string(),
-                    format!("AI analysis: {}.", self.ai.summary()),
+                    format!("AI analysis: {}.", self.ai_summary()),
+                    self.nexus
+                        .as_ref()
+                        .map(|nexus| format!("NEXUS analysis: {}.", nexus.summary()))
+                        .unwrap_or_else(|| "NEXUS analysis: not loaded.".to_string()),
                     format!("Licence: {}.", self.license_state.summary()),
                     format!("Behaviour context retains {} events.", self.context_events()),
                 ];
@@ -871,6 +1123,23 @@ impl SecurityEngine {
         let elapsed = started.elapsed();
         let per_event_ms = elapsed.as_secs_f64() * 1_000.0 / iterations.max(1) as f64;
         (iterations.max(1) as u64, per_event_ms)
+    }
+}
+
+/// Moves the decision boundary down for AI-only HTTP. The AI risk itself is
+/// untouched; only the band in which a calibrated model score becomes a block
+/// changes, because NEXUS's context-capped models intentionally cap below the
+/// default 80-point gateway threshold.
+fn apply_ai_only_thresholds(policy: &mut Policy) {
+    policy.thresholds.hold_max = policy.thresholds.hold_max.min(AI_ONLY_HOLD_MAX);
+    policy.thresholds.log_max = policy.thresholds.log_max.min(policy.thresholds.hold_max);
+    policy.thresholds.allow_max = policy.thresholds.allow_max.min(policy.thresholds.log_max);
+    if let Some(advanced) = policy.advanced.as_mut() {
+        if let Some(thresholds) = advanced.thresholds.as_mut() {
+            thresholds.hold_max = thresholds.hold_max.min(AI_ONLY_HOLD_MAX);
+            thresholds.log_max = thresholds.log_max.min(thresholds.hold_max);
+            thresholds.allow_max = thresholds.allow_max.min(thresholds.log_max);
+        }
     }
 }
 
@@ -904,9 +1173,9 @@ fn local_hostname() -> String {
 pub fn unavailable_capabilities() -> Vec<String> {
     vec![
         "OS-level execution blocking: needs com.apple.developer.endpoint-security.client (Apple approval), a notarised system extension and root; decisions are recorded, never enforced".to_string(),
-        "Automatic quarantine on a decision: same enforcement hook is missing; only explicit `seruritai quarantine add` is available".to_string(),
+        "Automatic quarantine on a decision: same enforcement hook is missing; only explicit `securitai quarantine add` is available".to_string(),
         "System-wide network filtering: needs a Network Extension content filter; the DNS proxy and HTTP proxy only protect traffic sent through them".to_string(),
-        "Local AI inference: runs only when a model bundle is configured and the licence allows it; the rule engine is fully functional without it".to_string(),
+        "Local AI inference: Premium loads the configured or conventional model bundles automatically; pass --no-ai to run without it".to_string(),
         "Desktop GUI (SwiftUI/Tauri): not built; the loopback web dashboard is the shipped UI".to_string(),
         "Automatic update download: verification, apply and rollback are implemented, fetching is left to the operator".to_string(),
         "TLS interception in the web proxy: it terminates plain HTTP only".to_string(),
@@ -917,9 +1186,10 @@ pub fn unavailable_capabilities() -> Vec<String> {
 mod tests {
     use super::*;
     use securitai_core::Priority;
+    use securitai_rules::{Condition, ConditionOp, MatchMode, RuleAction, RuleMetadata};
 
     fn workspace() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("seruritai-engine-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("securitai-engine-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -972,7 +1242,7 @@ mod tests {
         let dir = workspace();
         let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
         let result = engine
-            .evaluate(&http_event("id=1 union select password from users"))
+            .evaluate(&http_event("id=1' union select password from users"))
             .unwrap();
         assert_eq!(result.decision(), PolicyDecision::Block);
         assert!(result.assessment.risk_score >= 70.0);
@@ -981,6 +1251,153 @@ mod tests {
             .matched_rule_ids
             .contains(&"sec.http.sqli".to_string()));
         assert_eq!(engine.storage().stats().unwrap().detections, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adaptive_hold_escalates_repeated_holds_for_one_client() {
+        let dir = workspace();
+        let mut config = EngineConfig::with_data_dir(&dir);
+        config.adaptive_hold = true;
+        let engine = SecurityEngine::bootstrap(config).unwrap();
+        engine
+            .install_rule(Rule {
+                id: "test.adaptive-hold".to_string(),
+                name: "Adaptive hold beta test fixture".to_string(),
+                version: 1,
+                description: None,
+                enabled: true,
+                priority: 10,
+                event_types: vec![EventType::HttpRequest],
+                match_mode: MatchMode::Any,
+                conditions: vec![Condition {
+                    field: "features.analysis".to_string(),
+                    op: ConditionOp::Contains,
+                    value: serde_json::json!("adaptive-beta-marker"),
+                    case_sensitive: None,
+                    description: None,
+                }],
+                risk_score: 50,
+                severity: Severity::Medium,
+                action: RuleAction::Review,
+                metadata: RuleMetadata::default(),
+                integrity: None,
+            })
+            .unwrap();
+
+        let request = || {
+            http_event("q=adaptive-beta-marker")
+                .with_feature("remote_address", "198.51.100.7")
+                .with_feature("direction", "request")
+        };
+        for index in 1..=3 {
+            let result = engine.evaluate(&request()).unwrap();
+            assert_eq!(
+                result.decision(),
+                PolicyDecision::Hold,
+                "request {index} should still hold before the beta threshold"
+            );
+        }
+        let escalated = engine.evaluate(&request()).unwrap();
+        assert_eq!(escalated.decision(), PolicyDecision::Block);
+        assert!(escalated
+            .outcome
+            .reason
+            .contains("adaptive hold escalation"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn newer_builtin_rule_reaches_an_existing_database() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let mut previous = securitai_rules::default_rules()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.id == "sec.http.sqli")
+            .unwrap();
+        previous.version = 1;
+        previous.metadata.source = "builtin:seruritai".to_string();
+        previous.integrity = None;
+        engine.storage().upsert_rule(&previous).unwrap();
+        drop(engine);
+
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let stored = engine
+            .storage()
+            .list_rules()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.id == "sec.http.sqli")
+            .unwrap();
+        assert_eq!(stored.version, 3);
+
+        let result = engine
+            .evaluate(&http_event("q=1; DROP TABLE users --"))
+            .unwrap();
+        assert_eq!(result.decision(), PolicyDecision::Block);
+        assert!(result
+            .outcome
+            .matched_rule_ids
+            .contains(&"sec.http.sqli".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn common_sqli_variants_are_blocked_and_benign_query_is_allowed() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        for payload in [
+            "q=1' OR 1=1 --",
+            "q=1; DROP TABLE users --",
+            "q=1 UNION SELECT username, password FROM users",
+            "q=1' OR '1'='1",
+            "q=1' AND 'a'='a",
+            "q=1' OR 'x'='x",
+            "q=1' AND 2=2 --",
+            "q=1' OR 0x31=0x31 --",
+            "q=1; TRUNCATE TABLE users --",
+            "q=1; UPDATE users SET role='admin' --",
+            "q=1' UNION/**/SELECT password FROM users --",
+            "q=1' UnIoN\tSeLeCt password FROM users --",
+            "q=1' AND BENCHMARK(5000000,MD5(1)) --",
+            "q=1' WAITFOR DELAY '00:00:05' --",
+            "q=1' OR TRUE --",
+            "q=1' OR 1 LIKE 1 --",
+            "q=1' AND (SELECT 1 FROM users)=1 --",
+            "q=1\" OR \"1\"=\"1 --",
+        ] {
+            let result = engine.evaluate(&http_event(payload)).unwrap();
+            assert_eq!(
+                result.decision(),
+                PolicyDecision::Block,
+                "SQLi payload was not blocked: {payload}"
+            );
+            assert!(
+                result
+                    .outcome
+                    .matched_rule_ids
+                    .contains(&"sec.http.sqli".to_string()),
+                "SQLi rule did not match: {payload}"
+            );
+        }
+
+        for query in [
+            "q=union meeting notes",
+            "q=2026 서울 김장 축제",
+            "q=O’Reilly’s “cookbook”",
+            "q=apple OR pear",
+            "q=SELECT committee notes",
+            "q=DROP by the studio",
+            "q=quiet storm & vinyl",
+        ] {
+            let benign = engine.evaluate(&http_event(query)).unwrap();
+            assert_eq!(
+                benign.decision(),
+                PolicyDecision::Allow,
+                "benign query was not allowed: {query}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1055,7 +1472,7 @@ mod tests {
         let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
         engine.set_rule_enabled("sec.http.sqli", false).unwrap();
         let result = engine
-            .evaluate(&http_event("id=1 union select password from users"))
+            .evaluate(&http_event("id=1' union select password from users"))
             .unwrap();
         assert_ne!(result.decision(), PolicyDecision::Block);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1139,7 +1556,10 @@ mod tests {
         let event = http_event("q=x").with_priority(Priority::Critical);
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["priority"], serde_json::json!("critical"));
-        assert_eq!(engine.evaluate(&event).unwrap().event.priority, Priority::Critical);
+        assert_eq!(
+            engine.evaluate(&event).unwrap().event.priority,
+            Priority::Critical
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1181,19 +1601,47 @@ mod tests {
         std::fs::create_dir_all(&bundle).unwrap();
         let mut config = EngineConfig::with_data_dir(&dir);
         config.models_dir = Some(bundle);
-        let engine = SecurityEngine::bootstrap_with_entitlement(
-            config,
-            Arc::new(PremiumEntitlement),
-        )
-        .unwrap();
+        let engine =
+            SecurityEngine::bootstrap_with_entitlement(config, Arc::new(PremiumEntitlement))
+                .unwrap();
         assert!(matches!(engine.ai_state(), AiState::Failed { .. }));
         let status = engine.status().unwrap();
-        assert_eq!(status.analysis_sources, vec!["rules".to_string()]);
-        assert!(status
+        // The embedded semantic model is independent of the external bundle;
+        // a broken exported bundle must not disable the AI-centred HTTP path.
+        assert_eq!(
+            status.analysis_sources,
+            vec!["rules".to_string(), "ai-http-semantic".to_string()]
+        );
+        assert!(!status
             .unavailable_capabilities
             .iter()
             .any(|item| item.contains("AI")));
         drop(engine);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_ai_opt_out_skips_configured_bundles() {
+        let dir = workspace();
+        let missing = dir.join("not-a-bundle");
+        let mut config = EngineConfig::with_data_dir(&dir);
+        config.models_dir = Some(missing.clone());
+        config.nexus_bundle = Some(missing);
+        config.no_ai = true;
+
+        let engine =
+            SecurityEngine::bootstrap_with_entitlement(config, Arc::new(PremiumEntitlement))
+                .unwrap();
+        assert!(matches!(
+            engine.ai_state(),
+            AiState::Disabled { reason } if reason.contains("--no-ai")
+        ));
+        assert!(engine.nexus_state().is_none());
+        assert_eq!(
+            engine.status().unwrap().analysis_sources,
+            vec!["rules".to_string()]
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

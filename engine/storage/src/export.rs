@@ -31,6 +31,6 @@ pub struct ExportBundle {
     pub audit_logs: Vec<serde_json::Value>,
 }
 
-pub const EXPORT_FORMAT: &str = "seruritai.export.v1";
+pub const EXPORT_FORMAT: &str = "securitai.export.v1";
 pub const EXPORT_NOTE: &str =
     "Feature values already redacted at insert time; no file contents or credentials are stored.";

@@ -124,7 +124,10 @@ impl ContextStore {
 
         let context_id = context_of(event);
         let now = event.timestamp;
-        let entry = self.contexts.entry(context_id.clone()).or_insert_with(ContextEntry::new);
+        let entry = self
+            .contexts
+            .entry(context_id.clone())
+            .or_insert_with(ContextEntry::new);
         entry.events.push_back(RememberedEvent {
             event_id: event.event_id,
             timestamp: now,
@@ -141,7 +144,13 @@ impl ContextStore {
             if let Some(stale) = self
                 .contexts
                 .iter()
-                .min_by_key(|(_, entry)| entry.events.back().map(|event| event.timestamp).unwrap_or(0))
+                .min_by_key(|(_, entry)| {
+                    entry
+                        .events
+                        .back()
+                        .map(|event| event.timestamp)
+                        .unwrap_or(0)
+                })
                 .map(|(id, _)| id.clone())
             {
                 self.contexts.remove(&stale);
@@ -176,7 +185,11 @@ impl ContextStore {
 
         let first_seen = entry.events.front()?.timestamp;
         let last_seen = entry.events.back()?.timestamp;
-        let severity = entry.severity.max(if blocked { Severity::High } else { Severity::Medium });
+        let severity = entry.severity.max(if blocked {
+            Severity::High
+        } else {
+            Severity::Medium
+        });
 
         self.contexts
             .get_mut(&context_id)
@@ -224,7 +237,9 @@ impl ContextStore {
                     break;
                 }
             }
-            entry.events.retain(|event| now.saturating_sub(event.timestamp) <= ttl);
+            entry
+                .events
+                .retain(|event| now.saturating_sub(event.timestamp) <= ttl);
         }
         self.contexts.retain(|_, entry| !entry.events.is_empty());
     }
@@ -263,7 +278,12 @@ mod tests {
             .observe(&event("/tmp/a"), PolicyDecision::Allow, 0.0, Severity::Info)
             .is_none());
         assert!(store
-            .observe(&event("/tmp/b"), PolicyDecision::AllowAndLog, 20.0, Severity::Low)
+            .observe(
+                &event("/tmp/b"),
+                PolicyDecision::AllowAndLog,
+                20.0,
+                Severity::Low
+            )
             .is_none());
     }
 
@@ -271,7 +291,12 @@ mod tests {
     fn a_single_block_creates_an_incident() {
         let mut store = store();
         let candidate = store
-            .observe(&event("/tmp/a"), PolicyDecision::Block, 90.0, Severity::Critical)
+            .observe(
+                &event("/tmp/a"),
+                PolicyDecision::Block,
+                90.0,
+                Severity::Critical,
+            )
             .expect("block should create an incident");
         assert_eq!(candidate.context_id, "ctx:1");
         assert_eq!(candidate.event_count, 1);
@@ -283,7 +308,12 @@ mod tests {
     fn repeated_holds_form_an_incident() {
         let mut store = store();
         assert!(store
-            .observe(&event("/tmp/a"), PolicyDecision::Hold, 60.0, Severity::Medium)
+            .observe(
+                &event("/tmp/a"),
+                PolicyDecision::Hold,
+                60.0,
+                Severity::Medium
+            )
             .is_none());
         let candidate = store
             .observe(&event("/tmp/b"), PolicyDecision::Hold, 65.0, Severity::High)
@@ -296,11 +326,24 @@ mod tests {
     fn incidents_are_rate_limited_per_context() {
         let mut store = store();
         assert!(store
-            .observe(&event("/tmp/a"), PolicyDecision::Block, 90.0, Severity::Critical)
+            .observe(
+                &event("/tmp/a"),
+                PolicyDecision::Block,
+                90.0,
+                Severity::Critical
+            )
             .is_some());
-        assert!(store
-            .observe(&event("/tmp/b"), PolicyDecision::Block, 90.0, Severity::Critical)
-            .is_none(), "cooldown suppresses duplicates");
+        assert!(
+            store
+                .observe(
+                    &event("/tmp/b"),
+                    PolicyDecision::Block,
+                    90.0,
+                    Severity::Critical
+                )
+                .is_none(),
+            "cooldown suppresses duplicates"
+        );
     }
 
     #[test]
@@ -330,7 +373,12 @@ mod tests {
     #[test]
     fn snapshot_reports_context_details() {
         let mut store = store();
-        store.observe(&event("/tmp/a"), PolicyDecision::Block, 88.0, Severity::Critical);
+        store.observe(
+            &event("/tmp/a"),
+            PolicyDecision::Block,
+            88.0,
+            Severity::Critical,
+        );
         let snapshot = store.snapshot("ctx:1").expect("context exists");
         assert_eq!(snapshot.events, 1);
         assert_eq!(snapshot.restrictive_events, 1);
