@@ -469,12 +469,19 @@ pub fn availability_report(runner: &Runner) -> serde_json::Value {
     let models: Vec<serde_json::Value> = APPLICABILITY
         .iter()
         .map(|entry| {
+            let included = runner.entry(entry.model_id).is_some();
+            let unavailable_reason = if included {
+                runner.unavailable().get(entry.model_id).cloned()
+            } else {
+                Some("not included in this bundle".to_string())
+            };
             serde_json::json!({
                 "model_id": entry.model_id,
                 "role": format!("{:?}", entry.role),
                 "engine": runner.engine_for(entry.model_id),
+                "included_in_bundle": included,
                 "available": runner.is_available(entry.model_id),
-                "unavailable_reason": runner.unavailable().get(entry.model_id),
+                "unavailable_reason": unavailable_reason,
                 "weight": entry.weight,
                 "max_recommendation": entry.max_recommendation,
                 "directions": entry.directions.iter().map(|d| d.as_str()).collect::<Vec<_>>(),

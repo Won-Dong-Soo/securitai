@@ -40,13 +40,29 @@ pub use tree::TreeEnsemble;
 /// Environment variable pointing at the NEXUS bundle directory.
 pub const BUNDLE_ENV: &str = "SECURITAI_NEXUS_BUNDLE";
 
-/// Default bundle location: the training project's read-only export.
+/// Resolves the model bundle in this order: explicit environment override,
+/// the bundle shipped with this Securitai checkout, then the legacy training
+/// project export.
 pub fn default_bundle_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os(BUNDLE_ENV) {
+    default_bundle_dir_from(
+        std::env::var_os(BUNDLE_ENV),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+fn default_bundle_dir_from(
+    configured: Option<std::ffi::OsString>,
+    manifest_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = configured {
         let path = std::path::PathBuf::from(dir);
         if !path.as_os_str().is_empty() {
             return Some(path);
         }
+    }
+    let packaged = manifest_dir.join("../../models/nexus");
+    if packaged.is_dir() {
+        return Some(packaged);
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
     let fallback = home
@@ -54,4 +70,45 @@ pub fn default_bundle_dir() -> Option<std::path::PathBuf> {
         .join("artifacts")
         .join("nexus");
     fallback.is_dir().then_some(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_bundle_is_the_default_without_an_override() {
+        let bundle = default_bundle_dir_from(None, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            .expect("packaged NEXUS bundle should be discoverable");
+
+        assert!(bundle.join("nexus_bundle.json").is_file());
+        let runner = Runner::load(&bundle).expect("packaged HTTP model should load");
+        assert_eq!(runner.model_ids(), vec!["F_http_sequence".to_string()]);
+        assert!(runner.is_available("F_http_sequence"));
+        assert!(!runner.is_available("A_static_ember"));
+        let report = availability_report(&runner);
+        assert_eq!(report["executable"], 1);
+        assert_eq!(report["bundle"]["models"], 1);
+        assert_eq!(
+            report["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|model| model["model_id"] == "A_static_ember")
+                .unwrap()["unavailable_reason"],
+            "not included in this bundle"
+        );
+    }
+
+    #[test]
+    fn explicit_bundle_override_takes_precedence() {
+        let override_path = std::path::PathBuf::from("/custom/nexus");
+        assert_eq!(
+            default_bundle_dir_from(
+                Some(override_path.clone().into_os_string()),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            ),
+            Some(override_path)
+        );
+    }
 }

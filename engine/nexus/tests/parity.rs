@@ -92,8 +92,8 @@ fn feeds_for(model_id: &str, inputs: &Value) -> Feeds {
     }
 }
 
-/// Runs every model in the real bundle. Skipped (with a message) when the
-/// read-only training bundle is not present on this machine.
+/// Runs every model present in the selected bundle. The repository ships only
+/// the HTTP model; a full training bundle can still be selected by override.
 #[test]
 fn bundled_models_have_parity_smoke_or_unavailable_status() {
     let Some(dir) = securitai_nexus::default_bundle_dir() else {
@@ -105,6 +105,9 @@ fn bundled_models_have_parity_smoke_or_unavailable_status() {
     let mut checked = 0usize;
 
     for (model_id, entry) in golden.as_object().expect("object") {
+        if !runner.model_ids().iter().any(|id| id == model_id) {
+            continue;
+        }
         if !runner.is_available(model_id) {
             let reason = runner.unavailable().get(model_id).expect("reason");
             assert!(!reason.is_empty(), "{model_id} must say why it is unavailable");
@@ -177,13 +180,15 @@ fn bundled_models_have_parity_smoke_or_unavailable_status() {
         runner.model_ids().len(),
         "every bundled model must be parity-checked, smoke-checked, or reported unavailable"
     );
-    // The transformer is the only graph this runtime cannot execute today;
-    // if that changes, the test output shows it and this assertion is the
-    // place to record the improvement.
-    let unavailable: Vec<&String> = runner.unavailable().keys().collect();
+    let unavailable: Vec<String> = runner.unavailable().keys().cloned().collect();
+    let expected_unavailable = if runner.model_ids().iter().any(|id| id == "D_semantic_hdfs") {
+        vec!["D_semantic_hdfs".to_string()]
+    } else {
+        vec![]
+    };
     assert_eq!(
         unavailable,
-        vec![&"D_semantic_hdfs".to_string()],
+        expected_unavailable,
         "unexpected availability change: {unavailable:?}"
     );
 }
@@ -205,7 +210,12 @@ fn a_tampered_model_is_refused() {
         std::fs::copy(dir.join("models").join(name), temp.join("models").join(name)).unwrap();
     }
     // Corrupt one model's declared hash.
-    manifest["models"]["A_static_ember"]["sha256"] =
+    let first_model = manifest["models"]
+        .as_object()
+        .and_then(|models| models.keys().next())
+        .expect("bundle declares at least one model")
+        .clone();
+    manifest["models"][first_model.as_str()]["sha256"] =
         serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
     std::fs::write(
         temp.join("nexus_bundle.json"),

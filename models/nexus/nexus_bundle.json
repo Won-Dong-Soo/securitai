@@ -1,0 +1,76 @@
+{
+  "format": "nexus-model-bundle/1.0",
+  "created_at": "2026-11-28T06:47:57+00:00",
+  "runtime": "opset 17, float32",
+  "models": {
+    "F_http_sequence": {
+      "onnx": "F_http_sequence.onnx",
+      "sha256": "0614c322b48685740cc4345c80e71a5bd4461eb1a19359740edbd93819c67b15",
+      "task": "HTTP request-sequence attack detection (16-request window, request-time features)",
+      "features": [
+        "path_log_len",
+        "path_n_ampersand",
+        "path_has_query",
+        "path_n_percent",
+        "path_has_dotdot",
+        "path_has_split",
+        "path_has_sql",
+        "path_has_shell",
+        "status_class",
+        "resp_bytes_log",
+        "body_log_len",
+        "method_code",
+        "ua_family_code",
+        "dt_log",
+        "session_elapsed_log",
+        "session_position_log"
+      ],
+      "labels": ["benign", "malicious"],
+      "seq_len": 16,
+      "preprocessing": {
+        "mean": [
+          4.431207656860352,
+          0.02190510556101799,
+          0.151521235704422,
+          5.713152885437012,
+          0.028536437079310417,
+          0.035638801753520966,
+          0.0058694868348538876,
+          0.0,
+          3.547614574432373,
+          6.398596286773682,
+          0.2272379994392395,
+          0.1714070439338684,
+          3.014876365661621,
+          0.3354800343513489,
+          5.8322978019714355,
+          4.40372896194458
+        ],
+        "std": [
+          0.530583918094635,
+          0.20037297904491425,
+          0.358999103307724,
+          6.345287322998047,
+          0.1669631153345108,
+          0.18508660793304443,
+          0.07637042552232742,
+          9.999999974752427e-7,
+          1.1098453998565674,
+          3.137840270996094,
+          1.062612771987915,
+          1.0255305767059326,
+          0.32746461033821106,
+          0.5164896845817566,
+          2.1124351024627686,
+          0.6428889632225037
+        ]
+      },
+      "risk_threshold": 0.9259743094444275,
+      "source": "CAPEC HTTP corpus (data_capec_multilabel.csv), response-blind newest timestep"
+    }
+  },
+  "notes": [
+    "Securitai ships only F_http_sequence: it is the training bundle's HTTP-native model.",
+    "The newest timestep is response-blind, matching request-time inference."
+  ]
+}

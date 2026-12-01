@@ -20,7 +20,7 @@
 | 항목 | 검증 방법 | 결과 |
 |---|---|---|
 | 전체 빌드 | `cargo build --workspace` | 경고 0 |
-| 전체 테스트 | `cargo test --workspace --no-fail-fast` | **357개 통과, 2 ignored, 실패 0** |
+| 전체 테스트 | `cargo test --workspace --no-fail-fast` | 최근 실행: **363개 통과, 1개 실패, 1 ignored**. 실패: `securitai-adapter-network::dns::tests::blocked_names_get_nxdomain_and_clean_names_are_forwarded` (upstream answer count 0, expected 1); isolated rerun also failed. |
 | 격리/복구 | 임시 DB에서 `quarantine add` → `list` → `restore --target` → `cmp` | 복원본이 원본과 바이트 동일, `restored` 표시 |
 | 사건 그룹화 | SQLi 이벤트 2건(동일 `context_id`) 인제스트 → `incidents` | `high / open / Blocked activity in ctx:demo` |
 | 라이선스 | `license issue --dev-key` → `activate` → `status` | `tier premium`, 만료일 표시 |
@@ -37,12 +37,13 @@
 | AI 판정 | SQLi 이벤트 수집(Premium) | `analysis_source=rules+ai-http-static`, risk 62.3 → hold(모델 단독 차단 불가 확인) |
 | AI 고정 픽스처 | `cargo test -p securitai-ai` (커밋된 28KB 번들) | 매 실행마다 sklearn 기준 4행 재생 일치, 변조 블롭 거부, 양성/주입 분리 확인 |
 | AI 정규화 | 3클래스 픽스처 | sklearn은 single-label multiclass에서 시그모이드를 행 합으로 정규화 → 번들에 기록해 Rust가 동일 적용 |
-| NEXUS 번들 parity | `cargo test -p securitai-nexus --test parity -- --nocapture` | A/B/C 4개 아티팩트와 E 2개 아티팩트가 ONNX Runtime parity 통과; D HDFS 입력은 추론 라이브러리 panic으로 unavailable. 피처 어댑터의 학습 parity는 이 테스트 범위 밖 |
+| NEXUS 번들 parity | `cargo test -p securitai-nexus --test parity -- --nocapture` | 기본 포함 F 모델의 ONNX shape/inference smoke 통과. 전체 학습 번들의 A–E parity는 명시적으로 전체 bundle을 선택해야 하며, 이전 전체-bundle 검증에서는 D HDFS만 unavailable. 프록시 피처 어댑터의 학습 parity는 이 테스트 범위 밖 |
 
 ### NEXUS 입력의 알려진 정확성 한계
 
 - 과거에는 프록시 인스턴스별 shared observation window 때문에 B sequence와 E graph가 클라이언트·목적지 간 혼합됐습니다. 현재 client IP + destination hostname + port별 상태로 분리하고 1,024개 컨텍스트로 제한합니다(FIFO eviction). B는 review 상한, E는 기록 전용이어서 직접 차단 영향은 제한됐습니다. 같은 IP를 공유하는 프로세스는 네트워크 정보만으로 구분되지 않습니다.
 - flow 입력은 패킷이 아닌 HTTP transaction 근사치입니다(`duration_us=0`, 본문 길이 기반 바이트, 요청당 1 observation, packet-level fields 미관측). B/C는 OOD로 표시되며 B/C의 점수 기여는 review를 넘지 않습니다.
+- 기본 포함된 것은 F HTTP 모델 하나뿐입니다. 전체 학습 번들의 A–E 모델은 제공된 full bundle을 별도로 선택할 때만 사용할 수 있습니다.
 - A는 EMBER 기반 97개 근사 피처를 PE 본문에서 재계산합니다. NEXUS 모델의 inference parity가 이 feature extraction parity를 의미하지 않습니다.
 
 ## 남은 작업 (우선순위)

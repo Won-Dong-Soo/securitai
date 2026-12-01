@@ -10,7 +10,13 @@
 | `network_anomaly_detector.joblib` | 1.7 MB | `IsolationForest` 150트리, 9개 특징 (`src_ip_code`/`dst_ip_code`/`request_host_code` 포함) | **미서빙** |
 | `behavior_feature_extractor.joblib` | 1.4 KB | `__main__.SlidingWindowFeatureExtractor`(window 10, step 1) + 메타데이터만 | **미서빙** |
 
-`models/*.joblib`와 `models/export/`는 `.gitignore`에 있습니다(대용량 아티팩트는 저장소에 넣지 않습니다).
+`models/*.joblib`와 `models/export/`는 `.gitignore`에 있습니다(대용량 아티팩트는 저장소에 넣지 않습니다). `models/nexus/`는 예외로, 프록시용 HTTP sequence ONNX 하나와 해시 매니페스트를 포함합니다.
+
+## 저장소에 포함된 HTTP 모델
+
+`models/nexus/`에는 training bundle의 HTTP 전용 `F_http_sequence.onnx`만 포함됩니다 (66,529 bytes). 매니페스트의 SHA-256은 `0614c322b48685740cc4345c80e71a5bd4461eb1a19359740edbd93819c67b15`이며, source bundle의 동일 파일과 일치합니다. `NOTICE.md`는 선언된 CAPEC HTTP corpus provenance 및 CAPEC 이용 약관을 기록합니다. 원본 데이터, 4.4 GB joblib, 기타 학습 중간 파일은 포함하지 않습니다.
+
+Premium entitlement에서는 proxy가 이 저장소 기본 번들을 자동으로 찾아 로드합니다. Free entitlement는 모델을 로드하지 않습니다. 다른 번들을 지정하려면 `SECURITAI_NEXUS_BUNDLE` 또는 `--nexus-bundle DIR`을 사용합니다. 이 모델은 legacy `ai-http-static` classifier와 별개입니다. `securitai model status`는 두 모델 경로를 각각 표시하고, `securitai nexus status`/`verify`는 NEXUS 번들 자체를 검사합니다.
 
 ### 왜 일부는 서빙하지 않는가
 
@@ -73,7 +79,7 @@ static_classifier.joblib
 
 ## 안전장치
 
-- AI 분석은 **Premium 라이선스 + `SECURITAI_MODELS_DIR`(또는 `--models`)** 둘 다 있어야 엔진에 로드됩니다.
+- legacy `ai-http-static` 분석은 **Premium 라이선스 + `SECURITAI_MODELS_DIR`(또는 `--models`)** 둘 다 있어야 엔진에 로드됩니다. 별도 `F_http_sequence` NEXUS 모델은 저장소에 포함되며 Premium proxy에서 자동 탐색됩니다.
 - 모델 신뢰도 0.65 → 모델 단독 최대 기여 65점. 정책의 block 임계값(80)에 도달할 수 없어 **AI만으로 차단되지 않습니다**(hold까지).
 - HTTP 요청 이벤트에만 적용되고, 파일/프로세스/DNS 이벤트에는 0점·신뢰도 0을 반환합니다.
 - 번들 블롭이 변조되면 로드가 거부됩니다(`engine.model` 감사 항목에 `skipped`/실패 사유 기록). 단, 매니페스트 자체는 **서명되지 않았습니다**. SHA-256은 손상·부분 변조를 잡지만, 쓰기 권한을 가진 공격자가 매니페스트와 블롭을 함께 바꾸면 통과합니다. 신뢰 경계는 모델 디렉터리의 파일 권한입니다.

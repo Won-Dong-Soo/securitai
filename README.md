@@ -30,7 +30,7 @@
 | 서비스 설치 | 동작 | `agent service install/uninstall/status` — `~/Library/LaunchAgents` plist 생성 + `plutil -lint` 검증, **자동 로드 안 함** |
 | CLI | 동작 | status, scan, events, rules, policy, diagnostics, agent, quarantine, incidents, proxy, net, update, dashboard, license, model, nexus |
 | AI (로컬 추론) | 동작(Premium) | 사용자 제공 `static_classifier.joblib` → Rust 번들로 변환해 오프라인 추론. `ai-http-static` 분석기, sklearn과 확률 편차 2e-16로 일치. 모델 신뢰도 0.65 → 단독 차단 불가. `model status/score/verify` |
-| NEXUS 모델 | 부분 동작(Premium) | `engine/nexus`의 8개 ONNX 아티팩트(A–F)를 모델별 적용성에 따라 실행·기록. F는 실제 HTTP 요청 16개 시퀀스 피처를 사용하고, client-IP/destination 세션 상태와 학습 변환을 적용하되 context 점수만 제공합니다. 학습 파이프라인 전체와의 재생 parity는 별도 검증이 필요합니다 |
+| NEXUS 모델 | 부분 동작(Premium) | 저장소는 HTTP 전용 `F_http_sequence.onnx`(66,529 bytes)를 포함하며 Premium proxy가 자동 로드합니다. 16개 요청 피처로 시퀀스 문맥 점수만 제공하고 단독 차단은 하지 않습니다. 전체 학습 파이프라인과의 parity는 별도 검증이 필요합니다 |
 
 ## 지금 동작하지 않는 것 (의도적으로 미구현)
 
@@ -52,7 +52,7 @@
 ```bash
 cargo build --workspace          # 디버그 빌드 (경고 0)
 cargo build --release            # 릴리스 빌드
-cargo test --workspace           # 357개 통과 + 2 ignored (프로덕션 번들 패리티, 로컬 NEXUS 프록시 probe)
+cargo test --workspace           # 최근 전체 실행: 363 passed, 1 failed, 1 ignored; 로컬 DNS adapter 테스트 1건 실패
 ```
 
 요구 사항: Rust 1.82+ (검증 환경: rustc 1.98.1), macOS 또는 Linux. SQLite는 `rusqlite` bundled 기능으로 함께 컴파일됩니다.

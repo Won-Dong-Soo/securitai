@@ -48,8 +48,8 @@ pub struct EngineConfig {
     /// configured bundle is loaded only when the licence allows AI analysis.
     #[serde(default)]
     pub models_dir: Option<PathBuf>,
-    /// Directory of the NEXUS bundle (models A–F). Read-only input from the
-    /// training project; never copied or modified.
+    /// Directory of the NEXUS bundle. Read-only input; defaults to Securitai's
+    /// packaged HTTP model for AI-enabled entitlements.
     #[serde(default)]
     pub nexus_bundle: Option<PathBuf>,
     /// Whether request/response bodies are written to the database. The

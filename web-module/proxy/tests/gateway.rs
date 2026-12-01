@@ -466,10 +466,7 @@ async fn rejects_oversized_and_malformed_requests() {
 }
 
 #[tokio::test]
-#[ignore = "manual probe requiring a hash-verified local NEXUS bundle"]
-async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
-    let bundle = std::env::var_os("SECURITAI_NEXUS_BUNDLE")
-        .expect("set SECURITAI_NEXUS_BUNDLE to a verified local bundle");
+async fn packaged_nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
     let benign_login = "username=alice&password=dummy1234";
     assert_eq!(benign_login.len(), 33);
 
@@ -480,9 +477,8 @@ async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
             403,
         ),
     ] {
-        let workspace = TestWorkspace::new("gateway-nexus-probe");
-        let mut config = workspace.config();
-        config.nexus_bundle = Some(bundle.clone().into());
+        let workspace = TestWorkspace::new("gateway-nexus-packaged");
+        let config = workspace.config();
         let engine = Arc::new(
             SecurityEngine::bootstrap_with_entitlement(
                 config,
@@ -492,7 +488,7 @@ async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
         );
         assert!(
             engine.nexus_state().is_some(),
-            "NEXUS bundle was not loaded"
+            "packaged NEXUS bundle was not loaded"
         );
         let upstream = upstream(OK_RESPONSE.to_vec()).await;
         let upstream_hits = upstream.hits.clone();
@@ -581,12 +577,6 @@ async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
             "{response}"
         );
         assert!(
-            inferences
-                .iter()
-                .any(|inference| inference["model_id"] == "C_flow_cicids2017"),
-            "expected the configured NEXUS analyzer to run"
-        );
-        assert!(
             inferences.iter().any(|inference| {
                 inference["model_id"] == "F_http_sequence"
                     && inference["applicable"] == true
@@ -595,7 +585,10 @@ async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
             serde_json::to_string(&inferences).unwrap()
         );
         if expected_status == 200 {
-            assert_eq!(decision, "allow");
+            assert!(
+                decision == "allow" || decision == "allow_and_log",
+                "benign login must be forwarded, got decision {decision}"
+            );
             assert!(
                 risk <= 15.0,
                 "context risk should remain below allow threshold: {risk}"
@@ -603,7 +596,7 @@ async fn nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
             assert_eq!(matched_rules, "[]");
         } else {
             assert_eq!(decision, "block");
-            assert!(confidence >= 0.6);
+            assert!(risk > 80.0);
             assert!(
                 matched_rules.contains("sec.http.sqli.body-union-select"),
                 "{matched_rules}"

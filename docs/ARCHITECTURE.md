@@ -81,7 +81,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 
 - 분석 실패 시 **자동 차단은 하지 않습니다.** 우리 오류로 인한 오탐 차단이 더 위험하기 때문입니다. 대신 통과시키지 않고 보류(`hold`)합니다.
 - 0점 이벤트를 신뢰도만으로 보류하지 않습니다. 그렇게 하면 조용한 DNS 트래픽 전부가 보류되어 기본 정책이 쓸모없어집니다.
-- `RuleAction::Block`은 근거(위험도)를 제공하고, 최종 결정은 정책 엔진이 내립니다. 규칙의 `risk_score`는 정책 임계값과 정합해야 합니다(내장 규칙의 block 규칙은 모두 82 이상).
+- `RuleAction::Block`은 근거(위험도)를 제공하고, 최종 결정은 정책 엔진이 내립니다. 명시적 block 규칙이 임계값을 넘으면 분석기 간 confidence 집계가 경계값 아래여도 block을 유지합니다. 규칙의 `risk_score`는 정책 임계값과 정합해야 합니다(내장 규칙의 block 규칙은 모두 82 이상).
 - Premium 전용 `advanced` 정책은 entitlement가 허용할 때만 적용되고, 무시된 경우 `advanced_ignored: true`로 응답과 로그에 남습니다.
 
 ## 5. 저장소 스키마 (schema v2)
@@ -93,7 +93,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 - 이벤트 저장 시 민감 키를 `[redacted]`로 치환하고, 규칙 분석은 원본으로 수행합니다(주입 패턴을 봐야 하므로).
 - `audit_logs`는 `prev_hash` + `entry_hash` 체인입니다. 임의의 행을 수정하면 `verify_audit_chain`이 해당 지점을 보고합니다.
 - 손상된 DB는 삭제하지 않고 `.corrupt-<timestamp>`로 옮긴 뒤 새 DB를 만드는 절차(`quarantine_corrupt_database`)를 제공합니다.
-- AI 모델 파일은 DB에 넣지 않습니다. 모델 아티팩트는 `models/`(번들은 `models/export/`)에 두고, DB·감사 로그에는 버전·경로·로드 결과(`engine.model`)만 기록합니다.
+- AI 모델 파일은 DB에 넣지 않습니다. legacy HTTP classifier는 `models/export/`를 사용하고, NEXUS HTTP 모델은 저장소의 `models/nexus/`에 포함됩니다. DB·감사 로그에는 버전·경로·로드 결과만 기록합니다.
 - `body_blobs` 본문은 기본적으로 AES-256-GCM으로 암호화하고, 키는 데이터 디렉터리의 `body-key`(0600) 또는 `SECURITAI_BODY_KEY`에서 읽습니다. `SECURITAI_BODY_ENCRYPTION=off`로 비활성화할 수 있습니다. SQLite DB와 본문 외 메타데이터 전체를 암호화하는 기능은 아닙니다.
 
 ## 6. macOS API / 권한 조사 (Phase 0 결과)

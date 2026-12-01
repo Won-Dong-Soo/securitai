@@ -230,7 +230,7 @@ impl Runner {
     }
 
     pub fn is_available(&self, model_id: &str) -> bool {
-        !self.unavailable.contains_key(model_id)
+        self.bundle.models.contains_key(model_id) && !self.unavailable.contains_key(model_id)
     }
 
     /// Engine that serves a model, for `models verify` / `models status`.

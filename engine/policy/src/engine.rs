@@ -38,6 +38,25 @@ impl PolicyEngine {
         assessment: &RiskAssessment,
         matched_rule_ids: Vec<String>,
     ) -> PolicyOutcome {
+        self.decide_with_explicit_block_rule(
+            policy,
+            entitlement,
+            event,
+            assessment,
+            matched_rule_ids,
+            None,
+        )
+    }
+
+    pub fn decide_with_explicit_block_rule(
+        &self,
+        policy: &Policy,
+        entitlement: &dyn Entitlement,
+        event: &SecurityEvent,
+        assessment: &RiskAssessment,
+        matched_rule_ids: Vec<String>,
+        max_blocking_rule_risk: Option<u8>,
+    ) -> PolicyOutcome {
         let advanced = policy.advanced.as_ref();
         let advanced_applied = advanced.is_some() && entitlement.allows_advanced_policy();
         let advanced_ignored = advanced.is_some() && !advanced_applied;
@@ -121,7 +140,18 @@ impl PolicyEngine {
         // observation would make the default policy unusable, and a genuinely
         // broken analyser is already surfaced as `AnalysisStatus::Failed`.
         let (mut decision, reason) = if risk > thresholds.hold_max {
-            if confidence >= thresholds.min_confidence_block {
+            if let Some(rule_risk) =
+                max_blocking_rule_risk.filter(|risk| f32::from(*risk) > thresholds.hold_max)
+            {
+                (
+                    PolicyDecision::Block,
+                    format!(
+                        "an explicit blocking rule with risk {} exceeded the block threshold {:.1}",
+                        rule_risk,
+                        thresholds.hold_max,
+                    ),
+                )
+            } else if confidence >= thresholds.min_confidence_block {
                 (
                     PolicyDecision::Block,
                     format!(
@@ -287,6 +317,49 @@ mod tests {
         let outcome = decide(EventType::HttpRequest, 95.0, 0.55);
         assert_eq!(outcome.decision, PolicyDecision::Hold);
         assert!(outcome.reason.contains("confidence"), "{}", outcome.reason);
+    }
+
+    #[test]
+    fn explicit_blocking_rule_survives_confidence_boundary() {
+        let policy = Policy::free_default();
+        let outcome = PolicyEngine::new().decide_with_explicit_block_rule(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &assessment(88.0, 0.588),
+            vec!["sec.http.sqli.body-union-select".to_string()],
+            Some(84),
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Block);
+        assert!(outcome.reason.contains("explicit blocking rule"));
+    }
+
+    #[test]
+    fn explicit_blocking_rule_does_not_bypass_the_risk_threshold() {
+        let policy = Policy::free_default();
+        let outcome = PolicyEngine::new().decide_with_explicit_block_rule(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &assessment(75.0, 0.2),
+            vec!["sec.http.sqli.body-union-select".to_string()],
+            Some(79),
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+    }
+
+    #[test]
+    fn weak_explicit_rule_does_not_turn_other_high_risk_into_a_block() {
+        let policy = Policy::free_default();
+        let outcome = PolicyEngine::new().decide_with_explicit_block_rule(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &assessment(95.0, 0.55),
+            vec!["custom.low-risk-block".to_string()],
+            Some(20),
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
     }
 
     #[test]

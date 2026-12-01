@@ -65,7 +65,7 @@ assert_eq!(score.probabilities.len(), 14);
 ```
 
 - `SECURITAI_MODELS_DIR`(또는 CLI `--models`)로 번들 위치를 지정합니다. `EngineConfig.models_dir`이 `None`이면 로드하지 않습니다.
-- 별도 NEXUS 번들은 `SECURITAI_NEXUS_BUNDLE` 또는 전역 CLI 옵션 `--nexus-bundle DIR`로 지정합니다. NEXUS는 `engine/ai`의 정적 HTTP 번들과 별도이며, proxy 분석에는 AI를 허용하는 entitlement가 필요합니다.
+- 별도 NEXUS 번들은 저장소의 `models/nexus`에서 자동 탐색합니다. `SECURITAI_NEXUS_BUNDLE` 또는 전역 CLI 옵션 `--nexus-bundle DIR`은 기본 경로를 덮어씁니다. Securitai에는 HTTP sequence 모델 F만 포함되며, NEXUS는 `engine/ai`의 legacy `ai-http-static` 번들과 별도입니다. proxy 분석에는 AI를 허용하는 entitlement가 필요합니다.
 - 모델 신뢰도는 번들의 `scoring.reliability`(0.65)를 따르며, 모델 단독으로는 block 임계값에 도달하지 못합니다.
 - HTTP 요청 외 이벤트에는 0점·신뢰도 0을 반환합니다.
 
@@ -167,14 +167,14 @@ seruritai --json --db /tmp/demo.db scan ./README.md
 
 | 명령 | 설명 |
 |---|---|
-| `model status [--models DIR]` | 번들 버전·특징 수·클래스·아티팩트별 서빙 상태·게이트 안내 |
+| `model status [--models DIR]` | legacy static HTTP 모델과 NEXUS HTTP 번들의 가용성·실행 게이트 |
 | `model score <event.json>` | HTTP 이벤트 1건을 모델로 채점 (라벨, 위험도, 확률 14개) |
 | `model verify [--models DIR]` | 저장된 sklearn 기준 출력으로 패리티 재생, 실패 시 종료 코드 1 |
-| `nexus status [--bundle DIR]` | NEXUS 번들의 8개 모델 로드 상태, 적용성, 제한 사항 보고 |
+| `nexus status [--bundle DIR]` | 기본 또는 지정 NEXUS 번들의 모델 로드 상태, 적용성, 제한 사항 보고 |
 | `nexus verify [--bundle DIR]` | 모델 해시와 실행 가능성 검증, latency 포함. 프록시 피처 어댑터의 학습 parity는 검사하지 않음 |
 
-`model status/score/verify`는 진단 명령이라 라이선스 없이도 동작합니다. 엔진 파이프라인에 모델이 실제로 참여하려면 번들 설정 **그리고** AI를 허용하는 라이선스가 필요합니다.
-`nexus status/verify`는 별도 NEXUS 번들을 사용하며 기본 탐색 경로 외에는 `SECURITAI_NEXUS_BUNDLE`, 전역 `--nexus-bundle`, 또는 명령별 `--bundle`로 지정합니다. `proxy run`은 `--nexus-bundle DIR` 또는 환경변수로 번들을 선택합니다. proxy-driven NEXUS 평가는 Premium entitlement가 필요합니다. F HTTP sequence 모델은 요청 16개가 쌓인 뒤에만 적용되며, context 점수만 제공하고 단독 차단은 하지 않습니다.
+`model status/score/verify`는 진단 명령이라 라이선스 없이도 동작합니다. legacy static 모델은 번들 설정과 AI entitlement가 있어야 파이프라인에 참여합니다. NEXUS HTTP bundle은 저장소에서 자동 탐색하지만 Premium entitlement에서만 proxy 파이프라인에 로드됩니다.
+`nexus status/verify`는 Securitai에 포함된 F 번들을 기본으로 사용합니다. 기본 경로보다 `SECURITAI_NEXUS_BUNDLE`, 전역 `--nexus-bundle`, 명령별 `--bundle`이 우선합니다. Premium entitlement에서만 proxy가 자동 로드·실행하며, Free에서는 로드하지 않습니다. F HTTP sequence 모델은 요청 16개가 쌓인 뒤에만 적용되며, context 점수만 제공하고 단독 차단은 하지 않습니다.
 
 ## 3. 로컬 HTTP API — 대시보드 (구현)
 

@@ -180,7 +180,7 @@ impl SecurityEngine {
     /// Bootstrap in which a cached, signature-verified licence decides the
     /// tier. With no licence the engine stays on the fully functional Free tier.
     fn bootstrap_inner(
-        config: EngineConfig,
+        mut config: EngineConfig,
         entitlement: Option<Arc<dyn Entitlement>>,
     ) -> Result<Self, EngineError> {
         if config.enforcement != EnforcementMode::Observe {
@@ -247,6 +247,16 @@ impl SecurityEngine {
                 (Arc::new(licensed) as Arc<dyn Entitlement>, state)
             }
         };
+        let nexus_bundle = config.nexus_bundle.clone().or_else(|| {
+            if entitlement.allows_ai_analysis() {
+                securitai_nexus::default_bundle_dir()
+            } else {
+                None
+            }
+        });
+        if config.nexus_bundle.is_none() {
+            config.nexus_bundle = nexus_bundle.clone();
+        }
         // Local AI analysis is opt-in twice over: a bundle must be configured
         // *and* the licence must allow it. Otherwise the rule engine runs alone.
         let mut analyzers: Vec<Box<dyn RiskAnalyzer>> = vec![Box::new(RuleAnalyzer::new())];
@@ -281,7 +291,7 @@ impl SecurityEngine {
         // The NEXUS bundle is separate from the static HTTP classifier and has
         // its own licence gate. It is loaded in addition to that classifier.
         let mut nexus = None;
-        if let Some(dir) = config.nexus_bundle.clone() {
+        if let Some(dir) = nexus_bundle {
             if !entitlement.allows_ai_analysis() {
                 storage.append_audit(
                     "engine",
@@ -481,12 +491,19 @@ impl SecurityEngine {
             .analyze(event, &evaluation);
 
         let policy = self.policy_snapshot();
-        let outcome = PolicyEngine::new().decide(
+        let max_blocking_rule_risk = evaluation
+            .matches
+            .iter()
+            .filter(|matched| matched.action == RuleAction::Block)
+            .map(|matched| matched.risk_score)
+            .max();
+        let outcome = PolicyEngine::new().decide_with_explicit_block_rule(
             &policy,
             self.entitlement.as_ref(),
             event,
             &assessment,
             evaluation.rule_ids(),
+            max_blocking_rule_risk,
         );
 
         let redacted = event.redacted_clone(&self.config.redaction);
@@ -1035,6 +1052,7 @@ mod tests {
         assert_eq!(status.policy_id, DEFAULT_POLICY_ID);
         assert_eq!(status.tier, "free");
         assert_eq!(status.enforcement, "observe");
+        assert!(engine.nexus_state().is_none(), "Free must not load NEXUS");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1309,6 +1327,29 @@ mod tests {
     }
 
     #[test]
+    fn premium_loads_the_packaged_nexus_bundle_by_default() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap_with_entitlement(
+            EngineConfig::with_data_dir(&dir),
+            Arc::new(PremiumEntitlement),
+        )
+        .unwrap();
+
+        let state = engine
+            .nexus_state()
+            .expect("Premium should auto-load the packaged NEXUS model");
+        assert_eq!(state.models, vec!["F_http_sequence".to_string()]);
+        assert_eq!(state.executable, 1);
+        assert_eq!(state.unavailable, 0);
+        assert!(engine
+            .config()
+            .nexus_bundle
+            .as_ref()
+            .is_some_and(|path| path.ends_with("models/nexus")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ai_state_reports_disabled_locked_and_failed_bundles() {
         let dir = workspace();
 
@@ -1341,7 +1382,12 @@ mod tests {
         .unwrap();
         assert!(matches!(engine.ai_state(), AiState::Failed { .. }));
         let status = engine.status().unwrap();
-        assert_eq!(status.analysis_sources, vec!["rules".to_string()]);
+        assert!(status
+            .analysis_sources
+            .contains(&"nexus:F_http_sequence".to_string()));
+        assert!(!status
+            .analysis_sources
+            .contains(&securitai_ai::ANALYZER_ID.to_string()));
         assert!(status
             .unavailable_capabilities
             .iter()

@@ -46,7 +46,7 @@ struct Cli {
     #[arg(long, global = true, env = "SECURITAI_MODELS_DIR", value_name = "DIR")]
     models: Option<PathBuf>,
 
-    /// NEXUS ONNX bundle directory (default: $SECURITAI_NEXUS_BUNDLE).
+    /// NEXUS ONNX bundle directory (default: the packaged models/nexus bundle).
     #[arg(long, global = true, env = "SECURITAI_NEXUS_BUNDLE", value_name = "DIR")]
     nexus_bundle: Option<PathBuf>,
 
@@ -1154,6 +1154,10 @@ fn handle_incidents(
 }
 
 fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    if matches!(&command, ModelCommand::Status) {
+        return handle_model_status(json);
+    }
+
     let dir = securitai_ai::default_bundle_dir();
     let bundle = match securitai_ai::Bundle::load(&dir) {
         Ok(bundle) => bundle,
@@ -1286,6 +1290,118 @@ fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::er
             Ok(if pass { EXIT_OK } else { EXIT_ERROR })
         }
     }
+}
+
+fn handle_model_status(json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    let legacy_dir = securitai_ai::default_bundle_dir();
+    let legacy = match securitai_ai::Bundle::load(&legacy_dir) {
+        Ok(bundle) => {
+            let summary = securitai_ai::StaticModelAnalyzer::from_bundle(bundle).summary();
+            serde_json::json!({
+                "status": "available",
+                "path": legacy_dir.display().to_string(),
+                "analyzer": securitai_ai::ANALYZER_ID,
+                "summary": summary,
+            })
+        }
+        Err(error) => serde_json::json!({
+            "status": "unavailable",
+            "path": legacy_dir.display().to_string(),
+            "error": error.to_string(),
+            "build": "scripts/export_models.py",
+            "env": securitai_ai::MODELS_ENV,
+        }),
+    };
+
+    let nexus_dir = securitai_nexus::default_bundle_dir();
+    let nexus = match nexus_dir.as_ref() {
+        Some(dir) => match securitai_nexus::Runner::load(dir) {
+            Ok(runner) => {
+                let report = securitai_nexus::availability_report(&runner);
+                let executable = report["executable"].as_u64().unwrap_or_default();
+                serde_json::json!({
+                    "status": if executable > 0 { "available" } else { "unavailable" },
+                    "path": dir.display().to_string(),
+                    "report": report,
+                    "error": if executable == 0 { Some("bundle has no executable models") } else { None },
+                    "runtime_gate": "Premium entitlement required for proxy inference",
+                })
+            }
+            Err(error) => serde_json::json!({
+                "status": "unavailable",
+                "path": dir.display().to_string(),
+                "error": error.to_string(),
+                "runtime_gate": "Premium entitlement required for proxy inference",
+            }),
+        },
+        None => serde_json::json!({
+            "status": "unavailable",
+            "error": "no bundle discovered",
+            "env": securitai_nexus::BUNDLE_ENV,
+        }),
+    };
+
+    let legacy_available = legacy["status"] == "available";
+    let nexus_available = nexus["status"] == "available";
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "legacy_http_model": legacy,
+                "nexus_http_bundle": nexus,
+            }))?
+        );
+    } else {
+        println!("Legacy HTTP classifier ({})", securitai_ai::ANALYZER_ID);
+        match legacy["status"].as_str() {
+            Some("available") => {
+                let summary = &legacy["summary"];
+                println!("  status       available");
+                println!("  path         {}", legacy["path"].as_str().unwrap_or("unknown"));
+                println!(
+                    "  model        {}",
+                    summary["model_version"].as_str().unwrap_or("unknown")
+                );
+            }
+            _ => {
+                println!("  status       not available");
+                println!("  path         {}", legacy["path"].as_str().unwrap_or("unknown"));
+                println!("  reason       {}", legacy["error"].as_str().unwrap_or("unknown"));
+                println!("  build with   .venv-models/bin/python scripts/export_models.py");
+            }
+        }
+        println!("NEXUS HTTP sequence model");
+        match nexus["status"].as_str() {
+            Some("available") => {
+                println!("  status       available");
+                println!("  path         {}", nexus["path"].as_str().unwrap_or("unknown"));
+                println!(
+                    "  models       {} total, {} executable, {} unavailable",
+                    nexus["report"]["bundle"]["models"].as_u64().unwrap_or(0),
+                    nexus["report"]["executable"].as_u64().unwrap_or(0),
+                    nexus["report"]["unavailable"].as_u64().unwrap_or(0)
+                );
+                println!("  runtime      Premium entitlement required for proxy inference");
+            }
+            _ => {
+                println!("  status       not available");
+                if let Some(path) = nexus["path"].as_str() {
+                    println!("  path         {path}");
+                }
+                println!("  reason       {}", nexus["error"].as_str().unwrap_or("unknown"));
+                println!(
+                    "  configure    --nexus-bundle DIR or {}=DIR",
+                    securitai_nexus::BUNDLE_ENV
+                );
+            }
+        }
+    }
+
+    Ok(if legacy_available || nexus_available {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    })
 }
 
 fn handle_license(
@@ -1835,6 +1951,15 @@ fn handle_nexus(command: NexusCommand, json: bool) -> Result<u8, Box<dyn std::er
 fn neutral_feeds(model_id: &str) -> Option<securitai_nexus::Feeds> {
     let first = model_id.chars().next()?;
     match first {
+        'F' => Some(securitai_nexus::Feeds::Sequence {
+            time: securitai_nexus::http_sequence::WINDOW_LEN,
+            width: securitai_nexus::http_sequence::FEATURE_WIDTH,
+            values: vec![
+                0.0;
+                securitai_nexus::http_sequence::WINDOW_LEN
+                    * securitai_nexus::http_sequence::FEATURE_WIDTH
+            ],
+        }),
         'A' => Some(securitai_nexus::Feeds::Features {
             width: 97,
             values: vec![0.0; 97],
