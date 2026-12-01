@@ -116,6 +116,14 @@ async fn blocks_malicious_request_before_it_reaches_upstream() {
     let response_body = response.split_once("\r\n\r\n").unwrap().1;
     let decision: serde_json::Value = serde_json::from_str(response_body).unwrap();
     assert_eq!(decision["transaction_id"].as_str(), Some(transaction_id));
+    assert!(
+        decision["matched_rule_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule == "sec.http.sqli.body-union-select"),
+        "blocked response should identify its matching rule: {decision}"
+    );
     let connection = rusqlite::Connection::open(engine.storage().path()).unwrap();
     let matched_rule_ids: String = connection
         .query_row(
@@ -157,6 +165,34 @@ async fn forwards_login_with_a_sql_keyword_passphrase() {
 
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.storage().stats().unwrap().blocked, 0);
+}
+
+#[tokio::test]
+async fn forwards_plain_form_login_when_ai_analysis_is_disabled() {
+    let (_workspace, engine) = engine();
+    assert!(matches!(
+        engine.ai_state(),
+        securitai_runtime::engine::AiState::Disabled { .. }
+    ));
+    let upstream = upstream(OK_RESPONSE.to_vec()).await;
+    let upstream_hits = upstream.hits.clone();
+    let (addr, _proxy) = start(
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+        engine.clone(),
+    )
+    .await;
+
+    let body = "username=alice&password=dummy1234";
+    assert_eq!(body.len(), 33);
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://example.test\r\nReferer: http://example.test/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let response = exchange(addr, request.as_bytes()).await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
     assert_eq!(engine.storage().stats().unwrap().blocked, 0);
 }
 

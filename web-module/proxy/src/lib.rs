@@ -410,7 +410,13 @@ impl Proxy {
             .effective_decision(request_outcome.decision, self.config.enforce);
         if request_decision == PolicyDecision::Block {
             self.stats.blocked.fetch_add(1, Ordering::Relaxed);
-            respond_blocked(&mut client, &meta.transaction_id, &request_outcome.reason).await;
+            respond_blocked(
+                &mut client,
+                &meta.transaction_id,
+                &request_outcome.reason,
+                &request_outcome.matched_rule_ids,
+            )
+            .await;
             let _ = self.engine.finish_transaction(
                 &meta,
                 "request_blocked",
@@ -598,7 +604,13 @@ impl Proxy {
 
         if response_decision == PolicyDecision::Block {
             self.stats.responses_blocked.fetch_add(1, Ordering::Relaxed);
-            respond_blocked(&mut client, &meta.transaction_id, &response_outcome.reason).await;
+            respond_blocked(
+                &mut client,
+                &meta.transaction_id,
+                &response_outcome.reason,
+                &response_outcome.matched_rule_ids,
+            )
+            .await;
             let _ = self.engine.finish_transaction(
                 &meta,
                 "response_blocked",
@@ -1205,12 +1217,14 @@ async fn respond_blocked<S: AsyncWrite + Unpin>(
     stream: &mut S,
     transaction_id: &str,
     reason: &str,
+    matched_rule_ids: &[String],
 ) {
     let body = serde_json::json!({
         "blocked": true,
         "engine": "seruritai",
         "transaction_id": transaction_id,
         "reason": reason,
+        "matched_rule_ids": matched_rule_ids,
     })
     .to_string();
     let response = format!(

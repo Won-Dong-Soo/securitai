@@ -96,6 +96,7 @@ pub struct DirectionOutcome {
     pub confidence: f32,
     pub reason: String,
     pub analysis_failure: bool,
+    pub matched_rule_ids: Vec<String>,
     pub detection_id: String,
     pub event_id: String,
 }
@@ -196,6 +197,7 @@ impl SecurityEngine {
             confidence: evaluated.assessment.confidence,
             reason: evaluated.outcome.reason.clone(),
             analysis_failure: evaluated.outcome.analysis_failure,
+            matched_rule_ids: evaluated.outcome.matched_rule_ids.clone(),
             detection_id: evaluated.detection_id,
             event_id: event.event_id.as_string(),
         })
