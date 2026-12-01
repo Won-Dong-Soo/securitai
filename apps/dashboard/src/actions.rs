@@ -1,0 +1,650 @@
+//! Dashboard control plane.
+//!
+//! The GUI is not a second implementation of the CLI: it reads the shared clap
+//! definition (`securitai-cli-spec`), renders one form per leaf subcommand and
+//! executes the same binary with the arguments the operator chose. Adding a
+//! subcommand, option or possible value therefore makes it available in the
+//! dashboard automatically.
+//!
+//! Arguments are passed as separate `argv` entries (never through a shell), the
+//! database path of the running dashboard is pinned with a global `--db`, and
+//! long-running commands (gateway, agent, DNS proxy) are supervised as child
+//! processes with captured output.
+
+use clap::{ArgAction, CommandFactory};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+
+use securitai_cli_spec::Cli;
+
+/// Header a mutation must carry. A cross-site form or `fetch` cannot set it
+/// without a CORS preflight, which this server never approves.
+pub const CSRF_HEADER: &str = "x-securitai-csrf";
+
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+const OUTPUT_LINES: usize = 400;
+const GLOBAL_ARGS: [&str; 5] = ["db", "json", "models", "no_ai", "ai_only"];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionArg {
+    pub name: String,
+    /// Long flag without the leading `--`; empty for positionals.
+    pub flag: String,
+    /// `flag`, `option` or `positional`.
+    pub kind: String,
+    pub about: Option<String>,
+    pub required: bool,
+    pub multiple: bool,
+    pub default: Option<String>,
+    pub choices: Vec<String>,
+    pub value_name: Option<String>,
+    pub index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionSpec {
+    /// Space-separated command path, e.g. `transactions list`.
+    pub name: String,
+    pub path: Vec<String>,
+    pub about: String,
+    /// Korean explanation shown in the GUI; English `about` stays in `--help`.
+    pub about_ko: Option<String>,
+    pub long_about: Option<String>,
+    /// Commands that keep running until stopped.
+    pub long_running: bool,
+    pub args: Vec<ActionArg>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActionRequest {
+    pub name: String,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+    #[serde(default)]
+    pub background: bool,
+}
+
+/// Every executable leaf of the CLI, minus the dashboard itself.
+pub fn catalog() -> Vec<ActionSpec> {
+    let root = Cli::command();
+    let mut actions = Vec::new();
+    for subcommand in root.get_subcommands() {
+        walk(subcommand, &[], &mut actions);
+    }
+    actions.sort_by(|left, right| left.name.cmp(&right.name));
+    actions
+}
+
+fn walk(command: &clap::Command, prefix: &[String], out: &mut Vec<ActionSpec>) {
+    let name = command.get_name();
+    if name == "help" || (prefix.is_empty() && name == "dashboard") {
+        // Starting a second dashboard from the dashboard is a loop, not a
+        // feature; everything else is exposed.
+        return;
+    }
+    let mut path = prefix.to_vec();
+    path.push(name.to_string());
+    let children: Vec<&clap::Command> = command
+        .get_subcommands()
+        .filter(|child| child.get_name() != "help")
+        .collect();
+    if children.is_empty() {
+        out.push(spec(&path, command));
+    } else {
+        for child in children {
+            walk(child, &path, out);
+        }
+    }
+}
+
+fn spec(path: &[String], command: &clap::Command) -> ActionSpec {
+    let name = path.join(" ");
+    let mut args: Vec<ActionArg> = command.get_arguments().filter_map(arg).collect();
+    args.sort_by_key(|arg| match arg.index {
+        Some(index) => (0usize, index),
+        None => (1, 0),
+    });
+    let about_ko = about_ko(&name).map(str::to_string);
+    ActionSpec {
+        long_running: matches!(name.as_str(), "proxy run" | "agent run" | "net dns"),
+        name,
+        path: path.to_vec(),
+        about: command
+            .get_about()
+            .map(|text| text.to_string())
+            .unwrap_or_default(),
+        about_ko,
+        long_about: command.get_long_about().map(|text| text.to_string()),
+        args,
+    }
+}
+
+/// Korean explanations for the dashboard. The CLI help stays English; this map
+/// is the only translation layer, so a new command falls back to its English
+/// description until a line is added here.
+fn about_ko(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "status" => "이 설치의 전반적인 보안 상태를 표시합니다.",
+        "scan" => "파일을 해시하고 탐지 파이프라인으로 검사합니다.",
+        "events list" => "최근 이벤트를 최신순으로 표시합니다.",
+        "events ingest" => "이벤트 JSON을 수집합니다(객체, 배열 또는 {\"events\": [...]}).",
+        "events export" => "데이터베이스를 JSON으로 내보냅니다.",
+        "events prune" => "보존 기간을 적용해 오래된 이벤트를 정리합니다.",
+        "rules list" => "설치된 규칙을 나열합니다.",
+        "rules test" => "이벤트 JSON 한 건을 규칙 집합으로 평가합니다.",
+        "rules conflicts" => "같은 우선순위에서 상충하는 규칙을 보고합니다.",
+        "rules install" => "JSON 문서로 규칙을 설치하거나 교체합니다.",
+        "rules enable" => "규칙을 활성화합니다.",
+        "rules disable" => "규칙을 비활성화합니다.",
+        "policy show" => "현재 활성 정책을 표시합니다.",
+        "diagnostics" => "무결성, 감사 체인, 큐, 플랫폼 상태를 진단합니다.",
+        "agent run" => "파일과 프로세스 테이블을 관찰하고 모든 관찰을 평가합니다.",
+        "agent service install" => "macOS LaunchAgent plist를 생성합니다(자동 로드는 하지 않음).",
+        "agent service uninstall" => "LaunchAgent plist를 제거합니다.",
+        "agent service status" => "LaunchAgent 설치 여부를 확인합니다.",
+        "incidents" => "그룹화된 사건 목록을 표시합니다.",
+        "quarantine list" => "격리된 파일 목록을 표시합니다.",
+        "quarantine add" => "파일을 격리 저장소로 복사합니다(명시 요청 없으면 원본 유지).",
+        "quarantine restore" => "격리된 파일을 복원합니다(먼저 해시를 검증).",
+        "quarantine delete" => "격리된 파일의 저장본을 폐기합니다.",
+        "model status" => "로컬 모델 번들과 AI 게이트 상태를 표시합니다.",
+        "model score" => "HTTP 이벤트 JSON 한 건을 번들 모델로 채점합니다.",
+        "model verify" => "저장된 sklearn 기준 출력으로 Rust 모델 패리티를 재생합니다.",
+        "license status" => "라이선스와 등급 상태를 표시합니다.",
+        "license activate" => "서명된 라이선스 파일을 검증하고 저장합니다.",
+        "license deactivate" => "저장된 라이선스를 제거해 Free 등급으로 돌립니다.",
+        "license issue" => "개발 키로 라이선스를 발급합니다(테스트 전용).",
+        "transactions list" => "양방향 결정이 포함된 최근 트랜잭션을 표시합니다.",
+        "transactions show" => "트랜잭션 하나의 메시지, 본문, 모델 기여도를 표시합니다.",
+        "nexus status" => "A–F 번들의 모델별 로드 여부, 적용 범위, 한계를 표시합니다.",
+        "nexus verify" => {
+            "해시를 검증하고 실행 가능한 모든 모델을 한 번씩 실행해 지연을 보고합니다."
+        }
+        "proxy run" => "게이트웨이를 실행합니다: 포워드 프록시 또는 리버스 프록시.",
+        "proxy ca" => "검사용 CA 인증서 경로를 표시합니다(자동 신뢰 설치 안 함).",
+        "net dns" => "정책 검사를 포함한 로컬 DNS 포워더를 실행합니다.",
+        "net connections" => "설립된 TCP 연결을 샘플링합니다.",
+        "update check" => "서명된 업데이트 매니페스트를 검증합니다.",
+        "update apply" => "스테이징된 아티팩트를 검증하고 교체합니다.",
+        "update rollback" => "이전 바이너리로 복구합니다.",
+        "update sign-dev" => "개발 키로 매니페스트를 생성합니다(테스트 전용).",
+        _ => return None,
+    })
+}
+
+fn arg(argument: &clap::Arg) -> Option<ActionArg> {
+    let id = argument.get_id().as_str();
+    if id == "help" || id == "version" {
+        return None;
+    }
+    let long = argument.get_long().map(str::to_string);
+    if let Some(name) = &long {
+        // Injected by the runner, not by the operator.
+        if GLOBAL_ARGS.contains(&name.as_str()) {
+            return None;
+        }
+    }
+    let index = argument.get_index();
+    if index.is_none() && long.is_none() {
+        return None;
+    }
+    let action = argument.get_action();
+    let kind = if index.is_some() {
+        "positional"
+    } else if matches!(action, ArgAction::SetTrue | ArgAction::Count) {
+        "flag"
+    } else {
+        "option"
+    };
+    let multiple = matches!(action, ArgAction::Append)
+        || argument
+            .get_num_args()
+            .map(|range| range.max_values() > 1)
+            .unwrap_or(false);
+    let choices = argument
+        .get_possible_values()
+        .iter()
+        .map(|value| value.get_name().to_string())
+        .collect();
+    Some(ActionArg {
+        name: id.to_string(),
+        flag: long.unwrap_or_default(),
+        kind: kind.to_string(),
+        about: argument.get_help().map(|text| text.to_string()),
+        required: argument.is_required_set(),
+        multiple,
+        default: argument
+            .get_default_values()
+            .first()
+            .map(|value| value.to_string_lossy().into_owned()),
+        choices,
+        value_name: argument
+            .get_value_names()
+            .and_then(|names| names.first())
+            .map(|name| name.to_string()),
+        index,
+    })
+}
+
+/// Resolves an action name and turns the submitted parameters into `argv`.
+pub fn prepare(
+    name: &str,
+    params: &Map<String, Value>,
+) -> Result<(ActionSpec, Vec<String>), String> {
+    let spec = catalog()
+        .into_iter()
+        .find(|spec| spec.name == name)
+        .ok_or_else(|| format!("unknown action '{name}'"))?;
+    let argv = build_argv(&spec, params)?;
+    Ok((spec, argv))
+}
+
+pub fn build_argv(spec: &ActionSpec, params: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let mut argv = spec.path.clone();
+    for arg in &spec.args {
+        let raw = params.get(&arg.name);
+        if arg.kind == "flag" {
+            if raw.and_then(Value::as_bool).unwrap_or(false) {
+                argv.push(format!("--{}", arg.flag));
+            }
+            continue;
+        }
+        let values = values(arg, raw);
+        if values.is_empty() {
+            if arg.required {
+                let label = if arg.flag.is_empty() {
+                    arg.name.clone()
+                } else {
+                    format!("--{}", arg.flag)
+                };
+                return Err(format!("'{}' requires {label}", spec.name));
+            }
+            continue;
+        }
+        for value in &values {
+            if !arg.choices.is_empty() && !arg.choices.contains(value) {
+                return Err(format!(
+                    "'{}' expects one of {:?} for --{}",
+                    spec.name, arg.choices, arg.flag
+                ));
+            }
+        }
+        if arg.kind == "positional" {
+            argv.push(values.join(" "));
+        } else {
+            if !arg.multiple && values.len() > 1 {
+                return Err(format!(
+                    "'{}' accepts a single value for --{}",
+                    spec.name, arg.flag
+                ));
+            }
+            for value in values {
+                argv.push(format!("--{}", arg.flag));
+                argv.push(value);
+            }
+        }
+    }
+    Ok(argv)
+}
+
+fn values(arg: &ActionArg, raw: Option<&Value>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    match raw {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                Value::Bool(flag) => Some(flag.to_string()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .collect(),
+        Value::Bool(flag) => vec![flag.to_string()],
+        Value::Number(number) => vec![number.to_string()],
+        Value::String(text) if arg.multiple => text
+            .split('\n')
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Value::String(text) if !text.is_empty() => vec![text.clone()],
+        Value::String(_) => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
+struct ManagedProcess {
+    id: String,
+    action: String,
+    command: String,
+    pid: Option<u32>,
+    started_at: i64,
+    status: String,
+    output: Arc<Mutex<VecDeque<String>>>,
+    child: Option<tokio::process::Child>,
+}
+
+impl ManagedProcess {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "action": self.action,
+            "command": self.command,
+            "pid": self.pid,
+            "started_at": self.started_at,
+            "status": self.status,
+            "output_lines": self.output.lock().map(|lines| lines.len()).unwrap_or(0),
+        })
+    }
+}
+
+/// Executes actions and supervises the long-running ones.
+pub struct ActionRunner {
+    binary: PathBuf,
+    database: PathBuf,
+    processes: Mutex<HashMap<String, ManagedProcess>>,
+    sequence: AtomicU64,
+}
+
+impl ActionRunner {
+    pub fn new(binary: PathBuf, database: PathBuf) -> Self {
+        Self {
+            binary,
+            database,
+            processes: Mutex::new(HashMap::new()),
+            sequence: AtomicU64::new(0),
+        }
+    }
+
+    fn command(&self, argv: &[String]) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .arg("--db")
+            .arg(&self.database)
+            .arg("--json")
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Runs one command to completion and returns its captured output.
+    pub async fn run(&self, argv: &[String]) -> Result<Value, String> {
+        let started = Instant::now();
+        let mut command = self.command(argv);
+        command.kill_on_drop(true);
+        let child = command
+            .spawn()
+            .map_err(|error| format!("cannot run '{}': {error}", self.binary.display()))?;
+        let output = match tokio::time::timeout(SYNC_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => return Err(format!("command failed: {error}")),
+            Err(_) => {
+                return Err(format!(
+                    "command timed out after {}s",
+                    SYNC_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        Ok(json!({
+            "stdout": String::from_utf8_lossy(&output.stdout).into_owned(),
+            "stderr": String::from_utf8_lossy(&output.stderr).into_owned(),
+            "exit_code": output.status.code(),
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }))
+    }
+
+    /// Starts a long-running command and keeps its output for the UI.
+    pub fn start(&self, action: &str, argv: &[String]) -> Result<Value, String> {
+        let id = format!("p{}", self.sequence.fetch_add(1, Ordering::Relaxed) + 1);
+        let mut command = self.command(argv);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("cannot start '{action}': {error}"))?;
+        let pid = child.id();
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stdout) = child.stdout.take() {
+            capture(stdout, output.clone(), "");
+        }
+        if let Some(stderr) = child.stderr.take() {
+            capture(stderr, output.clone(), "stderr: ");
+        }
+        let record = ManagedProcess {
+            id: id.clone(),
+            action: action.to_string(),
+            command: argv.join(" "),
+            pid,
+            started_at: now_millis(),
+            status: "running".to_string(),
+            output,
+            child: Some(child),
+        };
+        let value = record.to_json();
+        self.processes.lock().unwrap().insert(id, record);
+        Ok(json!({ "process": value }))
+    }
+
+    pub fn list(&self) -> Vec<Value> {
+        let mut processes = self.processes.lock().unwrap();
+        let mut out = Vec::with_capacity(processes.len());
+        for process in processes.values_mut() {
+            refresh(process);
+            out.push(process.to_json());
+        }
+        out.sort_by(|left, right| {
+            right["started_at"]
+                .as_i64()
+                .cmp(&left["started_at"].as_i64())
+        });
+        out
+    }
+
+    pub fn describe(&self, id: &str) -> Result<Value, String> {
+        let mut processes = self.processes.lock().unwrap();
+        let process = processes
+            .get_mut(id)
+            .ok_or_else(|| format!("no process '{id}'"))?;
+        refresh(process);
+        let summary = process.to_json();
+        let output: Vec<String> = process
+            .output
+            .lock()
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default();
+        Ok(json!({ "process": summary, "output": output }))
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<Value, String> {
+        let mut process = self
+            .processes
+            .lock()
+            .unwrap()
+            .remove(id)
+            .ok_or_else(|| format!("no process '{id}'"))?;
+        if let Some(mut child) = process.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            process.status = "stopped".to_string();
+        }
+        let value = process.to_json();
+        self.processes
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), process);
+        Ok(json!({ "process": value }))
+    }
+}
+
+fn refresh(process: &mut ManagedProcess) {
+    if process.status != "running" {
+        return;
+    }
+    let Some(child) = process.child.as_mut() else {
+        return;
+    };
+    if let Ok(Some(status)) = child.try_wait() {
+        process.status = match status.code() {
+            Some(code) => format!("exited({code})"),
+            None => "exited".to_string(),
+        };
+        process.child = None;
+    }
+}
+
+fn capture<R>(reader: R, sink: Arc<Mutex<VecDeque<String>>>, prefix: &'static str)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(mut sink) = sink.lock() {
+                if sink.len() >= OUTPUT_LINES {
+                    sink.pop_front();
+                }
+                sink.push_back(format!("{prefix}{line}"));
+            }
+        }
+    });
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_covers_the_cli_and_skips_the_dashboard_itself() {
+        let actions = catalog();
+        let names: Vec<&str> = actions.iter().map(|spec| spec.name.as_str()).collect();
+        for expected in [
+            "status",
+            "scan",
+            "events list",
+            "events ingest",
+            "rules enable",
+            "quarantine restore",
+            "transactions show",
+            "proxy run",
+            "agent service install",
+            "net connections",
+            "update apply",
+            "license issue",
+            "nexus verify",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        assert!(
+            !names.iter().any(|name| name.starts_with("dashboard")),
+            "the dashboard must not expose starting itself: {names:?}"
+        );
+        let proxy = actions
+            .iter()
+            .find(|spec| spec.name == "proxy run")
+            .expect("proxy run");
+        assert!(proxy.long_running);
+        let mode = proxy
+            .args
+            .iter()
+            .find(|arg| arg.name == "mode")
+            .expect("mode arg");
+        assert_eq!(mode.kind, "option");
+        assert_eq!(mode.default.as_deref(), Some("forward"));
+        let observe = proxy
+            .args
+            .iter()
+            .find(|arg| arg.name == "observe")
+            .expect("observe arg");
+        assert_eq!(observe.kind, "flag");
+        assert!(proxy
+            .about_ko
+            .as_deref()
+            .unwrap_or("")
+            .contains("게이트웨이"));
+        assert!(
+            actions.iter().all(|spec| spec.about_ko.is_some()),
+            "every command needs a Korean description for the dashboard"
+        );
+    }
+
+    #[test]
+    fn argv_is_built_without_a_shell_and_validates_required_and_choices() {
+        let (spec, argv) = prepare(
+            "proxy run",
+            &serde_json::json!({
+                "listen": "127.0.0.1:8788",
+                "mode": "forward",
+                "observe": true,
+                "mitm_hosts": ["a.test", "b.test"],
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(spec.name, "proxy run");
+        assert_eq!(
+            argv,
+            vec![
+                "proxy",
+                "run",
+                "--listen",
+                "127.0.0.1:8788",
+                "--mode",
+                "forward",
+                "--observe",
+                "--mitm-host",
+                "a.test",
+                "--mitm-host",
+                "b.test",
+            ]
+        );
+
+        let error = prepare("update rollback", &Map::new()).unwrap_err();
+        assert!(error.contains("--current"), "{error}");
+
+        let error = prepare(
+            "proxy run",
+            &serde_json::json!({ "mode": "sideways" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        // `mode` has no possible values in clap, so the child rejects it; the
+        // bridge still passes it as a single argv entry, never shell-split.
+        assert!(error.is_ok(), "{error:?}");
+    }
+
+    #[test]
+    fn global_arguments_are_not_offered_to_the_operator() {
+        for spec in catalog() {
+            for arg in &spec.args {
+                assert!(
+                    !GLOBAL_ARGS.contains(&arg.flag.as_str()),
+                    "{} exposes --{}",
+                    spec.name,
+                    arg.flag
+                );
+            }
+        }
+    }
+}

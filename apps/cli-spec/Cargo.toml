@@ -1,0 +1,13 @@
+[package]
+name = "securitai-cli-spec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "securitai_cli_spec"
+path = "src/lib.rs"
+
+[dependencies]
+clap.workspace = true

@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#f5f5f7" />
+    <script>
+      (() => {
+        const fallbackAccent = "#5bdb70";
+        const valid = (value) => /^#[0-9a-f]{6}$/i.test(value || "");
+        const applyAccent = (value) => {
+          if (!valid(value)) return;
+          const r = parseInt(value.slice(1, 3), 16);
+          const g = parseInt(value.slice(3, 5), 16);
+          const b = parseInt(value.slice(5, 7), 16);
+          const root = document.documentElement.style;
+          root.setProperty("--selection-color", value.toLowerCase());
+          root.setProperty("--selection-soft", `rgba(${r}, ${g}, ${b}, 0.12)`);
+          root.setProperty("--selection-glow", `rgba(${r}, ${g}, ${b}, 0.08)`);
+          root.setProperty("--selection-border", `rgba(${r}, ${g}, ${b}, 0.7)`);
+        };
+        try {
+          const storedTheme = localStorage.getItem("securitai.theme");
+          const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+          document.documentElement.dataset.theme =
+            storedTheme === "dark" || storedTheme === "light" ? storedTheme : systemDark ? "dark" : "light";
+          applyAccent(localStorage.getItem("securitai.accent") || fallbackAccent);
+        } catch {
+          document.documentElement.dataset.theme = "light";
+          applyAccent(fallbackAccent);
+        }
+      })();
+    </script>
+    <title>Securitai</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-copy">
+          <h1>Securitai</h1>
+          <p>Security Console <span class="brand-version">v0.1</span></p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span class="status-chip"><i></i> 로컬 전용</span>
+        <span id="last-refreshed" class="last-refreshed" aria-live="polite">동기화 중…</span>
+        <p id="banner" class="banner">관찰 모드 · 로컬에서 실행 중</p>
+      </div>
+    </header>
+    <div class="shell">
+      <aside class="sidebar sidebar-left">
+        <div class="sidebar-head">
+          <h2 class="sidebar-title">보기</h2>
+          <span class="sidebar-count" aria-hidden="true">05</span>
+        </div>
+        <nav class="nav" id="tabs" aria-label="대시보드 탭">
+          <button type="button" class="tab active" data-tab="overview" aria-current="page" aria-keyshortcuts="Meta+1">
+            <span class="tab-eyebrow">WORKSPACE</span>
+            <span class="tab-label">개요</span>
+            <span class="tab-description">위험 · 인시던트 · 진단 요약</span>
+          </button>
+          <button type="button" class="tab" data-tab="traffic" aria-keyshortcuts="Meta+2">
+            <span class="tab-eyebrow">NETWORK</span>
+            <span class="tab-label">트래픽</span>
+            <span class="tab-description">요청 · 응답과 결정 흐름</span>
+            <span class="tab-preview tab-preview-traffic" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="tab" data-tab="detail" aria-keyshortcuts="Meta+3">
+            <span class="tab-eyebrow">INSPECT</span>
+            <span class="tab-label">상세</span>
+            <span class="tab-description">선택한 트랜잭션의 맥락</span>
+          </button>
+          <button type="button" class="tab" data-tab="models" aria-keyshortcuts="Meta+4">
+            <span class="tab-eyebrow">NEXUS</span>
+            <span class="tab-label">모델</span>
+            <span class="tab-description">8개 모델의 실행 상태</span>
+            <span class="tab-preview tab-preview-models" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="tab tab-wide" data-tab="actions" aria-keyshortcuts="Meta+5">
+            <span class="tab-eyebrow">COMMAND</span>
+            <span class="tab-label">제어</span>
+            <span class="tab-description">CLI 명령과 실행 중 프로세스</span>
+          </button>
+        </nav>
+        <p class="nav-shortcuts"><span>빠른 전환</span><span class="keycaps"><kbd>⌘</kbd><kbd>1</kbd>–<kbd>5</kbd></span></p>
+        <section class="appearance-panel" aria-labelledby="appearance-title">
+          <div class="appearance-head">
+            <span id="appearance-title">모양</span>
+            <span id="theme-label">라이트</span>
+          </div>
+          <div class="theme-switch" role="group" aria-label="테마 선택">
+            <button type="button" data-theme-choice="light" aria-pressed="true">
+              <span aria-hidden="true">☀︎</span> 라이트
+            </button>
+            <button type="button" data-theme-choice="dark" aria-pressed="false">
+              <span aria-hidden="true">☾</span> 다크
+            </button>
+          </div>
+          <div class="accent-row">
+            <label for="accent-color">선택 테두리</label>
+            <span id="accent-value" class="accent-value">#5BDB70</span>
+            <input id="accent-color" type="color" value="#5bdb70" aria-label="선택 테두리 색상" />
+          </div>
+          <div class="accent-presets" id="accent-presets" role="group" aria-label="테두리 색상 프리셋">
+            <button type="button" class="active" data-accent="#5bdb70" style="--swatch: #5bdb70" aria-label="그린"></button>
+            <button type="button" data-accent="#f5a623" style="--swatch: #f5a623" aria-label="앰버"></button>
+            <button type="button" data-accent="#4ea8ff" style="--swatch: #4ea8ff" aria-label="블루"></button>
+            <button type="button" data-accent="#b48cff" style="--swatch: #b48cff" aria-label="퍼플"></button>
+            <button type="button" data-accent="#ff6b9a" style="--swatch: #ff6b9a" aria-label="핑크"></button>
+          </div>
+        </section>
+      </aside>
+      <main>
+      <div class="panel" id="panel-overview">
+        <dl class="cards" id="cards">
+          <div class="card"><dt>등급</dt><dd id="card-tier">—</dd></div>
+          <div class="card"><dt>차단</dt><dd id="card-blocked">—</dd></div>
+          <div class="card"><dt>보류</dt><dd id="card-held">—</dd></div>
+          <div class="card"><dt>허용</dt><dd id="card-allowed">—</dd></div>
+          <div class="card"><dt>규칙</dt><dd id="card-rules">—</dd></div>
+          <div class="card"><dt>인시던트</dt><dd id="card-incidents">—</dd></div>
+        </dl>
+
+        <section>
+          <h2>최근 탐지</h2>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>결정</th><th>위험도</th><th>신뢰도</th><th>사유</th></tr>
+            </thead>
+            <tbody id="detections"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+
+        <section>
+          <h2>인시던트</h2>
+          <table>
+            <thead>
+              <tr><th>제목</th><th>심각도</th><th>상태</th><th>이벤트</th><th>마지막</th></tr>
+            </thead>
+            <tbody id="incidents"><tr><td colspan="5" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+
+        <section>
+          <h2>격리된 파일</h2>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>원본 경로</th><th>SHA-256</th><th>복원</th></tr>
+            </thead>
+            <tbody id="quarantine"><tr><td colspan="4" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+
+        <section>
+          <h2>진단</h2>
+          <pre id="diagnostics">불러오는 중…</pre>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-traffic" hidden>
+        <section>
+          <h2>트래픽 개요</h2>
+          <dl class="cards">
+            <div class="card"><dt>트랜잭션</dt><dd id="t-card-total">—</dd></div>
+            <div class="card"><dt>차단</dt><dd id="t-card-blocked">—</dd></div>
+            <div class="card"><dt>보류</dt><dd id="t-card-held">—</dd></div>
+            <div class="card"><dt>터널(미복호화)</dt><dd id="t-card-tunneled">—</dd></div>
+            <div class="card"><dt>저장된 본문</dt><dd id="t-card-bodies">—</dd></div>
+          </dl>
+        </section>
+
+        <section>
+          <h2>트랜잭션</h2>
+          <form class="filters" id="traffic-filter">
+            <input id="filter-host" placeholder="호스트" autocomplete="off" />
+            <select id="filter-decision">
+              <option value="">결정 전체</option>
+              <option value="block">block</option>
+              <option value="hold">hold</option>
+              <option value="allow">allow</option>
+              <option value="allow_and_log">allow_and_log</option>
+            </select>
+            <select id="filter-status">
+              <option value="">상태 전체</option>
+              <option value="completed">completed</option>
+              <option value="open">open</option>
+              <option value="request_blocked">request_blocked</option>
+              <option value="response_blocked">response_blocked</option>
+              <option value="tunneled">tunneled</option>
+              <option value="error">error</option>
+            </select>
+            <button type="submit">적용</button>
+          </form>
+          <p class="empty">행을 선택하면 상세 탭에서 요청·응답과 모델 기여도를 볼 수 있습니다.</p>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>호스트</th><th>모드</th><th>상태</th><th>요청</th><th>응답</th><th>지연</th></tr>
+            </thead>
+            <tbody id="transactions"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-detail" hidden>
+        <p id="detail-empty" class="empty">트래픽 탭에서 트랜잭션을 선택하세요.</p>
+        <div class="panel" id="detail-content" hidden>
+          <section>
+            <h2>트랜잭션</h2>
+            <dl class="meta" id="detail-meta"></dl>
+          </section>
+
+          <section>
+            <h2>메시지</h2>
+            <table>
+              <thead>
+                <tr><th>방향</th><th>헤드라인</th><th>본문</th><th>헤더</th></tr>
+              </thead>
+              <tbody id="detail-messages"><tr><td colspan="4" class="empty">불러오는 중…</td></tr></tbody>
+            </table>
+          </section>
+
+          <section>
+            <h2>모델 기여도</h2>
+            <table>
+              <thead>
+                <tr><th>모델</th><th>방향</th><th>라벨</th><th>위험도</th><th>신뢰도</th><th>적용</th><th>비고</th></tr>
+              </thead>
+              <tbody id="detail-inferences"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
+            </table>
+          </section>
+        </div>
+      </div>
+
+      <div class="panel" id="panel-actions" hidden>
+        <section>
+          <h2 id="action-title">명령을 선택하세요</h2>
+          <p id="action-about" class="empty"></p>
+          <form id="action-form" class="fields" hidden>
+            <div id="action-fields" class="fields"></div>
+            <div class="actions-row">
+              <button type="submit">실행</button>
+              <label class="inline"><input type="checkbox" id="action-background" /> 백그라운드로 실행</label>
+            </div>
+          </form>
+          <p id="action-error" class="banner error" hidden></p>
+          <pre id="action-result" hidden></pre>
+        </section>
+
+        <section>
+          <h2>실행 중 프로세스</h2>
+          <table>
+            <thead>
+              <tr><th>시작</th><th>명령</th><th>PID</th><th>상태</th><th>동작</th></tr>
+            </thead>
+            <tbody id="processes"><tr><td colspan="5" class="empty">없음</td></tr></tbody>
+          </table>
+          <pre id="process-output" hidden></pre>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-models" hidden>
+        <section>
+          <h2>NEXUS 번들</h2>
+          <dl class="cards">
+            <div class="card"><dt>모델</dt><dd id="m-card-models">—</dd></div>
+            <div class="card"><dt>실행 가능</dt><dd id="m-card-executable">—</dd></div>
+            <div class="card"><dt>사용 불가</dt><dd id="m-card-unavailable">—</dd></div>
+          </dl>
+          <p id="model-note" class="empty"></p>
+        </section>
+
+        <section>
+          <h2>모델</h2>
+          <table>
+            <thead>
+              <tr><th>모델</th><th>역할</th><th>엔진</th><th>상태</th><th>방향</th><th>가중치</th><th>최대 권고</th><th>사유</th></tr>
+            </thead>
+            <tbody id="models"><tr><td colspan="8" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+      </div>
+      </main>
+      <aside class="sidebar sidebar-right" aria-label="명령">
+        <h2 class="sidebar-title">명령</h2>
+        <p class="empty sidebar-note">CLI의 모든 명령입니다. 선택하면 제어 화면에 인자 양식이 생성됩니다.</p>
+        <input id="action-search" class="search" placeholder="명령 검색" autocomplete="off" aria-label="명령 검색" />
+        <p class="search-hint"><kbd>/</kbd> 검색 <span>·</span> <kbd>Esc</kbd> 초기화</p>
+        <div id="action-list" class="action-list"><p class="empty">불러오는 중…</p></div>
+      </aside>
+    </div>
+    <footer>
+      <span>로컬 전용 화면입니다. 데이터는 이 기기의 SQLite 데이터베이스에서만 읽습니다.</span>
+      <span class="footer-mark">Securitai <span>v0.1.0</span></span>
+    </footer>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

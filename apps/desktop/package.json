@@ -1,0 +1,14 @@
+{
+  "name": "securitai-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build && ./scripts/sign-app.sh",
+    "build:unsigned": "tauri build",
+    "sign": "./scripts/sign-app.sh"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

@@ -1,0 +1,474 @@
+{
+ "model_version": "http-logistic-3.0",
+ "trained_at": "2026-11-30T00:00:00Z",
+ "threshold": 0.9093,
+ "calibration": {
+  "threshold": 0.9093,
+  "recall": 0.9642058165548099,
+  "false_positive_rate": 0.003426124197002141
+ },
+ "heldout": {
+  "threshold": 0.9093,
+  "attacks": 2476,
+  "detected": 2397,
+  "recall": 0.9681,
+  "normals": 4546,
+  "false_positives": 16,
+  "false_positive_rate": 0.0035,
+  "modern_false_positives": 3,
+  "by_category": {
+   "benign_comment": {
+    "total": 75,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_graphql": {
+    "total": 77,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_login": {
+    "total": 79,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_order": {
+    "total": 83,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_redirect": {
+    "total": 69,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_search": {
+    "total": 70,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_template": {
+    "total": 72,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_token": {
+    "total": 73,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_upload": {
+    "total": 70,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_webhook": {
+    "total": 58,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "cmdi": {
+    "total": 109,
+    "detected": 103,
+    "false_positives": 0,
+    "recall": 0.945
+   },
+   "crlf": {
+    "total": 88,
+    "detected": 88,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "deserialization": {
+    "total": 74,
+    "detected": 71,
+    "false_positives": 0,
+    "recall": 0.9595
+   },
+   "graphql_injection": {
+    "total": 66,
+    "detected": 66,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_cmdi": {
+    "total": 112,
+    "detected": 112,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_host": {
+    "total": 58,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "hard_sqli": {
+    "total": 317,
+    "detected": 317,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_ssrf": {
+    "total": 65,
+    "detected": 65,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_ssti": {
+    "total": 83,
+    "detected": 83,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "host_header": {
+    "total": 68,
+    "detected": 68,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hpp": {
+    "total": 64,
+    "detected": 64,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "json_injection": {
+    "total": 67,
+    "detected": 67,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "jwt_tamper": {
+    "total": 49,
+    "detected": 40,
+    "false_positives": 0,
+    "recall": 0.8163
+   },
+   "ldap": {
+    "total": 76,
+    "detected": 76,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "log4shell": {
+    "total": 75,
+    "detected": 75,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "normal": {
+    "total": 73,
+    "detected": 0,
+    "false_positives": 3,
+    "recall": 0.0
+   },
+   "normal_address": {
+    "total": 125,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_api_key": {
+    "total": 142,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_attachment": {
+    "total": 95,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_auth": {
+    "total": 105,
+    "detected": 0,
+    "false_positives": 12,
+    "recall": 0.0
+   },
+   "normal_create": {
+    "total": 126,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_delete": {
+    "total": 125,
+    "detected": 0,
+    "false_positives": 1,
+    "recall": 0.0
+   },
+   "normal_download": {
+    "total": 53,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_file_meta": {
+    "total": 185,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_filter": {
+    "total": 118,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_import": {
+    "total": 134,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_jwt": {
+    "total": 155,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_login": {
+    "total": 219,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_mfa": {
+    "total": 62,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_oauth": {
+    "total": 206,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_password_reset": {
+    "total": 61,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_patch": {
+    "total": 126,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_query": {
+    "total": 125,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_quote": {
+    "total": 77,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_redirect": {
+    "total": 128,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_refresh": {
+    "total": 131,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_search": {
+    "total": 110,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_session": {
+    "total": 58,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_short": {
+    "total": 128,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_sql_filter": {
+    "total": 356,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_template": {
+    "total": 114,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_token": {
+    "total": 67,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_update": {
+    "total": 113,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_upload": {
+    "total": 117,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_webhook": {
+    "total": 186,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "nosql": {
+    "total": 80,
+    "detected": 79,
+    "false_positives": 0,
+    "recall": 0.9875
+   },
+   "open_redirect": {
+    "total": 59,
+    "detected": 59,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "openredirect": {
+    "total": 5,
+    "detected": 5,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "prototype_pollution": {
+    "total": 76,
+    "detected": 76,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "scanner": {
+    "total": 10,
+    "detected": 10,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "sensitive_path": {
+    "total": 56,
+    "detected": 56,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "shellshock": {
+    "total": 2,
+    "detected": 2,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "sqli": {
+    "total": 27,
+    "detected": 27,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "sqli_base64": {
+    "total": 81,
+    "detected": 81,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "sqli_json": {
+    "total": 79,
+    "detected": 79,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "ssrf": {
+    "total": 86,
+    "detected": 86,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "ssti": {
+    "total": 71,
+    "detected": 71,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "traversal": {
+    "total": 96,
+    "detected": 94,
+    "false_positives": 0,
+    "recall": 0.9792
+   },
+   "unicode_evasion": {
+    "total": 63,
+    "detected": 63,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "webshell": {
+    "total": 9,
+    "detected": 9,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "webshell_upload": {
+    "total": 69,
+    "detected": 69,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "xml_bomb": {
+    "total": 70,
+    "detected": 70,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "xss": {
+    "total": 22,
+    "detected": 22,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "xss_json": {
+    "total": 75,
+    "detected": 75,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "xxe": {
+    "total": 69,
+    "detected": 69,
+    "false_positives": 0,
+    "recall": 1.0
+   }
+  }
+ },
+ "vocabulary": 73395,
+ "epochs": 170
+}
