@@ -22,6 +22,8 @@ pub struct AnalyzerOutput {
     pub uncertainty: f32,
     pub evidence: Vec<Evidence>,
     pub recommendation: Option<Recommendation>,
+    /// False when the event did not contain the input this analyzer requires.
+    pub applicable: bool,
     /// Optional analyser-specific payload (model label, out-of-distribution
     /// flag, inference time). Kept opaque here so the risk crate stays free of
     /// model terminology, and carried into the stored contribution verbatim.
@@ -36,8 +38,14 @@ impl AnalyzerOutput {
             uncertainty: uncertainty.clamp(0.0, 1.0),
             evidence: Vec::new(),
             recommendation: None,
+            applicable: true,
             detail: None,
         }
+    }
+
+    pub fn not_applicable(mut self) -> Self {
+        self.applicable = false;
+        self
     }
 
     pub fn with_detail(mut self, detail: serde_json::Value) -> Self {

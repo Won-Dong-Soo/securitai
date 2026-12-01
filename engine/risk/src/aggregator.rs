@@ -2,7 +2,7 @@
 //!
 //! ## Formula (documented on purpose)
 //!
-//! For each available analyser `i` with output score `s_i`, self-reported
+//! For each applicable, positive-reliability analyser `i` with output score `s_i`, self-reported
 //! confidence `c_i`, uncertainty `u_i` and reliability `w_i`:
 //!
 //! ```text
@@ -224,13 +224,19 @@ impl RiskEngine {
         let mut scored: Vec<Scored> = Vec::new();
         let mut attempted = 0u32;
         let mut failed = 0u32;
+        let mut any_failed = false;
 
         for analyzer in &self.analyzers {
-            attempted += 1;
             let id = analyzer.id();
+            let reliability = analyzer.reliability().clamp(0.0, 1.0);
+            let decision_relevant = reliability > 0.0;
 
             if !analyzer.is_available() {
-                failed += 1;
+                any_failed = true;
+                if decision_relevant {
+                    attempted += 1;
+                    failed += 1;
+                }
                 contributions.push(AnalyzerContribution {
                     analyzer: id.to_string(),
                     risk_score: 0.0,
@@ -245,24 +251,37 @@ impl RiskEngine {
 
             match analyzer.analyze(&input) {
                 Ok(output) => {
-                    let reliability = analyzer.reliability().clamp(0.0, 1.0);
+                    let contributes_to_decision = output.applicable && decision_relevant;
+                    if contributes_to_decision {
+                        attempted += 1;
+                    }
                     contributions.push(AnalyzerContribution {
                         analyzer: id.to_string(),
                         risk_score: round1(output.risk_score),
                         confidence: round3(output.confidence),
-                        weight: round3(reliability),
+                        weight: round3(if contributes_to_decision {
+                            reliability
+                        } else {
+                            0.0
+                        }),
                         status: AnalysisStatus::Complete,
                         error: None,
                         detail: output.detail.clone(),
                     });
-                    scored.push(Scored {
-                        id,
-                        reliability,
-                        output,
-                    });
+                    if contributes_to_decision {
+                        scored.push(Scored {
+                            id,
+                            reliability,
+                            output,
+                        });
+                    }
                 }
                 Err(error) => {
-                    failed += 1;
+                    any_failed = true;
+                    if decision_relevant {
+                        attempted += 1;
+                        failed += 1;
+                    }
                     contributions.push(AnalyzerContribution {
                         analyzer: id.to_string(),
                         risk_score: 0.0,
@@ -303,13 +322,10 @@ impl RiskEngine {
             .min(self.config.max_corroboration_bonus);
         let risk_score = (base + bonus).clamp(0.0, 100.0);
 
-        let weight_sum: f32 = scored
-            .iter()
-            .map(|entry| entry.reliability.max(0.01))
-            .sum::<f32>();
+        let weight_sum: f32 = scored.iter().map(|entry| entry.reliability).sum();
         let weighted_confidence: f32 = scored
             .iter()
-            .map(|entry| entry.output.confidence.clamp(0.0, 1.0) * entry.reliability.max(0.01))
+            .map(|entry| entry.output.confidence.clamp(0.0, 1.0) * entry.reliability)
             .sum::<f32>()
             / weight_sum;
         let failure_ratio = failed as f32 / attempted.max(1) as f32;
@@ -318,15 +334,15 @@ impl RiskEngine {
 
         let weighted_uncertainty: f32 = scored
             .iter()
-            .map(|entry| entry.output.uncertainty.clamp(0.0, 1.0) * entry.reliability.max(0.01))
+            .map(|entry| entry.output.uncertainty.clamp(0.0, 1.0) * entry.reliability)
             .sum::<f32>()
             / weight_sum;
         let uncertainty = (1.0 - confidence).max(weighted_uncertainty).clamp(0.0, 1.0);
 
-        let status = if failed == 0 {
-            AnalysisStatus::Complete
-        } else {
+        let status = if any_failed {
             AnalysisStatus::Partial
+        } else {
+            AnalysisStatus::Complete
         };
 
         let mut evidence: Vec<Evidence> = scored
@@ -449,6 +465,43 @@ mod tests {
             "an average would have produced 42, got {}",
             assessment.risk_score
         );
+    }
+
+    #[test]
+    fn non_applicable_and_zero_reliability_analyzers_do_not_change_decisions() {
+        let event = event(EventType::HttpRequest);
+        let rules = RuleEvaluation::default();
+        let baseline = RiskEngine::new(vec![ok("rules", 84.0)]).analyze(&event, &rules);
+        let not_applicable = Box::new(Stub {
+            id: "no-input",
+            reliability: 1.0,
+            available: true,
+            result: Ok(AnalyzerOutput::new(100.0, 0.0, 1.0)
+                .with_detail(serde_json::json!({"applicable": false}))
+                .not_applicable()),
+        });
+        let record_only = Box::new(Stub {
+            id: "record-only",
+            reliability: 0.0,
+            available: true,
+            result: Ok(AnalyzerOutput::new(100.0, 0.0, 1.0)),
+        });
+        let assessment = RiskEngine::new(vec![ok("rules", 84.0), not_applicable, record_only])
+            .analyze(&event, &rules);
+
+        assert_eq!(assessment.risk_score, baseline.risk_score);
+        assert_eq!(assessment.confidence, baseline.confidence);
+        assert_eq!(assessment.uncertainty, baseline.uncertainty);
+        assert_eq!(assessment.analysis_source, baseline.analysis_source);
+        assert_eq!(assessment.status, AnalysisStatus::Complete);
+        for id in ["no-input", "record-only"] {
+            let contribution = assessment
+                .contributions
+                .iter()
+                .find(|contribution| contribution.analyzer == id)
+                .unwrap();
+            assert_eq!(contribution.weight, 0.0);
+        }
     }
 
     #[test]

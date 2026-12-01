@@ -102,8 +102,8 @@ impl RiskAnalyzer for StaticModelAnalyzer {
     fn analyze(&self, input: &AnalysisInput<'_>) -> Result<AnalyzerOutput, AnalyzerError> {
         if !applies_to(input.event) {
             // Not an HTTP request: contribute nothing rather than a made-up
-            // score. Confidence 0 keeps the aggregation honest.
-            return Ok(AnalyzerOutput::new(0.0, 0.0, 1.0));
+            // score or dilute analyzers that do apply.
+            return Ok(AnalyzerOutput::new(0.0, 0.0, 1.0).not_applicable());
         }
         let score = self.score_event(input.event);
         let evidence = vec![

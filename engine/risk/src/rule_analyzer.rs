@@ -79,6 +79,7 @@ impl RiskAnalyzer for RuleAnalyzer {
             uncertainty,
             evidence,
             recommendation: Some(recommendation),
+            applicable: true,
             detail: None,
         })
     }

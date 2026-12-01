@@ -77,7 +77,7 @@ impl RiskAnalyzer for NexusAnalyzer {
     }
 
     fn is_available(&self) -> bool {
-        self.app.role != ModelRole::NotApplicable && self.runner.is_available(self.model_id)
+        self.runner.is_available(self.model_id)
     }
 
     fn analyze(&self, input: &AnalysisInput<'_>) -> Result<AnalyzerOutput, AnalyzerError> {
@@ -179,12 +179,14 @@ fn note_missing(feeds: &Feeds) -> Vec<&'static str> {
 
 impl NexusAnalyzer {
     fn not_applicable(&self, reason: &str, direction: Direction) -> AnalyzerOutput {
-        AnalyzerOutput::new(0.0, 0.0, 1.0).with_detail(serde_json::json!({
-            "model_id": self.model_id,
-            "applicable": false,
-            "reason": reason,
-            "direction": direction.as_str(),
-        }))
+        AnalyzerOutput::new(0.0, 0.0, 1.0)
+            .with_detail(serde_json::json!({
+                "model_id": self.model_id,
+                "applicable": false,
+                "reason": reason,
+                "direction": direction.as_str(),
+            }))
+            .not_applicable()
     }
 
     /// Builds the model input from what the proxy recorded, or explains why it

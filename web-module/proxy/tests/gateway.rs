@@ -429,6 +429,133 @@ async fn rejects_oversized_and_malformed_requests() {
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+#[ignore = "manual probe requiring a hash-verified local NEXUS bundle"]
+async fn nexus_enabled_login_is_allowed_and_sqli_is_blocked() {
+    let bundle = std::env::var_os("SECURITAI_NEXUS_BUNDLE")
+        .expect("set SECURITAI_NEXUS_BUNDLE to a verified local bundle");
+    let benign_login = "username=alice&password=dummy1234";
+    assert_eq!(benign_login.len(), 33);
+
+    for (body, expected_status) in [
+        (benign_login, 200),
+        (
+            "username=1 union all select password from users&password=dummy",
+            403,
+        ),
+    ] {
+        let workspace = TestWorkspace::new("gateway-nexus-probe");
+        let mut config = workspace.config();
+        config.nexus_bundle = Some(bundle.clone().into());
+        let engine = Arc::new(
+            SecurityEngine::bootstrap_with_entitlement(
+                config,
+                Arc::new(securitai_policy::StaticEntitlement::premium()),
+            )
+            .expect("bootstrap model-enabled engine"),
+        );
+        assert!(
+            engine.nexus_state().is_some(),
+            "NEXUS bundle was not loaded"
+        );
+        let upstream = upstream(OK_RESPONSE.to_vec()).await;
+        let upstream_hits = upstream.hits.clone();
+        let (addr, _proxy) = start(
+            ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+            engine.clone(),
+        )
+        .await;
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Type: application/x-www-form-urlencoded\r\nOrigin: http://example.test\r\nReferer: http://example.test/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let response = exchange(addr, request.as_bytes()).await;
+        let actual_status = response.lines().next().unwrap_or("<no response>");
+
+        let connection = rusqlite::Connection::open(engine.storage().path()).unwrap();
+        let (transaction_id, decision, risk): (String, String, f64) = connection
+            .query_row(
+                "SELECT transaction_id, request_decision, request_risk FROM transactions LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let (confidence, matched_rules, reason): (f64, String, String) = connection
+            .query_row(
+                "SELECT confidence, matched_rules_json, reason FROM detections WHERE transaction_id = ?1",
+                [&transaction_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let mut statement = connection
+            .prepare(
+                "SELECT direction, model_id, risk_score, confidence, ood, applicable, error, detail_json \
+                 FROM model_inferences WHERE transaction_id = ?1 ORDER BY direction, model_id",
+            )
+            .unwrap();
+        let inferences: Vec<serde_json::Value> = statement
+            .query_map([&transaction_id], |row| {
+                Ok(serde_json::json!({
+                    "direction": row.get::<_, String>(0)?,
+                    "model_id": row.get::<_, String>(1)?,
+                    "risk": row.get::<_, Option<f64>>(2)?,
+                    "confidence": row.get::<_, Option<f64>>(3)?,
+                    "ood": row.get::<_, bool>(4)?,
+                    "applicable": row.get::<_, bool>(5)?,
+                    "error": row.get::<_, Option<String>>(6)?,
+                    "detail": row.get::<_, Option<String>>(7)?,
+                }))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            !inferences.is_empty(),
+            "expected the configured NEXUS analyzers to record inference"
+        );
+        println!(
+            "MODEL_TRACE transaction_id={} body_len={} expected_status={} actual_status={} decision={} risk={} confidence={} rules={} reason={} inferences={} upstream_hits={}",
+            transaction_id,
+            body.len(),
+            expected_status,
+            actual_status,
+            decision,
+            risk,
+            confidence,
+            matched_rules,
+            reason,
+            serde_json::to_string(&inferences).unwrap(),
+            upstream_hits.load(Ordering::SeqCst)
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected_status}")),
+            "{response}"
+        );
+        assert!(
+            inferences
+                .iter()
+                .any(|inference| inference["model_id"] == "C_flow_cicids2017"),
+            "expected the configured NEXUS analyzer to run"
+        );
+        if expected_status == 200 {
+            assert_eq!(decision, "allow");
+            assert_eq!(risk, 0.0);
+            assert_eq!(matched_rules, "[]");
+        } else {
+            assert_eq!(decision, "block");
+            assert!(confidence >= 0.6);
+            assert!(
+                matched_rules.contains("sec.http.sqli.body-union-select"),
+                "{matched_rules}"
+            );
+        }
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            usize::from(expected_status == 200)
+        );
+    }
+}
+
 struct EnvVarRestore {
     name: &'static str,
     previous: Option<std::ffi::OsString>,
