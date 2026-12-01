@@ -109,7 +109,30 @@ async fn blocks_malicious_request_before_it_reaches_upstream() {
     let response = exchange(addr, request.as_bytes()).await;
 
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-    assert_eq!(upstream.hits.load(Ordering::SeqCst), 0, "upstream was reached");
+    let transaction_id = response
+        .lines()
+        .find_map(|line| line.strip_prefix("X-Seruritai-Transaction-ID: "))
+        .expect("blocked response should identify its transaction");
+    let response_body = response.split_once("\r\n\r\n").unwrap().1;
+    let decision: serde_json::Value = serde_json::from_str(response_body).unwrap();
+    assert_eq!(decision["transaction_id"].as_str(), Some(transaction_id));
+    let connection = rusqlite::Connection::open(engine.storage().path()).unwrap();
+    let matched_rule_ids: String = connection
+        .query_row(
+            "SELECT matched_rules_json FROM detections WHERE transaction_id = ?1",
+            [transaction_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        matched_rule_ids.contains("sec.http.sqli.body-union-select"),
+        "transaction ID did not resolve to the matching detection: {matched_rule_ids}"
+    );
+    assert_eq!(
+        upstream.hits.load(Ordering::SeqCst),
+        0,
+        "upstream was reached"
+    );
     let stats = engine.storage().stats().unwrap();
     assert_eq!(stats.transactions, 1);
     assert_eq!(stats.blocked, 1);

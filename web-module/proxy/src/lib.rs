@@ -410,7 +410,7 @@ impl Proxy {
             .effective_decision(request_outcome.decision, self.config.enforce);
         if request_decision == PolicyDecision::Block {
             self.stats.blocked.fetch_add(1, Ordering::Relaxed);
-            respond_blocked(&mut client, &request_outcome.reason).await;
+            respond_blocked(&mut client, &meta.transaction_id, &request_outcome.reason).await;
             let _ = self.engine.finish_transaction(
                 &meta,
                 "request_blocked",
@@ -598,7 +598,7 @@ impl Proxy {
 
         if response_decision == PolicyDecision::Block {
             self.stats.responses_blocked.fetch_add(1, Ordering::Relaxed);
-            respond_blocked(&mut client, &response_outcome.reason).await;
+            respond_blocked(&mut client, &meta.transaction_id, &response_outcome.reason).await;
             let _ = self.engine.finish_transaction(
                 &meta,
                 "response_blocked",
@@ -1201,14 +1201,22 @@ async fn respond_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, messa
     let _ = stream.shutdown().await;
 }
 
-async fn respond_blocked<S: AsyncWrite + Unpin>(stream: &mut S, reason: &str) {
-    let body = format!(
-        "{{\"blocked\":true,\"engine\":\"seruritai\",\"reason\":{}}}",
-        serde_json::to_string(reason).unwrap_or_else(|_| "\"blocked\"".to_string())
-    );
+async fn respond_blocked<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    transaction_id: &str,
+    reason: &str,
+) {
+    let body = serde_json::json!({
+        "blocked": true,
+        "engine": "seruritai",
+        "transaction_id": transaction_id,
+        "reason": reason,
+    })
+    .to_string();
     let response = format!(
-        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Seruritai-Decision: block\r\n\r\n{}",
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Seruritai-Decision: block\r\nX-Seruritai-Transaction-ID: {}\r\n\r\n{}",
         body.len(),
+        transaction_id,
         body
     );
     let _ = stream.write_all(response.as_bytes()).await;
