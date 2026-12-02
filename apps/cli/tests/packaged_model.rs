@@ -21,6 +21,11 @@ fn securitai_binary_discovers_packaged_nexus_from_an_unconfigured_directory() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("Legacy HTTP classifier (ai-http-static)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("legacy build"), "{stdout}");
     assert!(stdout.contains("NEXUS HTTP sequence model"), "{stdout}");
     assert!(
         stdout.contains("1 total, 1 executable, 0 unavailable"),
@@ -51,6 +56,11 @@ fn diagnostics_succeeds_with_a_fresh_database() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
+    let legacy_note = stdout
+        .lines()
+        .find(|line| line.contains("Legacy HTTP classifier (ai-http-static)"))
+        .unwrap_or_else(|| panic!("missing separate legacy classifier note: {stdout}"));
+    assert!(legacy_note.contains("SECURITAI_MODELS_DIR"), "{legacy_note}");
     assert!(stdout.contains("NEXUS analysis: not loaded"), "{stdout}");
     let rules = securitai_storage::Storage::open(&database)
         .unwrap()
@@ -224,6 +234,10 @@ fn premium_proxy_startup_loads_packaged_nexus() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("Legacy HTTP classifier (ai-http-static):"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("NEXUS           1 of 1 models executable"),
         "{stdout}"

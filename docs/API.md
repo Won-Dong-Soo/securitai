@@ -65,7 +65,7 @@ assert_eq!(score.probabilities.len(), 14);
 ```
 
 - `SECURITAI_MODELS_DIR`(또는 CLI `--models`)로 번들 위치를 지정합니다. `EngineConfig.models_dir`이 `None`이면 로드하지 않습니다.
-- 별도 NEXUS 번들은 저장소의 `models/nexus`에서 자동 탐색합니다. `SECURITAI_NEXUS_BUNDLE` 또는 전역 CLI 옵션 `--nexus-bundle DIR`은 기본 경로를 덮어씁니다. Securitai에는 HTTP sequence 모델 F만 포함되며, NEXUS는 `engine/ai`의 legacy `ai-http-static` 번들과 별도입니다. proxy 분석에는 AI를 허용하는 entitlement가 필요합니다.
+- 별도 NEXUS 번들은 저장소의 `models/nexus`에서 자동 탐색합니다. `SECURITAI_NEXUS_BUNDLE` 또는 전역 CLI 옵션 `--nexus-bundle DIR`은 기본 경로를 덮어씁니다. Securitai에는 HTTP sequence 모델 F만 포함되며, NEXUS는 `engine/ai`의 legacy `ai-http-static` 번들과 별도입니다. `diagnostics`는 legacy 상태를 `Legacy HTTP classifier (ai-http-static)`로 표시합니다. 따라서 그 상태에 나오는 `SECURITAI_MODELS_DIR` 설정은 legacy bundle에만 적용되며, NEXUS 설정이 아닙니다. proxy 분석에는 유효한 AI entitlement가 필요합니다.
 - 모델 신뢰도는 번들의 `scoring.reliability`(0.65)를 따르며, 모델 단독으로는 block 임계값에 도달하지 못합니다.
 - HTTP 요청 외 이벤트에는 0점·신뢰도 0을 반환합니다.
 

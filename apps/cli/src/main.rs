@@ -1371,7 +1371,8 @@ fn handle_model_status(json: bool) -> Result<u8, Box<dyn std::error::Error>> {
                 println!("  status       not available");
                 println!("  path         {}", legacy["path"].as_str().unwrap_or("unknown"));
                 println!("  reason       {}", legacy["error"].as_str().unwrap_or("unknown"));
-                println!("  build with   .venv-models/bin/python scripts/export_models.py");
+                println!("  legacy build .venv-models/bin/python scripts/export_models.py");
+                println!("  note         this bundle is separate from NEXUS below");
             }
         }
         println!("NEXUS HTTP sequence model");
@@ -1653,7 +1654,7 @@ async fn handle_proxy(
                 println!(
                     "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
                 );
-                println!("Static HTTP AI  {ai_summary}");
+                println!("Legacy HTTP classifier (ai-http-static): {ai_summary}");
                 match nexus_summary.as_deref() {
                     Some(summary) => println!("NEXUS           {summary}"),
                     None => println!(

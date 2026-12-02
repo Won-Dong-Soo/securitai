@@ -883,7 +883,10 @@ impl SecurityEngine {
                     "Enforcement is observe-only: decisions are recorded, and only an explicit `seruritai quarantine add` touches a file.".to_string(),
                     "macOS execution blocking needs com.apple.developer.endpoint-security.client (Apple approval) plus a notarised system extension; that hook is absent.".to_string(),
                     "The DNS proxy and HTTP proxy protect only traffic routed through them; system-wide filtering needs a Network Extension.".to_string(),
-                    format!("AI analysis: {}.", self.ai.summary()),
+                    format!(
+                        "Legacy HTTP classifier (ai-http-static): {}.",
+                        self.ai.summary()
+                    ),
                     format!("NEXUS analysis: {nexus_note}."),
                     format!("Licence: {}.", self.license_state.summary()),
                     format!("Behaviour context retains {} events.", self.context_events()),
