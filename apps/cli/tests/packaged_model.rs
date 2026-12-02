@@ -29,6 +29,33 @@ fn securitai_binary_discovers_packaged_nexus_from_an_unconfigured_directory() {
 }
 
 #[test]
+fn diagnostics_succeeds_with_a_fresh_database() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "securitai-cli-clean-diagnostics-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let database = temp_dir.join("securitai.db");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_securitai"))
+        .current_dir(&temp_dir)
+        .env("HOME", &temp_dir)
+        .env_remove(securitai_nexus::BUNDLE_ENV)
+        .args(["--db", database.to_str().unwrap(), "diagnostics"])
+        .output()
+        .unwrap();
+
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+    assert!(
+        output.status.success(),
+        "diagnostics failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("NEXUS analysis: not loaded"), "{stdout}");
+}
+
+#[test]
 fn diagnostics_migrates_an_oversized_builtin_rule() {
     let temp_dir =
         std::env::temp_dir().join(format!("securitai-cli-diagnostics-{}", std::process::id()));
