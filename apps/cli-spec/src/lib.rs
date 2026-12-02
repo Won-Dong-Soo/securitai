@@ -13,9 +13,10 @@ use std::path::PathBuf;
     version,
     about = "securitai — local security engine with optional on-device AI",
     long_about = "securitai runs a local detection engine over endpoint, web, network and \
-behaviour events. Premium loads the on-device AI bundles by default; pass --no-ai to \
-run rule-only, or --ai-only to require the AI analyzers for HTTP. Phase 1 is observe-only: \
-decisions are recorded and shown, never enforced against the operating system."
+behaviour events. The on-device AI bundles load by default on every tier; pass --no-ai to \
+run rule-only, or --ai-only to require the AI analyzers for HTTP. Premium adds advanced \
+policy controls. Phase 1 is observe-only: decisions are recorded and shown, never enforced \
+against the operating system."
 )]
 pub struct Cli {
     /// Override the database path (default: macOS Application Support).

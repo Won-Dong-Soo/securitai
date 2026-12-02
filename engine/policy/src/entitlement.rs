@@ -17,9 +17,15 @@ pub trait Entitlement: Send + Sync {
         self.has_premium()
     }
 
-    /// Local AI analysis is a Premium capability.
+    /// Local AI analysis is enabled on every tier by default.
+    ///
+    /// This gates the embedded semantic HTTP model, which always ships with
+    /// the engine. The external static/NEXUS bundles remain Premium and are
+    /// gated by [`Self::has_premium`]. Operators opt out of all local AI with
+    /// `--no-ai`; a build with a metered AI entitlement may override this
+    /// method to gate the embedded model again.
     fn allows_ai_analysis(&self) -> bool {
-        self.has_premium()
+        true
     }
 }
 
@@ -72,12 +78,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn free_tier_has_no_premium_capabilities() {
+    fn free_tier_gates_only_the_premium_policy_features() {
         let free = FreeEntitlement;
         assert_eq!(free.tier(), "free");
         assert!(!free.has_premium());
         assert!(!free.allows_advanced_policy());
-        assert!(!free.allows_ai_analysis());
+        assert!(free.allows_ai_analysis());
     }
 
     #[test]

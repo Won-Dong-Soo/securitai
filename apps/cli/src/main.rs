@@ -1006,7 +1006,7 @@ fn handle_license(
                     }
                 );
                 println!(
-                    "note             the Free tier is fully functional; Premium loads local AI automatically, and --no-ai opts out"
+                    "note             local AI loads automatically on every tier; --no-ai opts out, and Premium adds advanced policy controls"
                 );
             }
             Ok(EXIT_OK)
@@ -1199,7 +1199,7 @@ async fn handle_proxy(
                     );
                 }
             }
-            let ai_summary = engine.ai_state().summary();
+            let ai_summary = engine.ai_summary();
             let nexus_summary = engine.nexus_state().map(|state| state.summary());
             let proxy = Arc::new(Proxy::new(engine, config));
             let ca = proxy.ca_path();

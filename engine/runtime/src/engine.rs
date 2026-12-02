@@ -293,12 +293,12 @@ impl SecurityEngine {
                 (Arc::new(licensed) as Arc<dyn Entitlement>, state)
             }
         };
-        // AI is a Premium capability and is on by default for Premium. The
-        // only way to run rule-only is an explicit opt-out (`--no-ai`, mapped
-        // to `EngineConfig.no_ai`). Explicit bundle paths still win; when
-        // neither path is supplied, use the conventional local bundles.
+        // The embedded semantic model is on by default on every tier. The
+        // external static and NEXUS bundles remain Premium and are resolved
+        // only when the licence grants Premium; explicit paths still win.
+        // `--no-ai` remains the single opt-out for both paths.
         if !config.no_ai
-            && entitlement.allows_ai_analysis()
+            && entitlement.has_premium()
             && config.models_dir.is_none()
             && config.nexus_bundle.is_none()
         {
@@ -325,13 +325,13 @@ impl SecurityEngine {
             match config.models_dir.clone() {
                 None => AiState::Disabled {
                     reason: format!(
-                        "no model bundle found; Premium normally loads one automatically from {} or the default location",
+                        "no static model bundle found; AI normally loads one automatically from {} or the default location",
                         securitai_ai::MODELS_ENV
                     ),
                 },
-                Some(dir) if !entitlement.allows_ai_analysis() => AiState::Locked {
+                Some(dir) if !entitlement.has_premium() => AiState::Locked {
                     model_path: dir.display().to_string(),
-                    reason: "AI analysis requires a licence that allows it".to_string(),
+                    reason: "the external static bundle requires Premium".to_string(),
                 },
                 Some(dir) => match StaticModelAnalyzer::load(&dir) {
                     Ok(analyzer) => {
@@ -353,19 +353,19 @@ impl SecurityEngine {
                 },
             }
         };
-        // The NEXUS A–F models (eight graphs) are a separate bundle with its
-        // own licence gate. They are loaded in addition to the HTTP classifier,
-        // never instead of it, and the same operator opt-out disables both.
+        // The NEXUS A–F models (eight graphs) are a separate Premium bundle.
+        // They are loaded in addition to the HTTP classifier, never instead of
+        // it, and the same operator opt-out disables both.
         let mut nexus = None;
         if !config.no_ai {
             if let Some(dir) = config.nexus_bundle.clone() {
-                if !entitlement.allows_ai_analysis() {
+                if !entitlement.has_premium() {
                     storage.append_audit(
                         "engine",
                         "engine.nexus",
                         None,
                         "skipped",
-                        Some("NEXUS bundle configured but the licence forbids AI analysis"),
+                        Some("NEXUS bundle configured but the licence is not Premium"),
                     )?;
                 } else {
                     match Runner::load(&dir) {
@@ -566,7 +566,7 @@ impl SecurityEngine {
     /// Human-readable model state for status/diagnostics. The static HTTP
     /// classifier and NEXUS are separate bundles, so report both rather than
     /// saying "disabled" merely because the static bundle is absent.
-    fn ai_summary(&self) -> String {
+    pub fn ai_summary(&self) -> String {
         let summary = if self.semantic_active {
             "active: ai-http-semantic (embedded character n-gram model)".to_string()
         } else {
@@ -1175,7 +1175,7 @@ pub fn unavailable_capabilities() -> Vec<String> {
         "OS-level execution blocking: needs com.apple.developer.endpoint-security.client (Apple approval), a notarised system extension and root; decisions are recorded, never enforced".to_string(),
         "Automatic quarantine on a decision: same enforcement hook is missing; only explicit `securitai quarantine add` is available".to_string(),
         "System-wide network filtering: needs a Network Extension content filter; the DNS proxy and HTTP proxy only protect traffic sent through them".to_string(),
-        "Local AI inference: Premium loads the configured or conventional model bundles automatically; pass --no-ai to run without it".to_string(),
+        "Local AI inference: the configured or conventional model bundles load automatically on every tier; pass --no-ai to run without them".to_string(),
         "Desktop GUI (SwiftUI/Tauri): not built; the loopback web dashboard is the shipped UI".to_string(),
         "Automatic update download: verification, apply and rollback are implemented, fetching is left to the operator".to_string(),
         "TLS interception in the web proxy: it terminates plain HTTP only".to_string(),
@@ -1446,7 +1446,9 @@ mod tests {
         let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
         let result = engine.evaluate(&http_event("q=hello")).unwrap();
         assert_eq!(result.decision(), PolicyDecision::Allow);
-        assert_eq!(result.assessment.analysis_source, "rules");
+        // Free runs the embedded semantic model alongside the rules; external
+        // Premium bundles are not auto-discovered.
+        assert_eq!(result.assessment.analysis_source, "rules+ai-http-semantic");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1630,17 +1632,23 @@ mod tests {
         config.models_dir = None;
         let engine = SecurityEngine::bootstrap(config).unwrap();
         assert!(matches!(engine.ai_state(), AiState::Disabled { .. }));
+        // The embedded semantic model is independent of the external bundle
+        // and runs on the Free tier.
         assert_eq!(
             engine.status().unwrap().analysis_sources,
-            vec!["rules".to_string()]
+            vec!["rules".to_string(), "ai-http-semantic".to_string()]
         );
         drop(engine);
 
-        // A Free licence must not load a model even when one is configured.
+        // A Free licence does not load the external static bundle.
         let mut config = EngineConfig::with_data_dir(&dir);
         config.models_dir = Some(dir.join("bundle"));
         let engine = SecurityEngine::bootstrap(config).unwrap();
         assert!(matches!(engine.ai_state(), AiState::Locked { .. }));
+        assert_eq!(
+            engine.status().unwrap().analysis_sources,
+            vec!["rules".to_string(), "ai-http-semantic".to_string()]
+        );
         drop(engine);
 
         // Premium plus a broken bundle reports the failure instead of guessing.

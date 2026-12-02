@@ -236,7 +236,9 @@ mod tests {
         let entitlement = entitlement_from_cache(None, None, "dev-1", now());
         assert_eq!(entitlement.tier(), "free");
         assert!(!entitlement.has_premium());
-        assert!(!entitlement.allows_ai_analysis());
+        assert!(!entitlement.allows_advanced_policy());
+        // Local AI is available without a licence; `--no-ai` is the opt-out.
+        assert!(entitlement.allows_ai_analysis());
     }
 
     #[test]
