@@ -1091,6 +1091,14 @@ fn request_text(request: &ParsedRequest, include_headers: bool) -> String {
         // Attacks hide in arbitrary headers (X-Api-Key, X-Client-Trace, ...),
         // so every header is analysed instead of a fixed allow-list.
         for (name, value) in request.headers.iter().take(MAX_ANALYSIS_HEADERS) {
+            // Browser Origin/Referer URLs point at the site the request is
+            // already addressed to.  Their private-IP authority is not an
+            // SSRF target; keeping it made every LAN login look like
+            // `http://192.168.` metadata access.  Cross-origin values stay in
+            // the analysis text and are still inspected.
+            if is_same_origin_browser_header(name, value, request) {
+                continue;
+            }
             raw.push('\n');
             raw.push_str(&name.to_ascii_lowercase());
             raw.push_str(": ");
@@ -1177,6 +1185,27 @@ fn request_text(request: &ParsedRequest, include_headers: bool) -> String {
         .take(MAX_ANALYSIS_TEXT)
         .collect::<String>()
         .replace('\0', "\\0")
+}
+
+/// Host of an absolute URL in a browser `Origin`/`Referer` header.
+fn header_url_host(value: &str) -> Option<String> {
+    let (_, rest) = value.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map(|(host, _)| host).unwrap_or(rest)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    (!host.is_empty()).then(|| normalized_host(host))
+}
+
+/// True for a browser header whose URL authority is this request's own host.
+fn is_same_origin_browser_header(name: &str, value: &str, request: &ParsedRequest) -> bool {
+    if !name.eq_ignore_ascii_case("origin") && !name.eq_ignore_ascii_case("referer") {
+        return false;
+    }
+    header_url_host(value).is_some_and(|host| host == normalized_host(&request.host))
 }
 
 /// Full request text for deterministic rules (includes high-signal headers).
@@ -1508,6 +1537,31 @@ mod tests {
         assert!(request_semantic(&form)
             .to_lowercase()
             .contains("' or '1'='1"));
+    }
+
+    #[test]
+    fn same_origin_private_origin_and_referer_are_not_ssrf_payloads() {
+        let request = parse_head(
+            b"POST / HTTP/1.1\r\nHost: 192.168.45.85:8787\r\nOrigin: http://192.168.45.85:8787\r\nReferer: http://192.168.45.85:8787/\r\n",
+            &HttpLimits::default(),
+            "http",
+            "192.168.45.85:8787",
+        )
+        .unwrap();
+        let analysis = request_analysis(&request);
+        assert!(
+            !analysis.contains("http://192.168."),
+            "same-origin browser URL leaked into rule analysis: {analysis}"
+        );
+
+        let cross_origin = parse_head(
+            b"POST / HTTP/1.1\r\nHost: app.example.com\r\nOrigin: http://192.168.45.85:8787\r\n",
+            &HttpLimits::default(),
+            "http",
+            "app.example.com",
+        )
+        .unwrap();
+        assert!(request_analysis(&cross_origin).contains("http://192.168."));
     }
 
     #[test]
