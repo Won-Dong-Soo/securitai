@@ -4002,5 +4002,237 @@
       "source": "builtin:securitai",
       "license": "Proprietary"
     }
+  },
+  {
+    "id": "sec.smb.admin-share-executable",
+    "name": "Executable staged on an SMB administrative share",
+    "version": 1,
+    "description": "CREATE or WRITE of an executable or script beneath ADMIN$, IPC$, or a drive-letter administrative share. This is the PsExec-style service staging pattern.",
+    "enabled": true,
+    "priority": 92,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.protocol",
+        "op": "equals",
+        "value": "smb"
+      },
+      {
+        "field": "features.smb_direction",
+        "op": "equals",
+        "value": "request"
+      },
+      {
+        "field": "features.smb_command",
+        "op": "in",
+        "value": [
+          "CREATE",
+          "WRITE"
+        ]
+      },
+      {
+        "field": "features.smb_admin_share",
+        "op": "equals",
+        "value": true
+      },
+      {
+        "field": "features.smb_executable",
+        "op": "equals",
+        "value": true
+      }
+    ],
+    "risk_score": 92,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.smb.shadow-copy-enumeration",
+    "name": "SMB shadow copy enumeration",
+    "version": 1,
+    "description": "FSCTL_SRV_ENUMERATE_SNAPSHOTS can precede shadow-copy deletion, a common ransomware step, but is also used by backup software.",
+    "enabled": true,
+    "priority": 78,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.protocol",
+        "op": "equals",
+        "value": "smb"
+      },
+      {
+        "field": "features.smb_direction",
+        "op": "equals",
+        "value": "request"
+      },
+      {
+        "field": "features.smb_ioctl",
+        "op": "equals",
+        "value": "FSCTL_SRV_ENUMERATE_SNAPSHOTS"
+      }
+    ],
+    "risk_score": 78,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.smb.fsrvp-shadow-copy",
+    "name": "SMB FSRVP shadow copy control",
+    "version": 1,
+    "description": "An IOCTL carrying the File Server Remote VSS Protocol interface GUID, used to create or delete shadow copies remotely.",
+    "enabled": true,
+    "priority": 86,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.protocol",
+        "op": "equals",
+        "value": "smb"
+      },
+      {
+        "field": "features.smb_direction",
+        "op": "equals",
+        "value": "request"
+      },
+      {
+        "field": "features.smb_fsrvp",
+        "op": "equals",
+        "value": true
+      }
+    ],
+    "risk_score": 86,
+    "severity": "critical",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.smb.pass-the-hash",
+    "name": "SMB NTLM pass-the-hash candidate",
+    "version": 1,
+    "description": "NTLMSSP AUTHENTICATE with a 24-byte NT response and no LM response: the classic pass-the-hash shape, also seen in legacy NTLMv1 environments.",
+    "enabled": true,
+    "priority": 74,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.protocol",
+        "op": "equals",
+        "value": "smb"
+      },
+      {
+        "field": "features.smb_pass_the_hash",
+        "op": "equals",
+        "value": true
+      }
+    ],
+    "risk_score": 74,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.smb.service-pipe",
+    "name": "SMB service-control named pipe",
+    "version": 1,
+    "description": "CREATE of a service, registry, SAM, LSA or task-scheduler named pipe over IPC$. Remote administration and lateral-movement tools use these interfaces.",
+    "enabled": true,
+    "priority": 72,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.protocol",
+        "op": "equals",
+        "value": "smb"
+      },
+      {
+        "field": "features.smb_direction",
+        "op": "equals",
+        "value": "request"
+      },
+      {
+        "field": "features.smb_command",
+        "op": "equals",
+        "value": "CREATE"
+      },
+      {
+        "field": "features.smb_pipe",
+        "op": "in",
+        "value": [
+          "svcctl",
+          "winreg",
+          "samr",
+          "lsarpc",
+          "atsvc",
+          "spoolss",
+          "netlogon"
+        ]
+      }
+    ],
+    "risk_score": 72,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.smb.smb1-legacy",
+    "name": "Legacy SMB1 session",
+    "version": 1,
+    "description": "SMB1 is deprecated and lacks the SMB2/3 security model; its presence is worth reviewing even when the command is benign.",
+    "enabled": true,
+    "priority": 40,
+    "event_types": [
+      "network_connection"
+    ],
+    "match_mode": "all",
+    "conditions": [
+      {
+        "field": "features.protocol",
+        "op": "equals",
+        "value": "smb"
+      },
+      {
+        "field": "features.smb_version",
+        "op": "equals",
+        "value": 1
+      }
+    ],
+    "risk_score": 45,
+    "severity": "medium",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
   }
 ]

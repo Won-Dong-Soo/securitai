@@ -1144,12 +1144,16 @@ async fn handle_tcp(
             listen,
             upstream,
             observe,
+            smb,
             duration,
         } => {
             let engine = Arc::new(open_engine(db)?);
             let mut config = TcpProxyConfig::new(listen, upstream);
             if observe {
                 config = config.observe();
+            }
+            if smb {
+                config = config.with_smb();
             }
             let ai_label = if engine.ai_active() {
                 "rules + TCP semantic AI"
@@ -1166,6 +1170,12 @@ async fn handle_tcp(
                     if observe { "observe" } else { "enforce" }
                 );
                 println!("plaintext payload inspection ({ai_label}); BLOCK closes the flow");
+                if smb {
+                    println!(
+                        "SMB mode: SMB1/SMB2 framing + share/path/access/IOCTL/NTLMSSP metadata; \
+SMB3 encrypted or compressed frames are opaque"
+                    );
+                }
             }
             if duration == 0 {
                 std::future::pending::<()>().await;
@@ -1185,6 +1195,12 @@ async fn handle_tcp(
                     stats.bytes_forwarded,
                     stats.errors
                 );
+                if smb {
+                    println!(
+                        "smb frames {}  opaque {}  parse errors {}",
+                        stats.smb_frames, stats.smb_opaque, stats.smb_errors
+                    );
+                }
             }
             Ok(EXIT_OK)
         }

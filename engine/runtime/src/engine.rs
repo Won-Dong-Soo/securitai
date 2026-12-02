@@ -3,7 +3,9 @@
 use crate::adaptive::AdaptiveHoldTracker;
 use crate::status::{Diagnostics, PlatformInfo, StatusSnapshot};
 use crate::EngineError;
-use securitai_ai::{SemanticHttpAnalyzer, StaticModelAnalyzer, TcpSemanticAnalyzer};
+use securitai_ai::{
+    SemanticHttpAnalyzer, SmbStructuralAnalyzer, StaticModelAnalyzer, TcpSemanticAnalyzer,
+};
 use securitai_context::{BehaviorAnalyzer, BehaviorConfig, ContextConfig, ContextStore};
 use securitai_core::{
     validate_event, EnforcementMode, EngineConfig, EventSource, EventType, SecurityEvent, Severity,
@@ -131,6 +133,9 @@ pub struct SecurityEngine {
     /// The embedded TCP payload model is an additional signal for plaintext
     /// TCP flows.  It abstains for every non-TCP event.
     tcp_semantic_active: bool,
+    /// The embedded structured SMB model scores parsed SMB event features and
+    /// abstains for every non-SMB event.
+    smb_structural_active: bool,
     /// The A–F bundle, when one is configured and executable.
     nexus: Option<NexusState>,
     /// Bounded behaviour context used for incident grouping (Phase 5).
@@ -513,6 +518,39 @@ impl SecurityEngine {
             }
         }
 
+        // SMB is a separate structural model: it scores the parser's named
+        // features and connection sequence, never raw SMB bytes.  Encrypted
+        // SMB3 messages abstain because their command is opaque.
+        let mut smb_structural_active = false;
+        if !config.no_ai && entitlement.allows_ai_analysis() {
+            match SmbStructuralAnalyzer::from_embedded() {
+                Ok(analyzer) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.smb_structural",
+                        None,
+                        "success",
+                        Some(&format!(
+                            "{} {} loaded from embedded weights",
+                            analyzer.id(),
+                            analyzer.model_version()
+                        )),
+                    )?;
+                    analyzers.push(Box::new(analyzer));
+                    smb_structural_active = true;
+                }
+                Err(error) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.smb_structural",
+                        None,
+                        "failure",
+                        Some(&error.to_string()),
+                    )?;
+                }
+            }
+        }
+
         // AI-only is not a degraded mode: starting without a model would
         // silently leave every HTTP transaction to the rule analyzer, which is
         // the opposite of what the operator asked for.
@@ -559,6 +597,7 @@ impl SecurityEngine {
             ai,
             semantic_active,
             tcp_semantic_active,
+            smb_structural_active,
             nexus,
             context: Mutex::new(ContextStore::new(ContextConfig::default())),
             behavior: Mutex::new(BehaviorAnalyzer::new(BehaviorConfig::default())),
@@ -601,6 +640,7 @@ impl SecurityEngine {
         matches!(self.ai, AiState::Active { .. })
             || self.semantic_active
             || self.tcp_semantic_active
+            || self.smb_structural_active
             || self.nexus.is_some()
     }
 
@@ -616,6 +656,11 @@ impl SecurityEngine {
         }
         if self.tcp_semantic_active {
             parts.push("active: ai-tcp-semantic (embedded TCP payload n-gram model)".to_string());
+        }
+        if self.smb_structural_active {
+            parts.push(
+                "active: ai-smb-structural (embedded structured SMB event model)".to_string(),
+            );
         }
         let summary = parts.join("; ");
         match &self.nexus {
@@ -1504,7 +1549,7 @@ mod tests {
         // Premium bundles are not auto-discovered.
         assert_eq!(
             result.assessment.analysis_source,
-            "rules+ai-http-semantic+ai-tcp-semantic"
+            "rules+ai-http-semantic+ai-tcp-semantic+ai-smb-structural"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1729,6 +1774,7 @@ mod tests {
                 "rules".to_string(),
                 "ai-http-semantic".to_string(),
                 "ai-tcp-semantic".to_string(),
+                "ai-smb-structural".to_string(),
             ]
         );
         drop(engine);
@@ -1744,6 +1790,7 @@ mod tests {
                 "rules".to_string(),
                 "ai-http-semantic".to_string(),
                 "ai-tcp-semantic".to_string(),
+                "ai-smb-structural".to_string(),
             ]
         );
         drop(engine);
@@ -1766,6 +1813,7 @@ mod tests {
                 "rules".to_string(),
                 "ai-http-semantic".to_string(),
                 "ai-tcp-semantic".to_string(),
+                "ai-smb-structural".to_string(),
             ]
         );
         assert!(!status

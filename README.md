@@ -12,7 +12,7 @@
 |---|---|---|
 | 이벤트 스키마 | 동작 | 11종 이벤트, 유형별 필수 필드 검증, 크기/깊이/키 제한 |
 | Event Engine | 동작 | 비동기 우선순위 큐, 중복 제거, 재시도, dead-letter, 지연 측정 |
-| Rule Engine | 동작 | 선언형 JSON 규칙 38종(HTTP 가드레일 28종·511 conditions) 내장, all/any 결합, 우선순위, 충돌 검사, SHA-256 무결성 |
+| Rule Engine | 동작 | 선언형 JSON 규칙 47종(HTTP 가드레일 28종·SMB 전용 6종 포함) 내장, all/any 결합, 우선순위, 충돌 검사, SHA-256 무결성 |
 | Risk Engine | 동작 | 분석기 trait, 가중·상호보강 집계(평균 아님), 실패 시 불확실성 상승 |
 | Policy Engine | 동작 | Free 기본 정책, allow/log/hold/block, 이벤트 유형별 실패 폴백, entitlement 게이트 |
 | Storage | 동작 | SQLite 마이그레이션, 트랜잭션, 보존, JSON 내보내기, 해시 체인 감사 로그, 무결성 검사 |
@@ -20,8 +20,9 @@
 | 격리 (수동) | 동작 | `quarantine add/list/restore/delete` — 복사 후 해시 검증, 명시 요청 없으면 원본 보존, 복원 시 덮어쓰기 거부 |
 | 웹 방어 | 동작 | HTTP/1.1 파서(스머글링 거부, 크기 제한) + 역프록시(`proxy run`) + semantic AI/가드레일. `block`은 403, `hold`는 통과·기록. 3중 percent/HTML/Unicode 디코딩, NUL/비ASCII 안전 처리 |
 | HTTP AI | 동작(Premium) | `ai-http-semantic` 길이 정규화 L2 로지스틱(2–5 character n-gram, 69,720 weights, threshold 0.8888). 헤더 제외 페이로드 문서, 쿠키 제외로 세션 ID 과적합 방지, 쿼리·본문이 없는 요청은 판단하지 않음(path-only 과적합 방지). held-out 96.89%/FP 0.37%, 규칙 결합 벤치마크 100.00% |
-| TCP 방어 | 동작 | 평문 TCP 게이트웨이(`tcp run`). 양방향 chunk 검사, 1KB tail로 경계 분할 signature 보존, **기본 enforce**에서 BLOCK 시 연결 종료. `--observe`는 기록 후 전달, `--no-ai`는 규칙만 사용 |
+| TCP 방어 | 동작 | 평문 TCP 게이트웨이(`tcp run`). 양방향 chunk 검사, 1KB tail로 경계 분할 signature 보존, **기본 enforce**에서 BLOCK 시 연결 종료. `--observe`는 기록 후 전달, `--no-ai`는 규칙만 사용. `--smb`는 SMB1/SMB2 프레이밍·메타데이터를 파싱하고 관리 공유 실행 파일 쓰기를 기본 차단 |
 | TCP AI | 동작 | `ai-tcp-semantic` 임베디드 L2 로지스틱(2–5 character n-gram, 24,844 weights, threshold 0.76). `NetworkConnection` + `protocol=tcp`에만 적용하고, client → server의 출력 가능한 payload만 채점. 합성 held-out 877/877 공격 탐지·정상 0/1,123 오탐, probe 15/15. 실제 TCP 캡처 벤치마크는 아님 |
+| SMB AI | 동작 | `ai-smb-structural` 임베디드 구조화 로지스틱(76개 명명 feature, 58 weights, threshold 0.5). SMB 파서의 command/share/path/access/IOCTL/NTLMSSP + 연결 단위 sequence만 사용하고 원시 바이너리는 보지 않음. 합성 held-out 504/504 공격 탐지·정상 0/1,702 오탐, probe 10/10. SMB3 암호화/압축(`opaque`)과 서버 응답은 abstain |
 | 미들웨어 WAF | 동작 | `securitai-waf::parse_head` + `inspect`로 애플리케이션 내부 검사 |
 | 네트워크 관찰 | 동작 | 로컬 DNS 포워더(`net dns`, 차단 시 NXDOMAIN) + `netstat` TCP 연결 수집(`net connections`) |
 | 행동 분석 | 동작 | 문맥 저장(상한·TTL), 프로세스 폭주 탐지(`system_behavior` 이벤트), 사건(incident) 그룹화 + `incidents` |
@@ -117,6 +118,51 @@ Windows x86_64(MSVC)는 동일 소스로 CLI 크로스 빌드와 GUI(`securitai-
 enforce 통계는 `connections 5 / blocked 2 / held 0 / forwarded bytes 24 / errors 0`이었습니다. 같은 AI payload를 `--observe`로 보내면 upstream까지 전달되고 `held 1`로 기록됐으며, `--no-ai`에서는 동일 payload가 통과해 `blocked 0 / held 0`이었습니다. 따라서 차이는 TCP semantic AI 경로에서 발생했습니다.
 
 TCP 모델은 외부 학습 프로젝트에서 10,000 train / 2,000 calibration / 2,000 held-out으로 학습했으며, held-out은 합성 프로토콜 payload입니다. 운영 TCP 트래픽 성능을 보장하는 수치는 아니므로 실제 캡처로 재학습·보정하기 전에는 `--observe`를 권장합니다.
+
+### SMB 검사 — `tcp run --smb` (2026-12-02)
+
+`--smb`를 주면 4바이트 Direct TCP 프레이밍(`0x00` + 3바이트 길이)을 복원해 SMB2 64바이트 헤더를 파싱합니다. TCP read가 프레임을 쪼개도 재조립하고, 한 프레임에 `NextCommand`로 붙은 compound 메시지도 각각 검사합니다. 연결 단위로 `TreeId → share`, `FileId → path`를 기억해 이후 `WRITE`/`SET_INFO`/`IOCTL`/`CLOSE`가 어느 파일을 건드리는지 해석합니다.
+
+| SMB2 커맨드 | 추출·검사 항목 |
+|---|---|
+| NEGOTIATE | dialect(0x0202/0x0210/0x0300/0x0302/0x0311), signing 요구, capability |
+| SESSION_SETUP | NTLMSSP Type 1/2/3, LM/NT response 길이, pass-the-hash 형태(24-byte NT, no LM) |
+| TREE_CONNECT | UNC 경로와 share, `ADMIN$`/`IPC$`/드라이브 `$` 관리 공유 판정 |
+| CREATE | 경로, ADS(`:`), 실행 확장자, `DesiredAccess`, `CreateDisposition`, `FILE_DELETE_ON_CLOSE`, named pipe |
+| READ / WRITE | `FileId`, offset, length; **파일 본문은 검사하지 않음** |
+| SET_INFO | `FileRenameInformation` 대상 이름, `FileDispositionInformation` 삭제 플래그 |
+| IOCTL | `CtlCode` 이름, FSRVP 인터페이스 GUID, `FSCTL_SRV_ENUMERATE_SNAPSHOTS` |
+| CLOSE | `FileId` 정리 |
+
+기본 규칙 `sec.smb.admin-share-executable`은 관리 공유(`ADMIN$`, `IPC$`, `C$` 등) 아래 실행 파일·스크립트의 `CREATE`/`WRITE`를 **block**합니다. 섀도 복사본 열거/FSRVP, 서비스 제어 파이프(`svcctl`, `winreg`, `samr` 등), pass-the-hash 형태, SMB1 세션은 `review`로 기록합니다. `--observe`에서는 동일 결정이 `held`로 남고 트래픽은 전달됩니다.
+
+`ai-smb-structural`은 이 파서가 만든 구조화 feature를 채점합니다. 명령·share 종류·경로/확장자·access mask·create disposition·IOCTL·NTLMSSP 형태에 더해, 같은 TCP 연결에서 앞서 본 `admin tree`, `write`, `exec write`, `shadow`, `service pipe`, `rename exec`를 sequence feature로 사용합니다. 그래서 관리 공유의 문서 읽기와 PsExec식 `ADMIN$` 실행 파일 staging, 정상 문서 rename과 `.locked`/`.encrypted` 랜섬웨어 rename을 구분합니다. 후자는 기본 규칙에 해당 signature가 없어도 AI 단독으로 **block**될 수 있습니다. SMB3 암호화/압축 프레임은 명령이 보이지 않으므로 채점하지 않고 `opaque`로만 계수합니다.
+
+SMB 모델은 외부 학습 프로젝트에서 2,500 fit trace(10,835 이벤트) / 500 calibration trace / 500 held-out trace로 학습했고, held-out은 공격 504/504 탐지·정상 1,702건 오탐 0, probe 10/10입니다. 정상 서비스 조회(`svcctl`), 소프트웨어 배포용 실행 파일 쓰기, 문서 rename, 임시 파일 삭제, 백업 스냅샷을 hard negative로 포함했습니다. 합성 SMB 시나리오 기반이며 실제 운영 SMB 캡처 벤치마크가 아니므로, 실제 공유에서 `--observe`로 오탐을 먼저 측정하는 것이 좋습니다.
+
+#### SMB AI 추론 성능 (2026-12-02, macOS arm64)
+
+Apple M4, rustc 1.98.1, release 빌드에서 이벤트당 200,000회씩 3회 측정했습니다. feature 추출·로지스틱 채점·evidence/detail 생성까지 포함한 `RiskAnalyzer::analyze` 전체 경로이며, 규칙 엔진·네트워크·디스크 I/O는 제외한 CPU 단일 코어 수치입니다.
+
+| 시나리오 | 판정 | p50 (µs) | p95 (µs) | 처리량 (events/s) |
+|---|---|---:|---:|---:|
+| 정상 문서 읽기 | normal | 2.38–2.46 | 2.54–3.04 | 310k–324k |
+| 정상 문서 rename | normal | 2.54–2.58 | 2.71–2.75 | 300k–306k |
+| 관리 공유 실행 파일 | attack | 2.67–2.71 | 2.83–3.33 | 287k–293k |
+| 랜섬웨어 rename | attack | 2.62–2.67 | 3.04–3.33 | 286k–294k |
+
+```bash
+cargo run --release -p securitai-ai --example smb_bench
+```
+
+이 수치는 SMB 게이트웨이의 전체 처리량이 아니라 모델 추론 오버헤드입니다. 실제 처리량은 디스크 지연, 프레임 크기, upstream 응답 시간에 좌우됩니다.
+
+```bash
+# SMB 파일 서버 앞단 (예: 445로 포워딩)
+cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9445 --upstream 127.0.0.1:445 --smb
+```
+
+한계: SMB3 암호화(`0xFD`)·압축(`0xFC`) 프레임은 헤더만 보고 `opaque`로 계수하며 내용을 검사하지 않습니다. SMB1은 32바이트 헤더만 파싱하고 명령별 body는 해석하지 않습니다. 1 MiB를 넘는 메시지는 앞 64 KiB만 검사한 뒤 나머지를 스트리밍합니다. 서명 검증이나 세션 키 복원은 하지 않으므로, 암호화된 공유의 실제 파일 내용은 이 게이트웨이의 검사 범위 밖입니다.
 
 ### 과적합 검증 — 학습에 없던 코퍼스 (2026-11-30 실측)
 
@@ -220,6 +266,9 @@ cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9000 --upstream 127.0.0
 # 먼저 관찰하려면 --observe, 규칙만 사용하려면 --no-ai
 cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379 --observe
 
+# SMB 파일 서버 앞단: SMB1/SMB2 프레이밍 + share/path/access/IOCTL/NTLMSSP 검사
+cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9445 --upstream 127.0.0.1:445 --smb
+
 # 선택형 베타: 같은 클라이언트의 최근 hold가 누적되면 다음 hold를 block으로 승격
 cargo run -p securitai-cli -- proxy run --listen 127.0.0.1:8787 --upstream 127.0.0.1:8080 --adaptive-hold
 
@@ -280,7 +329,7 @@ engine/core        공통 도메인 타입(이벤트 스키마, 검증, 해시, 
 engine/event       비동기 이벤트 엔진(큐, 중복 제거, 지표)
 engine/rules       선언형 규칙 엔진 + 내장 규칙 28종(HTTP 18종)
 engine/risk        위험도 분석기 trait + 집계기
-engine/ai          로컬 모델 번들 로더 + HTTP/TCP semantic 추론 (오프라인)
+engine/ai          로컬 모델 번들 로더 + HTTP/TCP semantic/SMB structural 추론 (오프라인)
 engine/policy      정책 엔진 + Free 기본 정책 + entitlement 게이트
 engine/storage     SQLite 저장소, 감사 로그, 보존, 내보내기, 격리/사건/라이선스 캐시
 engine/enforcement capability 정직 보고 + 복사 기반 격리 저장소
@@ -342,3 +391,5 @@ root가 필요한 시스템 경로 설치는 하지 않습니다. `SECURITAI_PRE
 - HTTP semantic 모델은 쿠키를 제외합니다. 쿠키만으로 라벨된 공격 5건과 바이너리 역직렬화 2건은 미탐입니다.
 - TCP semantic 모델은 합성 protocol payload로 학습했습니다. 실제 운영 프로토콜별 정상·공격 분포로 재검증하기 전에는 enforce 기본값을 그대로 운영 환경에 적용하지 말고 `--observe`로 오탐을 먼저 측정해야 합니다.
 - TCP AI는 client → server 방향만 채점합니다. 서버 응답은 기존 규칙으로 검사하며, 암호화된 TCP와 binary protocol은 검사 범위 밖입니다.
+- SMB 검사는 `--smb`를 명시해야 동작합니다. SMB3 암호화/압축 프레임은 `opaque`로 계수만 하고, SMB1은 헤더 수준만 보며, READ/WRITE 파일 본문·SMB 서명·SMB over QUIC는 검사하지 않습니다.
+- SMB structural AI는 합성 시나리오로 학습했습니다. sequence는 TCP 연결 단위이므로 연결이 끊기면 초기화되고, 암호화된 SMB3 안의 명령은 보이지 않아 abstain합니다. 실제 운영 공유의 정상·공격 분포로 재검증하기 전에는 `--observe`를 권장합니다.

@@ -328,6 +328,9 @@ pub enum TcpCommand {
         /// Record blocking decisions but forward the flow.
         #[arg(long, default_value_t = false)]
         observe: bool,
+        /// Parse SMB1/SMB2 framing and inspect SMB metadata (opt-in).
+        #[arg(long, default_value_t = false)]
+        smb: bool,
         /// Stop after N seconds (0 = run until interrupted).
         #[arg(long, default_value_t = 0)]
         duration: u64,

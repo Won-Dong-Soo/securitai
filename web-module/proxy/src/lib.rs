@@ -20,6 +20,7 @@
 //! * `enforce = false` (observe) turns every block into a hold: the traffic is
 //!   forwarded and the decision is recorded as what *would* have happened.
 
+mod smb;
 pub mod tcp;
 pub mod tls;
 

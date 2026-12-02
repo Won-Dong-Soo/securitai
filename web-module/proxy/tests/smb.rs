@@ -1,0 +1,434 @@
+//! End-to-end tests for `tcp run --smb`.
+//!
+//! Each test drives a real proxy with a loopback upstream.  Frames are built by
+//! hand so the assertions are about wire bytes and decisions, not a parser API.
+
+use securitai_proxy::{TcpProxy, TcpProxyConfig, TcpProxyHandle};
+use securitai_tests::TestWorkspace;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const COMMAND_TREE_CONNECT: u16 = 0x0003;
+const COMMAND_CREATE: u16 = 0x0005;
+const COMMAND_WRITE: u16 = 0x0009;
+const COMMAND_SET_INFO: u16 = 0x0011;
+const FLAG_RESPONSE: u32 = 0x0000_0001;
+
+struct Upstream {
+    addr: SocketAddr,
+    received: Arc<AtomicUsize>,
+}
+
+async fn upstream() -> Upstream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = [0u8; 8192];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(400), socket.read(&mut buffer)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(read)) => {
+                    count.fetch_add(read, Ordering::SeqCst);
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        let _ = socket.shutdown().await;
+    });
+    Upstream { addr, received }
+}
+
+async fn start(upstream: SocketAddr, smb: bool) -> (TcpProxyHandle, TestWorkspace) {
+    let workspace = TestWorkspace::new("smb-gateway");
+    let engine = Arc::new(workspace.engine());
+    let mut config = TcpProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream);
+    config.read_timeout = Duration::from_secs(2);
+    if smb {
+        config = config.with_smb();
+    }
+    let proxy = Arc::new(TcpProxy::new(engine, config));
+    let handle = proxy.bind().await.unwrap();
+    (handle, workspace)
+}
+
+fn utf16(value: &str) -> Vec<u8> {
+    value
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+fn transport(message: &[u8]) -> Vec<u8> {
+    let length = message.len() as u32;
+    let mut frame = vec![0u8, 0, 0, 0];
+    frame[1..4].copy_from_slice(&length.to_be_bytes()[1..]);
+    frame.extend_from_slice(message);
+    frame
+}
+
+fn smb2(command: u16, flags: u32, message_id: u64, tree_id: u32, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![0u8; 64];
+    message[..4].copy_from_slice(&[0xFE, b'S', b'M', b'B']);
+    message[4..6].copy_from_slice(&64u16.to_le_bytes());
+    message[12..14].copy_from_slice(&command.to_le_bytes());
+    message[16..20].copy_from_slice(&flags.to_le_bytes());
+    message[24..32].copy_from_slice(&message_id.to_le_bytes());
+    message[36..40].copy_from_slice(&tree_id.to_le_bytes());
+    message[40..48].copy_from_slice(&11u64.to_le_bytes());
+    message.extend_from_slice(body);
+    message
+}
+
+fn tree_connect(path: &str) -> Vec<u8> {
+    let encoded = utf16(path);
+    let mut body = vec![0u8; 8];
+    body[0..2].copy_from_slice(&9u16.to_le_bytes());
+    body[4..6].copy_from_slice(&72u16.to_le_bytes());
+    body[6..8].copy_from_slice(&(encoded.len() as u16).to_le_bytes());
+    body.extend_from_slice(&encoded);
+    transport(&smb2(COMMAND_TREE_CONNECT, 0, 1, 0, &body))
+}
+
+fn tree_connect_response(tree_id: u32) -> Vec<u8> {
+    let mut body = vec![0u8; 16];
+    body[0..2].copy_from_slice(&9u16.to_le_bytes());
+    body[3] = 1; // disk share
+    transport(&smb2(
+        COMMAND_TREE_CONNECT,
+        FLAG_RESPONSE,
+        1,
+        tree_id,
+        &body,
+    ))
+}
+
+fn create(name: &str, message_id: u64, tree_id: u32) -> Vec<u8> {
+    transport(&create_message(name, message_id, tree_id, 0))
+}
+
+fn create_message(name: &str, message_id: u64, tree_id: u32, next: u32) -> Vec<u8> {
+    let encoded = utf16(name);
+    let mut body = vec![0u8; 56];
+    body[0..2].copy_from_slice(&57u16.to_le_bytes());
+    body[24..28].copy_from_slice(&0x0012_019Fu32.to_le_bytes());
+    body[36..40].copy_from_slice(&1u32.to_le_bytes()); // FILE_OPEN
+    body[44..46].copy_from_slice(&120u16.to_le_bytes());
+    body[46..48].copy_from_slice(&(encoded.len() as u16).to_le_bytes());
+    body.extend_from_slice(&encoded);
+
+    let mut message = smb2(COMMAND_CREATE, 0, message_id, tree_id, &body);
+    if next != 0 {
+        message[20..24].copy_from_slice(&next.to_le_bytes());
+    }
+    message
+}
+
+fn create_response(file_id: [u8; 16], message_id: u64, tree_id: u32) -> Vec<u8> {
+    let mut body = vec![0u8; 80];
+    body[0..2].copy_from_slice(&89u16.to_le_bytes());
+    body[64..80].copy_from_slice(&file_id);
+    transport(&smb2(
+        COMMAND_CREATE,
+        FLAG_RESPONSE,
+        message_id,
+        tree_id,
+        &body,
+    ))
+}
+
+fn write(file_id: [u8; 16], message_id: u64, tree_id: u32) -> Vec<u8> {
+    let mut body = vec![0u8; 48];
+    body[0..2].copy_from_slice(&49u16.to_le_bytes());
+    body[4..8].copy_from_slice(&4u32.to_le_bytes());
+    body[16..32].copy_from_slice(&file_id);
+    transport(&smb2(COMMAND_WRITE, 0, message_id, tree_id, &body))
+}
+
+fn set_info_rename(file_id: [u8; 16], new_name: &str, message_id: u64, tree_id: u32) -> Vec<u8> {
+    let encoded = utf16(new_name);
+    let mut rename = vec![0u8; 20];
+    rename[0] = 1; // ReplaceIfExists
+    rename[16..20].copy_from_slice(&(encoded.len() as u32).to_le_bytes());
+    rename.extend_from_slice(&encoded);
+
+    let mut body = vec![0u8; 32];
+    body[0..2].copy_from_slice(&33u16.to_le_bytes());
+    body[2] = 1; // SMB2_0_INFO_FILE
+    body[3] = 0x0A; // FileRenameInformation
+    body[4..8].copy_from_slice(&(rename.len() as u32).to_le_bytes());
+    body[8..10].copy_from_slice(&96u16.to_le_bytes());
+    body[16..32].copy_from_slice(&file_id);
+    body.extend_from_slice(&rename);
+    transport(&smb2(COMMAND_SET_INFO, 0, message_id, tree_id, &body))
+}
+
+fn compound(messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut chain = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let start = chain.len();
+        chain.extend_from_slice(message);
+        if index + 1 < messages.len() {
+            while chain.len() % 8 != 0 {
+                chain.push(0);
+            }
+            let next = (chain.len() - start) as u32;
+            chain[start + 20..start + 24].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    transport(&chain)
+}
+
+#[tokio::test]
+async fn benign_smb_frames_are_forwarded() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let frames = [
+        tree_connect("\\\\server\\public"),
+        create("docs\\report.txt", 2, 5),
+    ];
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &frames {
+        client.write_all(frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let expected: usize = frames.iter().map(Vec::len).sum();
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().smb_frames, 2);
+    assert_eq!(handle.stats().blocked, 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn executable_on_admin_share_is_blocked_by_default() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    client
+        .write_all(&tree_connect("\\\\server\\ADMIN$"))
+        .await
+        .unwrap();
+    client.write_all(&tree_connect_response(5)).await.unwrap();
+    client
+        .write_all(&create("payload.exe", 2, 5))
+        .await
+        .unwrap();
+
+    let mut response = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 0, "the blocked SMB flow should be closed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The TREE_CONNECT request/response were already complete and allowed;
+    // only the CREATE carrying `payload.exe` must be withheld.
+    assert_eq!(upstream.received.load(Ordering::SeqCst), 106 + 84);
+    assert_eq!(handle.stats().blocked, 1);
+    assert_eq!(handle.stats().smb_frames, 3);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ai_blocks_a_ransomware_rename_without_a_matching_rule() {
+    let upstream = upstream().await;
+    let (handle, workspace) = start(upstream.addr, true).await;
+    let file_id = [9u8; 16];
+    let frames = [
+        tree_connect("\\\\server\\finance"),
+        tree_connect_response(5),
+        create("finance\\q3.docx", 2, 5),
+        create_response(file_id, 2, 5),
+        write(file_id, 3, 5),
+    ];
+    let expected: usize = frames.iter().map(Vec::len).sum();
+
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &frames {
+        client.write_all(frame).await.unwrap();
+    }
+    client
+        .write_all(&set_info_rename(file_id, "finance\\q3.docx.locked", 4, 5))
+        .await
+        .unwrap();
+
+    let mut response = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 0, "the blocked SMB flow should be closed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().blocked, 1);
+    assert_eq!(handle.stats().smb_frames, 6);
+
+    // The deterministic rules have no ransomware-rename signature, so only
+    // the embedded structural model can have produced this decision.
+    let engine = workspace.engine();
+    let detections = engine.storage().list_detections(10).unwrap();
+    let detection = detections
+        .iter()
+        .find(|detection| detection.analysis_source.contains("ai-smb-structural"))
+        .expect("the SMB structural analyzer must contribute to the decision");
+    assert_eq!(detection.decision.as_str(), "block");
+    assert!(
+        detection.matched_rule_ids.is_empty(),
+        "the ransomware rename unexpectedly matched a rule: {:?}",
+        detection.matched_rule_ids
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn observe_mode_records_create_and_resolved_write() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+    // Rebuild the handle in observe mode: shutdown the enforce one first.
+    handle.shutdown().await;
+
+    let workspace = TestWorkspace::new("smb-observe");
+    let engine = Arc::new(workspace.engine());
+    let config = TcpProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr)
+        .with_smb()
+        .observe();
+    let proxy = Arc::new(TcpProxy::new(engine, config));
+    let handle = proxy.bind().await.unwrap();
+
+    let file_id = [7u8; 16];
+    let frames = [
+        tree_connect("\\\\server\\ADMIN$"),
+        tree_connect_response(5),
+        create("payload.exe", 2, 5),
+        create_response(file_id, 2, 5),
+        write(file_id, 3, 5),
+    ];
+    let expected: usize = frames.iter().map(Vec::len).sum();
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &frames {
+        client.write_all(frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().held, 2, "CREATE and WRITE are both held");
+    assert_eq!(handle.stats().blocked, 0);
+    assert_eq!(handle.stats().smb_frames, 5);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_frame_split_across_tcp_reads_is_reassembled() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let frame = tree_connect("\\\\server\\public");
+    let (first, second) = frame.split_at(10);
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    client.write_all(first).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.write_all(second).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(upstream.received.load(Ordering::SeqCst), frame.len());
+    assert_eq!(handle.stats().smb_frames, 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn compound_messages_are_all_inspected() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    client
+        .write_all(&tree_connect("\\\\server\\ADMIN$"))
+        .await
+        .unwrap();
+    client.write_all(&tree_connect_response(5)).await.unwrap();
+
+    let benign = create_message("notes.txt", 10, 5, 136);
+    let malicious = create_message("payload.exe", 11, 5, 0);
+    let frame = compound(&[benign, malicious]);
+    client.write_all(&frame).await.unwrap();
+
+    let mut response = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read, 0,
+        "a blocked message in the compound must close the flow"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(upstream.received.load(Ordering::SeqCst), 106 + 84);
+    assert_eq!(handle.stats().blocked, 1);
+    assert_eq!(
+        handle.stats().smb_frames,
+        4,
+        "both compound messages are parsed"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn encrypted_smb3_frame_is_forwarded_and_counted_as_opaque() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let mut message = vec![0u8; 52];
+    message[..4].copy_from_slice(&[0xFD, b'S', b'M', b'B']);
+    let frame = transport(&message);
+
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    client.write_all(&frame).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(upstream.received.load(Ordering::SeqCst), frame.len());
+    assert_eq!(handle.stats().smb_opaque, 1);
+    assert_eq!(handle.stats().blocked, 0);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn without_the_smb_flag_the_same_flow_is_not_blocked() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, false).await;
+
+    let frames = [
+        tree_connect("\\\\server\\ADMIN$"),
+        tree_connect_response(5),
+        create("payload.exe", 2, 5),
+    ];
+    let expected: usize = frames.iter().map(Vec::len).sum();
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &frames {
+        client.write_all(frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().blocked, 0);
+    assert_eq!(handle.stats().smb_frames, 0);
+
+    handle.shutdown().await;
+}

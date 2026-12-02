@@ -1,0 +1,288 @@
+{
+  "model_version": "smb-structural-20261207",
+  "trained_at": "2026-12-02T16:05:37.447443+00:00",
+  "threshold": 0.5,
+  "calibration": {
+    "threshold": 0.5,
+    "attacks": 522,
+    "detected": 522,
+    "recall": 1.0,
+    "normals": 1694,
+    "false_positives": 0,
+    "false_positive_rate": 0.0
+  },
+  "heldout": {
+    "threshold": 0.5,
+    "samples": 2206,
+    "attacks": 504,
+    "detected": 504,
+    "recall": 1.0,
+    "normals": 1702,
+    "false_positives": 0,
+    "false_positive_rate": 0.0,
+    "by_category": {
+      "attack": {
+        "total": 1085,
+        "attacks": 504,
+        "detected": 504,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "benign": {
+        "total": 1121,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      }
+    },
+    "by_scenario": {
+      "acl_tooling": {
+        "total": 66,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "admin_exec": {
+        "total": 72,
+        "attacks": 48,
+        "detected": 48,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "admin_text_read": {
+        "total": 80,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "ads_hiding": {
+        "total": 90,
+        "attacks": 60,
+        "detected": 60,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "anonymous_session": {
+        "total": 105,
+        "attacks": 35,
+        "detected": 35,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "backup_fsrvp": {
+        "total": 36,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "backup_snapshot": {
+        "total": 132,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "credential_theft": {
+        "total": 112,
+        "attacks": 84,
+        "detected": 84,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "delete_after_write": {
+        "total": 116,
+        "attacks": 29,
+        "detected": 29,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "file_read": {
+        "total": 132,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "file_write": {
+        "total": 125,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "pipe_monitor": {
+        "total": 48,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "psexec_staging": {
+        "total": 324,
+        "attacks": 180,
+        "detected": 180,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "ransomware_rename": {
+        "total": 155,
+        "attacks": 31,
+        "detected": 31,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "rename_document": {
+        "total": 120,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "service_query": {
+        "total": 100,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "shadow_copy": {
+        "total": 111,
+        "attacks": 37,
+        "detected": 37,
+        "recall": 1.0,
+        "false_positives": 0
+      },
+      "smb1_legacy": {
+        "total": 100,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "software_deployment": {
+        "total": 72,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      },
+      "temp_delete": {
+        "total": 110,
+        "attacks": 0,
+        "detected": 0,
+        "recall": 0.0,
+        "false_positives": 0
+      }
+    }
+  },
+  "probes": {
+    "total": 10,
+    "correct": 10,
+    "rows": [
+      {
+        "name": "benign doc read",
+        "label": "normal",
+        "probability": 0.000744,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "name": "benign admin text read",
+        "label": "normal",
+        "probability": 0.001376,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "name": "benign snapshot backup",
+        "label": "normal",
+        "probability": 0.002406,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "name": "benign document rename",
+        "label": "normal",
+        "probability": 0.064371,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "name": "attack admin executable",
+        "label": "attack",
+        "probability": 0.995385,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "name": "attack ransomware rename",
+        "label": "attack",
+        "probability": 0.988843,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "name": "attack FSRVP",
+        "label": "attack",
+        "probability": 0.987473,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "name": "attack service pipe",
+        "label": "attack",
+        "probability": 0.516129,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "name": "attack pass-the-hash",
+        "label": "attack",
+        "probability": 0.994348,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "name": "attack ADS executable",
+        "label": "attack",
+        "probability": 0.990961,
+        "predicted": "attack",
+        "correct": true
+      }
+    ]
+  },
+  "corpus": {
+    "fit_traces": 2500,
+    "calibration_traces": 500,
+    "heldout_traces": 500,
+    "benign_scenarios": [
+      "benign_read",
+      "benign_write",
+      "benign_backup",
+      "benign_fsrvp",
+      "benign_admin_read",
+      "benign_pipe_monitor",
+      "benign_service_query",
+      "benign_software_share",
+      "benign_rename",
+      "benign_temp_delete",
+      "benign_acl",
+      "benign_smb1"
+    ],
+    "attack_scenarios": [
+      "attack_psexec",
+      "attack_admin_exec",
+      "attack_ransom_rename",
+      "attack_shadow",
+      "attack_cred_theft",
+      "attack_ads",
+      "attack_anonymous_session",
+      "attack_delete_after_write"
+    ],
+    "note": "Synthetic structured SMB event corpus; not a production SMB capture benchmark."
+  }
+}
