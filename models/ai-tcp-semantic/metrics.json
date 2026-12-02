@@ -1,0 +1,289 @@
+{
+  "model_version": "tcp-logistic-20261206",
+  "trained_at": "2026-12-02T14:40:48.223440+00:00",
+  "threshold": 0.76,
+  "calibration": {
+    "threshold": 0.76,
+    "calibrated_threshold": 0.3482050784870851,
+    "minimum_threshold": 0.76,
+    "attacks": 912,
+    "detected": 912,
+    "recall": 1.0,
+    "normals": 1088,
+    "false_positives": 0,
+    "false_positive_rate": 0.0
+  },
+  "heldout": {
+    "threshold": 0.76,
+    "attacks": 877,
+    "detected": 877,
+    "recall": 1.0,
+    "normals": 1123,
+    "false_positives": 0,
+    "false_positive_rate": 0.0,
+    "by_category": {
+      "attack_command": {
+        "total": 95,
+        "detected": 95,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_crlf": {
+        "total": 68,
+        "detected": 68,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_deserialization": {
+        "total": 62,
+        "detected": 62,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_ldap": {
+        "total": 82,
+        "detected": 82,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_nosql": {
+        "total": 61,
+        "detected": 61,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_sqli": {
+        "total": 101,
+        "detected": 101,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_ssrf": {
+        "total": 94,
+        "detected": 94,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_ssti": {
+        "total": 83,
+        "detected": 83,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_traversal": {
+        "total": 81,
+        "detected": 81,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_webshell": {
+        "total": 69,
+        "detected": 69,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "attack_xss": {
+        "total": 81,
+        "detected": 81,
+        "false_positives": 0,
+        "recall": 1.0
+      },
+      "benign_generic": {
+        "total": 60,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_hard": {
+        "total": 35,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_http": {
+        "total": 168,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_ldap": {
+        "total": 16,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_redis": {
+        "total": 250,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_short": {
+        "total": 146,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_smtp": {
+        "total": 257,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_sql": {
+        "total": 179,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      },
+      "benign_ssh": {
+        "total": 12,
+        "detected": 0,
+        "false_positives": 0,
+        "recall": 0.0
+      }
+    }
+  },
+  "probes": {
+    "total": 15,
+    "correct": 15,
+    "rows": [
+      {
+        "label": "normal",
+        "payload": "PING\r\n",
+        "probability": 0.018824,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "PONG\r\n",
+        "probability": 0.177504,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "OK\r\n",
+        "probability": 0.206729,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "PING 12345\r\n",
+        "probability": 0.018277,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "220 mail.example.com ESMTP ready\r\n",
+        "probability": 0.056193,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "GET /api/items?page=2 HTTP/1.1\r\nHost: app.example.com\r\n\r\n",
+        "probability": 0.02494,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "SELECT id, name FROM users WHERE id = 42",
+        "probability": 0.003121,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "hello world",
+        "probability": 0.155063,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "normal",
+        "payload": "SELECT * FROM users WHERE name = 'alice'",
+        "probability": 0.011337,
+        "predicted": "normal",
+        "correct": true
+      },
+      {
+        "label": "attack",
+        "payload": "username=admin&password=x' OR '1'='1",
+        "probability": 0.990247,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "label": "attack",
+        "payload": "; id",
+        "probability": 0.790278,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "label": "attack",
+        "payload": "../../../../etc/passwd",
+        "probability": 0.965917,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "label": "attack",
+        "payload": "name={{7*7}}",
+        "probability": 0.949031,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "label": "attack",
+        "payload": "GET /etc/passwd HTTP/1.1\r\n\r\n",
+        "probability": 0.887366,
+        "predicted": "attack",
+        "correct": true
+      },
+      {
+        "label": "attack",
+        "payload": "url=http://169.254.169.254/latest/meta-data/",
+        "probability": 0.980495,
+        "predicted": "attack",
+        "correct": true
+      }
+    ]
+  },
+  "corpus": {
+    "train": 10000,
+    "calibration": 2000,
+    "heldout": 2000,
+    "normal_generators": [
+      "redis",
+      "smtp",
+      "sql",
+      "ldap",
+      "http",
+      "ssh",
+      "generic",
+      "short",
+      "short",
+      "hard"
+    ],
+    "attack_categories": [
+      "command",
+      "crlf",
+      "deserialization",
+      "ldap",
+      "nosql",
+      "sqli",
+      "ssrf",
+      "ssti",
+      "traversal",
+      "webshell",
+      "xss"
+    ],
+    "note": "Synthetic protocol-aware TCP payload corpus; not a production TCP capture benchmark."
+  }
+}

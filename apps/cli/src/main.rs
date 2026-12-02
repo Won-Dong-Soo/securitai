@@ -10,12 +10,12 @@ use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
 use securitai_cli_spec::{
     AgentCommand, AgentServiceCommand, Cli, Command, DashboardCommand, EventsCommand,
     LicenseCommand, ModelCommand, NetCommand, NexusCommand, PolicyCommand, ProxyCommand,
-    QuarantineCommand, RulesCommand, TransactionsCommand, UpdateCommand,
+    QuarantineCommand, RulesCommand, TcpCommand, TransactionsCommand, UpdateCommand,
 };
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
 use securitai_enforcement::{platform_capabilities, QuarantineItem, QuarantineStore};
-use securitai_proxy::{Proxy, ProxyConfig};
+use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
 use securitai_rules::{load_rules, Rule};
 use securitai_runtime::{SecurityEngine, StatusSnapshot};
 use securitai_storage::{LicenseCacheEntry, QuarantinedFileRecord};
@@ -175,6 +175,7 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
         Command::Transactions { command } => handle_transactions(db.as_deref(), command, json),
         Command::Nexus { command } => handle_nexus(command, json),
         Command::Proxy { command } => handle_proxy(db.as_deref(), command, json).await,
+        Command::Tcp { command } => handle_tcp(db.as_deref(), command, json).await,
         Command::Net { command } => handle_net(db.as_deref(), command, json).await,
         Command::Update { command } => handle_update(command, json),
         Command::Dashboard { command } => handle_dashboard(db.as_deref(), command, json).await,
@@ -1127,6 +1128,63 @@ fn handle_license(
                     securitai_licensing::active_public_key_hex()
                 );
                 println!("warning: anyone with this build can mint a licence; do not ship the development key");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+async fn handle_tcp(
+    db: Option<&Path>,
+    command: TcpCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        TcpCommand::Run {
+            listen,
+            upstream,
+            observe,
+            duration,
+        } => {
+            let engine = Arc::new(open_engine(db)?);
+            let mut config = TcpProxyConfig::new(listen, upstream);
+            if observe {
+                config = config.observe();
+            }
+            let ai_label = if engine.ai_active() {
+                "rules + TCP semantic AI"
+            } else {
+                "rules"
+            };
+            let proxy = Arc::new(TcpProxy::new(engine, config));
+            let handle = proxy.bind().await?;
+            if !json {
+                println!(
+                    "TCP gateway listening on {} -> {} ({})",
+                    handle.local_addr,
+                    upstream,
+                    if observe { "observe" } else { "enforce" }
+                );
+                println!("plaintext payload inspection ({ai_label}); BLOCK closes the flow");
+            }
+            if duration == 0 {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(duration)).await;
+            }
+            let stats = handle.stats();
+            handle.shutdown().await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "connections {}  blocked {}  held {}  forwarded bytes {}  errors {}",
+                    stats.connections,
+                    stats.blocked,
+                    stats.held,
+                    stats.bytes_forwarded,
+                    stats.errors
+                );
             }
             Ok(EXIT_OK)
         }

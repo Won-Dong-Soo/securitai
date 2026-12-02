@@ -3,7 +3,7 @@
 use crate::adaptive::AdaptiveHoldTracker;
 use crate::status::{Diagnostics, PlatformInfo, StatusSnapshot};
 use crate::EngineError;
-use securitai_ai::{SemanticHttpAnalyzer, StaticModelAnalyzer};
+use securitai_ai::{SemanticHttpAnalyzer, StaticModelAnalyzer, TcpSemanticAnalyzer};
 use securitai_context::{BehaviorAnalyzer, BehaviorConfig, ContextConfig, ContextStore};
 use securitai_core::{
     validate_event, EnforcementMode, EngineConfig, EventSource, EventType, SecurityEvent, Severity,
@@ -128,6 +128,9 @@ pub struct SecurityEngine {
     ai: AiState,
     /// The embedded semantic HTTP model is the primary AI signal when loaded.
     semantic_active: bool,
+    /// The embedded TCP payload model is an additional signal for plaintext
+    /// TCP flows.  It abstains for every non-TCP event.
+    tcp_semantic_active: bool,
     /// The A–F bundle, when one is configured and executable.
     nexus: Option<NexusState>,
     /// Bounded behaviour context used for incident grouping (Phase 5).
@@ -476,6 +479,40 @@ impl SecurityEngine {
             }
         }
 
+        // TCP is a separate payload model: HTTP features (path, method and
+        // cookies) do not exist on a raw TCP stream, and the TCP corpus was
+        // trained on protocol messages instead.  It is loaded independently and
+        // only applies to `NetworkConnection` events with protocol=tcp.
+        let mut tcp_semantic_active = false;
+        if !config.no_ai && entitlement.allows_ai_analysis() {
+            match TcpSemanticAnalyzer::from_embedded() {
+                Ok(analyzer) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.tcp_semantic",
+                        None,
+                        "success",
+                        Some(&format!(
+                            "{} {} loaded from embedded weights",
+                            analyzer.id(),
+                            analyzer.model_version()
+                        )),
+                    )?;
+                    analyzers.push(Box::new(analyzer));
+                    tcp_semantic_active = true;
+                }
+                Err(error) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.tcp_semantic",
+                        None,
+                        "failure",
+                        Some(&error.to_string()),
+                    )?;
+                }
+            }
+        }
+
         // AI-only is not a degraded mode: starting without a model would
         // silently leave every HTTP transaction to the rule analyzer, which is
         // the opposite of what the operator asked for.
@@ -521,6 +558,7 @@ impl SecurityEngine {
             license_state,
             ai,
             semantic_active,
+            tcp_semantic_active,
             nexus,
             context: Mutex::new(ContextStore::new(ContextConfig::default())),
             behavior: Mutex::new(BehaviorAnalyzer::new(BehaviorConfig::default())),
@@ -560,18 +598,26 @@ impl SecurityEngine {
     /// Whether any local model (static classifier, semantic HTTP model or
     /// NEXUS) is contributing.
     pub fn ai_active(&self) -> bool {
-        matches!(self.ai, AiState::Active { .. }) || self.semantic_active || self.nexus.is_some()
+        matches!(self.ai, AiState::Active { .. })
+            || self.semantic_active
+            || self.tcp_semantic_active
+            || self.nexus.is_some()
     }
 
     /// Human-readable model state for status/diagnostics. The static HTTP
     /// classifier and NEXUS are separate bundles, so report both rather than
     /// saying "disabled" merely because the static bundle is absent.
     pub fn ai_summary(&self) -> String {
-        let summary = if self.semantic_active {
-            "active: ai-http-semantic (embedded character n-gram model)".to_string()
+        let mut parts = Vec::new();
+        if self.semantic_active {
+            parts.push("active: ai-http-semantic (embedded character n-gram model)".to_string());
         } else {
-            self.ai.summary()
-        };
+            parts.push(self.ai.summary());
+        }
+        if self.tcp_semantic_active {
+            parts.push("active: ai-tcp-semantic (embedded TCP payload n-gram model)".to_string());
+        }
+        let summary = parts.join("; ");
         match &self.nexus {
             Some(nexus) => format!("{summary}; NEXUS: {}", nexus.summary()),
             None => summary,
@@ -1201,6 +1247,14 @@ mod tests {
             .with_feature("query", query)
     }
 
+    fn tcp_event(payload: &str) -> SecurityEvent {
+        SecurityEvent::new(EventSource::Network, EventType::NetworkConnection)
+            .with_feature("remote_address", "127.0.0.1")
+            .with_feature("protocol", "tcp")
+            .with_feature("direction", "request")
+            .with_feature("semantic", format!("\n{payload}"))
+    }
+
     #[test]
     fn bootstrap_seeds_rules_and_policy() {
         let dir = workspace();
@@ -1448,7 +1502,42 @@ mod tests {
         assert_eq!(result.decision(), PolicyDecision::Allow);
         // Free runs the embedded semantic model alongside the rules; external
         // Premium bundles are not auto-discovered.
-        assert_eq!(result.assessment.analysis_source, "rules+ai-http-semantic");
+        assert_eq!(
+            result.assessment.analysis_source,
+            "rules+ai-http-semantic+ai-tcp-semantic"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tcp_semantic_model_contributes_to_network_connections() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        // This payload is not in any built-in TCP rule condition.  The decision
+        // therefore proves that the TCP model is wired in, rather than merely
+        // observing a payload the deterministic rules already block.
+        let result = engine.evaluate(&tcp_event("x=1; base64 -d")).unwrap();
+        assert!(result
+            .assessment
+            .analysis_source
+            .contains("ai-tcp-semantic"));
+        assert!(
+            result.outcome.matched_rule_ids.is_empty(),
+            "the test payload unexpectedly matched a rule: {:?}",
+            result.outcome.matched_rule_ids
+        );
+        assert_eq!(result.decision(), PolicyDecision::Block);
+        let contribution = result
+            .assessment
+            .contributions
+            .iter()
+            .find(|entry| entry.analyzer == "ai-tcp-semantic")
+            .expect("the TCP semantic analyzer must run for a TCP event");
+        assert!(
+            contribution.risk_score >= 80.0,
+            "unexpected TCP semantic risk: {}",
+            contribution.risk_score
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1636,7 +1725,11 @@ mod tests {
         // and runs on the Free tier.
         assert_eq!(
             engine.status().unwrap().analysis_sources,
-            vec!["rules".to_string(), "ai-http-semantic".to_string()]
+            vec![
+                "rules".to_string(),
+                "ai-http-semantic".to_string(),
+                "ai-tcp-semantic".to_string(),
+            ]
         );
         drop(engine);
 
@@ -1647,7 +1740,11 @@ mod tests {
         assert!(matches!(engine.ai_state(), AiState::Locked { .. }));
         assert_eq!(
             engine.status().unwrap().analysis_sources,
-            vec!["rules".to_string(), "ai-http-semantic".to_string()]
+            vec![
+                "rules".to_string(),
+                "ai-http-semantic".to_string(),
+                "ai-tcp-semantic".to_string(),
+            ]
         );
         drop(engine);
 
@@ -1665,7 +1762,11 @@ mod tests {
         // a broken exported bundle must not disable the AI-centred HTTP path.
         assert_eq!(
             status.analysis_sources,
-            vec!["rules".to_string(), "ai-http-semantic".to_string()]
+            vec![
+                "rules".to_string(),
+                "ai-http-semantic".to_string(),
+                "ai-tcp-semantic".to_string(),
+            ]
         );
         assert!(!status
             .unavailable_capabilities

@@ -2,7 +2,7 @@
 
 로컬 중심 보안 플랫폼. 파일·프로그램 실행, 웹 요청, 네트워크 통신, 시스템 행동을 **하나의 이벤트 스키마**로 정규화하고, 규칙 기반 탐지 → 위험도 평가 → 정책 결정의 단일 파이프라인으로 처리합니다.
 
-현재 상태: **Phase 0–9 구현 완료 + HTTP 공격 탐지 강화 (관찰 모드 / observe-only)**. HTTP 요청은 **페이로드 전용 L2 로지스틱 semantic AI + 28종 가드레일 규칙**으로 판정합니다. 학습에 전혀 쓰지 않은 독립 벤치마크 10,000건(NAS 프록시 실측, AI+규칙 하이브리드)에서 **정확도 100.00%, 공격 탐지 100.00%(7,000/7,000), 정상 오탐 0.00%(0/3,000)** 를 기록했습니다. CLI는 macOS/Linux에서 빌드·실행 검증, Windows MSVC는 크로스 컴파일로 검증합니다. Tauri 데스크톱 콘솔은 macOS `.app` 번들(47MB)을 빌드했고, Windows는 CLI sidecar `.exe`(26MB)와 NSIS/MSI 설정을 준비했습니다.
+현재 상태: **Phase 0–9 구현 완료 + HTTP/TCP 공격 탐지 강화**. HTTP 요청은 **페이로드 전용 L2 로지스틱 semantic AI + 28종 가드레일 규칙**으로 판정합니다. 학습에 전혀 쓰지 않은 독립 벤치마크 10,000건(NAS 프록시 실측, AI+규칙 하이브리드)에서 **정확도 100.00%, 공격 탐지 100.00%(7,000/7,000), 정상 오탐 0.00%(0/3,000)** 를 기록했습니다. TCP 게이트웨이(`tcp run`)도 평문 payload를 규칙 + TCP 전용 semantic AI로 검사하며 **기본 동작은 차단**이고, `--observe`를 명시해야 관찰 모드가 됩니다. OS 수준의 실행 차단은 여전히 observe-only입니다. CLI는 macOS/Linux에서 빌드·실행 검증, Windows MSVC는 크로스 컴파일로 검증했습니다. Tauri 데스크톱 콘솔은 macOS `.app` 번들(47MB)을 빌드했고, Windows는 CLI sidecar `.exe`(26MB)와 NSIS/MSI 설정을 준비했습니다.
 
 운영체제 수준의 실행 전 차단·자동 격리·시스템 전역 네트워크 필터는 macOS entitlement(Apple 승인) 없이는 불가능하므로 **구현하지 않았고, 구현한 것처럼 보고하지 않습니다**. 엔진은 `enforcement: enforce` 설정을 부트스트랩에서 거부합니다.
 
@@ -20,6 +20,8 @@
 | 격리 (수동) | 동작 | `quarantine add/list/restore/delete` — 복사 후 해시 검증, 명시 요청 없으면 원본 보존, 복원 시 덮어쓰기 거부 |
 | 웹 방어 | 동작 | HTTP/1.1 파서(스머글링 거부, 크기 제한) + 역프록시(`proxy run`) + semantic AI/가드레일. `block`은 403, `hold`는 통과·기록. 3중 percent/HTML/Unicode 디코딩, NUL/비ASCII 안전 처리 |
 | HTTP AI | 동작(Premium) | `ai-http-semantic` 길이 정규화 L2 로지스틱(2–5 character n-gram, 69,720 weights, threshold 0.8888). 헤더 제외 페이로드 문서, 쿠키 제외로 세션 ID 과적합 방지, 쿼리·본문이 없는 요청은 판단하지 않음(path-only 과적합 방지). held-out 96.89%/FP 0.37%, 규칙 결합 벤치마크 100.00% |
+| TCP 방어 | 동작 | 평문 TCP 게이트웨이(`tcp run`). 양방향 chunk 검사, 1KB tail로 경계 분할 signature 보존, **기본 enforce**에서 BLOCK 시 연결 종료. `--observe`는 기록 후 전달, `--no-ai`는 규칙만 사용 |
+| TCP AI | 동작 | `ai-tcp-semantic` 임베디드 L2 로지스틱(2–5 character n-gram, 24,844 weights, threshold 0.76). `NetworkConnection` + `protocol=tcp`에만 적용하고, client → server의 출력 가능한 payload만 채점. 합성 held-out 877/877 공격 탐지·정상 0/1,123 오탐, probe 15/15. 실제 TCP 캡처 벤치마크는 아님 |
 | 미들웨어 WAF | 동작 | `securitai-waf::parse_head` + `inspect`로 애플리케이션 내부 검사 |
 | 네트워크 관찰 | 동작 | 로컬 DNS 포워더(`net dns`, 차단 시 NXDOMAIN) + `netstat` TCP 연결 수집(`net connections`) |
 | 행동 분석 | 동작 | 문맥 저장(상한·TTL), 프로세스 폭주 탐지(`system_behavior` 이벤트), 사건(incident) 그룹화 + `incidents` |
@@ -29,7 +31,7 @@
 | 대시보드 | 동작 | `dashboard run` — loopback 전용, Bearer 토큰(0600 파일), Host/Origin/CSRF 검사. 조회 화면 + **모든 CLI 명령 제어**(감사 로그, 장기 실행 프로세스 감독) |
 | 플랫폼 추상화 | 동작 | `agents/platform` trait. macOS/Linux는 FSEvents+`ps`, Windows는 `notify`+`tasklist /fo csv` (Windows 빌드에서만 관찰 capability 보고) |
 | 서비스 설치 | 동작 | `agent service install/uninstall/status` — `~/Library/LaunchAgents` plist 생성 + `plutil -lint` 검증, **자동 로드 안 함** |
-| CLI | 동작 | status, scan, events, rules, policy, diagnostics, agent, quarantine, incidents, proxy, net, update, dashboard, license, model |
+| CLI | 동작 | status, scan, events, rules, policy, diagnostics, agent, quarantine, incidents, proxy, tcp, net, update, dashboard, license, model |
 | AI (로컬 추론) | 동작(Premium) | 사용자 제공 `static_classifier.joblib` → Rust 번들로 변환해 오프라인 추론. `ai-http-static` 분석기, sklearn과 확률 편차 2e-16로 일치. 모델 신뢰도 0.65 → 단독 차단 불가. `model status/score/verify` |
 
 ## 공격 트래픽 탐지 성능 (2026-11-30 실측)
@@ -101,6 +103,21 @@ Windows x86_64(MSVC)는 동일 소스로 CLI 크로스 빌드와 GUI(`securitai-
 - 정규화: percent·HTML·Unicode·백슬래시 이스케이프·전각·제로폭·SQL 주석을 3회 반복 디코딩하고, base64 토큰은 출력 가능한 텍스트일 때만 `[b64]` 뷰로 추가합니다. 쿠키·Authorization은 규칙용 `analysis`에만 넣고 semantic 문서에서는 제외합니다.
 - 오탐 2건은 hard-negative 검색어(`union select committee` 계열)입니다.
 
+### TCP 게이트웨이 실측 (2026-12-02)
+
+실제 `target/debug/securitai tcp run` 바이너리와 로컬 loopback echo upstream을 사용해, 단위 테스트가 아닌 실제 TCP 소켓으로 확인했습니다.
+
+| 시나리오 | 클라이언트 결과 | upstream 도달 | 판정 |
+|---|---|---|---|
+| 정상 `PING\r\n` | `PONG\r\n` | `PING` 2건 | 정상 전달 |
+| AI 전용 `x=1; base64 -d` | 연결 종료 | 도달하지 않음 | 차단 |
+| SQLi payload | 연결 종료 | 도달하지 않음 | 차단 |
+| 차단 후 정상 `PING` | `PONG\r\n` | 도달 | 프록시 계속 동작 |
+
+enforce 통계는 `connections 5 / blocked 2 / held 0 / forwarded bytes 24 / errors 0`이었습니다. 같은 AI payload를 `--observe`로 보내면 upstream까지 전달되고 `held 1`로 기록됐으며, `--no-ai`에서는 동일 payload가 통과해 `blocked 0 / held 0`이었습니다. 따라서 차이는 TCP semantic AI 경로에서 발생했습니다.
+
+TCP 모델은 외부 학습 프로젝트에서 10,000 train / 2,000 calibration / 2,000 held-out으로 학습했으며, held-out은 합성 프로토콜 payload입니다. 운영 TCP 트래픽 성능을 보장하는 수치는 아니므로 실제 캡처로 재학습·보정하기 전에는 `--observe`를 권장합니다.
+
 ### 과적합 검증 — 학습에 없던 코퍼스 (2026-11-30 실측)
 
 위 수치는 같은 생성기에서 나온 held-out이라 과적합을 배제하지 못합니다. 그래서 학습에 전혀 넣지 않은 페이로드로 두 세트를 따로 만들었습니다. 첫 측정에서 미학습 공격은 96.35%, 미학습 정상은 **오탐 90%**였습니다. 원인은 모델이 페이로드가 아니라 `GET /api/account` 같은 경로·메서드 자체를 공격 신호로 외운 것이었습니다(정상 요청 p=0.998).
@@ -148,6 +165,7 @@ python3 scripts/eval_proxy.py --corpus /tmp/corpus_full.json --split heldout --w
 - **자동 격리**: 같은 훅이 필요합니다. 수동 `quarantine add`만 가능합니다.
 - **시스템 전역 네트워크 필터**: Network Extension content filter가 필요합니다. DNS 프록시와 HTTP 프록시를 **거쳐가는 트래픽만** 보호합니다.
 - **TLS 종단 프록시**: 평문 HTTP만 검사합니다. HTTPS를 검사하려면 프록시가 인증서를 들고 TLS를 종단해야 하며, 이는 배포 결정 사항으로 남겼습니다.
+- **TCP TLS/바이너리 프로토콜 검사**: `tcp run`은 평문 애플리케이션 payload만 검사합니다. TLS bytes는 MITM 없이는 해독할 수 없고, 데이터베이스 wire format·binary RPC 같은 프로토콜은 별도 parser가 필요합니다. 이런 chunk에서는 TCP AI가 abstain하고 규칙만 적용됩니다.
 - **네트워크 이상 탐지 모델**: 함께 주신 `network_anomaly_detector.joblib`은 `src_ip_code`/`dst_ip_code`/`request_host_code` 정수 인코딩이 동봉되지 않아 입력을 재현할 수 없습니다. 추측값을 넣지 않고 미서빙으로 보고합니다(`model status`).
 - **남은 미탐 7건**: 바이너리 역직렬화 2건과 CSIC 라벨 5건입니다. 전자는 본문이 NUL 포함 바이너리로 제거되어 텍스트 모델이 볼 수 없고, 후자는 원 서버가 404/405로 거부하거나 쿠키 세션 문맥만으로 공격 라벨된 요청입니다.
 - **쿠키만으로 라벨된 공격**: 쿠키는 세션 ID 과적합을 막기 위해 semantic 문서에서 제외했습니다. `sec.http.sqli-cookie` 등 명시적 쿠키 페이로드 규칙이 담당하며, 쿠키 값 자체가 무작위인 CSIC 5건은 미탐입니다.
@@ -163,6 +181,7 @@ python3 scripts/eval_proxy.py --corpus /tmp/corpus_full.json --split heldout --w
 cargo build --workspace          # 디버그 빌드
 cargo build -p securitai-cli --release
 cargo test -p securitai-ai -p securitai-waf -p securitai-rules -p securitai-runtime  # 99 passed, 1 ignored
+cargo test -p securitai-proxy  # HTTP gateway + TCP gateway
 cargo check -p securitai-desktop
 cd apps/desktop && bun run build:unsigned   # macOS .app 번들
 ```
@@ -195,6 +214,11 @@ cargo run -p securitai-cli -- incidents
 
 # 웹 방어 프록시 (평문 HTTP, block=403 / hold=통과·기록)
 cargo run -p securitai-cli -- proxy run --listen 127.0.0.1:8787 --upstream 127.0.0.1:8080
+
+# TCP 게이트웨이 (평문 TCP, 기본 enforce: BLOCK 시 연결 종료)
+cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379
+# 먼저 관찰하려면 --observe, 규칙만 사용하려면 --no-ai
+cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379 --observe
 
 # 선택형 베타: 같은 클라이언트의 최근 hold가 누적되면 다음 hold를 block으로 승격
 cargo run -p securitai-cli -- proxy run --listen 127.0.0.1:8787 --upstream 127.0.0.1:8080 --adaptive-hold
@@ -256,7 +280,7 @@ engine/core        공통 도메인 타입(이벤트 스키마, 검증, 해시, 
 engine/event       비동기 이벤트 엔진(큐, 중복 제거, 지표)
 engine/rules       선언형 규칙 엔진 + 내장 규칙 28종(HTTP 18종)
 engine/risk        위험도 분석기 trait + 집계기
-engine/ai          로컬 모델 번들 로더 + TF-IDF/원-핫/OvR 추론 (오프라인)
+engine/ai          로컬 모델 번들 로더 + HTTP/TCP semantic 추론 (오프라인)
 engine/policy      정책 엔진 + Free 기본 정책 + entitlement 게이트
 engine/storage     SQLite 저장소, 감사 로그, 보존, 내보내기, 격리/사건/라이선스 캐시
 engine/enforcement capability 정직 보고 + 복사 기반 격리 저장소
@@ -265,7 +289,7 @@ engine/runtime     조합 루트(SecurityEngine) — 모듈을 연결하는 유�
 adapters/file      FSEvents 감시 + 필터 + 이벤트 매핑
 adapters/network   로컬 DNS 포워더 + netstat 연결 수집
 web-module/middleware  HTTP 파서/정규화 (WAF 코어, 프레임워크 비의존)
-web-module/proxy       HTTP 역프록시 (403 차단, hop-by-hop 처리, 본문 상한)
+web-module/proxy       HTTP 역프록시 (403 차단) + 평문 TCP 게이트웨이 (기본 차단)
 agents/platform    플랫폼 trait + 공용 관찰 루프 + `ps` 파서
 agents/macos       FSEvents + `ps` 관찰 + LaunchAgent 설치(`service.rs`)
 agents/linux       FSEvents(`inotify`) + `ps` 관찰
@@ -316,3 +340,5 @@ root가 필요한 시스템 경로 설치는 하지 않습니다. `SECURITAI_PRE
 - Windows 관찰은 크로스 컴파일만 검증했고 실제 Windows 호스트 실행은 미검증입니다.
 - Tauri GUI는 macOS `.app` 번들을 빌드했지만 실제 창 실행·서명·공증은 미검증입니다. Windows NSIS/MSI 번들은 Windows 호스트에서 빌드해야 합니다.
 - HTTP semantic 모델은 쿠키를 제외합니다. 쿠키만으로 라벨된 공격 5건과 바이너리 역직렬화 2건은 미탐입니다.
+- TCP semantic 모델은 합성 protocol payload로 학습했습니다. 실제 운영 프로토콜별 정상·공격 분포로 재검증하기 전에는 enforce 기본값을 그대로 운영 환경에 적용하지 말고 `--observe`로 오탐을 먼저 측정해야 합니다.
+- TCP AI는 client → server 방향만 채점합니다. 서버 응답은 기존 규칙으로 검사하며, 암호화된 TCP와 binary protocol은 검사 범위 밖입니다.

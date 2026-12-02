@@ -17,6 +17,7 @@ pub mod bundle;
 pub mod features;
 pub mod logistic;
 pub mod semantic;
+pub mod tcp_semantic;
 pub mod text;
 
 pub use analyzer::{
@@ -25,6 +26,7 @@ pub use analyzer::{
 pub use bundle::{Bundle, BundleError, ParityReport};
 pub use features::EventRow;
 pub use semantic::{request_document, SemanticError, SemanticHttpAnalyzer, SEMANTIC_ANALYZER_ID};
+pub use tcp_semantic::{TcpSemanticAnalyzer, TcpSemanticError, TCP_SEMANTIC_ANALYZER_ID};
 
 use std::path::PathBuf;
 

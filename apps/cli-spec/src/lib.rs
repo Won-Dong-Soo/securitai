@@ -109,6 +109,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ProxyCommand,
     },
+    /// Inline TCP gateway: inspect plaintext payloads and close blocked flows.
+    Tcp {
+        #[command(subcommand)]
+        command: TcpCommand,
+    },
     /// Network observation: local DNS proxy and TCP table sampling (Phase 4).
     Net {
         #[command(subcommand)]
@@ -308,6 +313,24 @@ pub enum ProxyCommand {
     Ca {
         #[arg(long)]
         ca_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TcpCommand {
+    /// Forward one upstream TCP service and inspect both directions.
+    Run {
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        listen: std::net::SocketAddr,
+        /// Plain TCP upstream, for example `127.0.0.1:6379`.
+        #[arg(long)]
+        upstream: std::net::SocketAddr,
+        /// Record blocking decisions but forward the flow.
+        #[arg(long, default_value_t = false)]
+        observe: bool,
+        /// Stop after N seconds (0 = run until interrupted).
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
     },
 }
 

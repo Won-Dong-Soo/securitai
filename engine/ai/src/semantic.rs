@@ -255,29 +255,37 @@ impl RiskAnalyzer for SemanticHttpAnalyzer {
 /// headers or cookies. JSON bodies and credential submissions are absent, so
 /// the analyser abstains for them and the rules decide.
 pub fn request_document(event: &SecurityEvent) -> String {
-    let semantic = event
-        .feature("semantic")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty());
-    let Some(semantic) = semantic else {
-        return String::new();
-    };
     // Cookies are high-entropy session identifiers, not payloads.  An earlier
     // model appended them and learned that any cookie-bearing short request
     // was an attack (p=1.0 for an unrelated JSESSIONID).  Explicit cookie
     // payloads are handled by the cookie rules; the semantic model stays on
     // the query/body payload so it generalises to new sessions.
+    payload_document(event)
+}
+
+/// The canonical semantic text carried by an event, independent of protocol.
+///
+/// HTTP middleware and the TCP gateway both put their visible payload here; an
+/// analyzer must abstain when it is absent rather than invent a document.
+pub fn payload_document(event: &SecurityEvent) -> String {
+    let Some(semantic) = event
+        .feature("semantic")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+    else {
+        return String::new();
+    };
     semantic.chars().take(16 * 1024).collect()
 }
 
-fn normalize(text: &str) -> String {
+pub(crate) fn normalize(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
 }
 
-fn ngrams(text: &str, low: usize, high: usize) -> Vec<String> {
+pub(crate) fn ngrams(text: &str, low: usize, high: usize) -> Vec<String> {
     let chars: Vec<char> = normalize(text).chars().collect();
     let mut grams = Vec::new();
     for size in low..=high.min(chars.len()) {

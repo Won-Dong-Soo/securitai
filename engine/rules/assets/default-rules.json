@@ -368,7 +368,8 @@
     "priority": 80,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -709,7 +710,8 @@
     "priority": 78,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -856,7 +858,8 @@
     "priority": 75,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -1077,7 +1080,8 @@
     "priority": 78,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -1383,7 +1387,8 @@
     "priority": 78,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -1569,7 +1574,8 @@
     "priority": 76,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -1750,7 +1756,8 @@
     "priority": 74,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -1906,7 +1913,8 @@
     "priority": 77,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -1977,7 +1985,8 @@
     "priority": 73,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2228,7 +2237,8 @@
     "priority": 72,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2319,7 +2329,8 @@
     "priority": 72,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2485,7 +2496,8 @@
     "priority": 78,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2576,7 +2588,8 @@
     "priority": 82,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2657,7 +2670,8 @@
     "priority": 81,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2698,7 +2712,8 @@
     "priority": 76,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -2854,7 +2869,8 @@
     "priority": 79,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3106,7 +3122,8 @@
     "priority": 68,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3352,7 +3369,8 @@
     "priority": 66,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3443,7 +3461,8 @@
     "priority": 85,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3479,7 +3498,8 @@
     "priority": 86,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3520,7 +3540,8 @@
     "priority": 80,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3576,7 +3597,8 @@
     "priority": 88,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3607,7 +3629,8 @@
     "priority": 80,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3633,7 +3656,8 @@
     "priority": 79,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3659,7 +3683,8 @@
     "priority": 82,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3690,7 +3715,8 @@
     "priority": 75,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3881,7 +3907,8 @@
     "priority": 83,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [
@@ -3922,7 +3949,8 @@
     "priority": 76,
     "event_types": [
       "http_request",
-      "api_request"
+      "api_request",
+      "network_connection"
     ],
     "match_mode": "any",
     "conditions": [

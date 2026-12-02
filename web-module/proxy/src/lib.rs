@@ -20,7 +20,10 @@
 //! * `enforce = false` (observe) turns every block into a hold: the traffic is
 //!   forwarded and the decision is recorded as what *would* have happened.
 
+pub mod tcp;
 pub mod tls;
+
+pub use tcp::{TcpProxy, TcpProxyConfig, TcpProxyHandle, TcpStatsSnapshot};
 
 use securitai_core::Priority;
 use securitai_nexus::flow::FlowObservation;
