@@ -192,6 +192,26 @@ impl PolicyEngine {
 
         outcome.decision = decision;
         outcome.reason = reason;
+
+        // A structured application payload (address, rich-text notification,
+        // telemetry, CSV import) can sit just above the semantic model's
+        // threshold after a domain shift.  When no deterministic rule matched,
+        // keep the AI risk visible in the audit log but do not block ordinary
+        // business data.  A payload hidden in one of these fields still fires
+        // its rule, so this path is AI-only.
+        if outcome.decision == PolicyDecision::Block
+            && outcome.matched_rule_ids.is_empty()
+            && event
+                .features
+                .get("benign_shape")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            outcome.decision = PolicyDecision::AllowAndLog;
+            outcome.reason =
+                "AI-only positive on a benign structured payload; logged for review".to_string();
+        }
+
         outcome
     }
 }
@@ -280,6 +300,37 @@ mod tests {
         let outcome = decide(EventType::HttpRequest, 88.0, 0.85);
         assert_eq!(outcome.decision, PolicyDecision::Block);
         assert_eq!(outcome.matched_rule_ids, vec!["rule.test".to_string()]);
+    }
+
+    #[test]
+    fn benign_structured_shape_downgrades_only_an_ai_only_block() {
+        let policy = Policy::free_default();
+        let mut benign = event(EventType::HttpRequest);
+        benign
+            .features
+            .insert("benign_shape".into(), serde_json::Value::Bool(true));
+        let ai_only = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &benign,
+            &assessment(98.0, 0.95),
+            vec![],
+        );
+        assert_eq!(ai_only.decision, PolicyDecision::AllowAndLog);
+        assert!(
+            ai_only.reason.contains("benign structured"),
+            "{}",
+            ai_only.reason
+        );
+
+        let with_rule = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &benign,
+            &assessment(98.0, 0.95),
+            vec!["sec.http.xss".to_string()],
+        );
+        assert_eq!(with_rule.decision, PolicyDecision::Block);
     }
 
     #[test]

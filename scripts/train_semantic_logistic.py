@@ -42,17 +42,9 @@ MAX_ANALYSIS_CHARS = 16 * 1024
 
 
 def is_json_body(body: str) -> bool:
-    """True when the body is a complete JSON object or array.
-
-    The semantic model is a character n-gram learner.  On structured JSON it
-    learned serialisation and schema rather than the payload: compact bodies,
-    `"password"` fields and common keys all became attack evidence, so ordinary
-    JSON POSTs were blocked.  JSON is therefore left to the deterministic
-    rules, which inspect the full request text.  Keep this in sync with the
-    middleware's `is_json_body`.
-    """
+    """True when the body is a complete JSON document."""
     stripped = body.lstrip()
-    if not stripped.startswith(("{", "[")):
+    if not stripped.startswith(("{", "[", '"')):
         return False
     try:
         json.loads(body)
@@ -61,21 +53,52 @@ def is_json_body(body: str) -> bool:
     return True
 
 
+def json_payload_values(body: str) -> str:
+    """Extract only string values from JSON, never keys or punctuation.
+
+    Scoring the serialised object taught the n-gram model compact JSON and
+    schema instead of the payload.  Values keep disguised attack text visible
+    while field names and credential values stay out of the model.  Mirrors
+    `json_payload_values` in the middleware.
+    """
+    try:
+        value = json.loads(body)
+    except (TypeError, ValueError):
+        return body[:8192]
+    values: list[str] = []
+
+    def collect(node) -> None:
+        if isinstance(node, str):
+            if node:
+                values.append(node)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+        elif isinstance(node, dict):
+            for key, item in node.items():
+                if key.lower() in CREDENTIAL_FIELDS:
+                    continue
+                collect(item)
+
+    collect(value)
+    return "\n".join(values)[:8192]
+
+
 def semantic_document(item: dict) -> str:
     """Mirror of the middleware's `request_semantic` (payload only).
 
     Method, path and headers stay out: including the endpoint let the model
     learn that particular routes, rather than particular payloads, are attacks.
-    Credential submissions, JSON bodies and requests without a payload return
-    an empty document, matching the analyser's abstention.
+    Credential submissions and requests without a payload return an empty
+    document.  JSON bodies contribute their string values, not their schema.
     """
     if is_auth_submission(item):
         return ""
     body = item.get("body") or ""
     if body:
-        if is_json_body(body):
+        payload = json_payload_values(body) if is_json_body(body) else body[:8192]
+        if not payload:
             return ""
-        payload = body[:8192]
     elif item.get("query"):
         payload = "?" + item["query"]
     else:

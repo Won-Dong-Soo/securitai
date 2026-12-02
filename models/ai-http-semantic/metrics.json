@@ -1,22 +1,40 @@
 {
  "model_version": "http-logistic-3.0",
  "trained_at": "2026-11-30T00:00:00Z",
- "threshold": 0.989,
+ "threshold": 0.9422,
  "calibration": {
-  "threshold": 0.989,
-  "recall": 0.9935567010309279,
+  "threshold": 0.9422,
+  "recall": 0.9981331673926571,
   "false_positive_rate": 0.0
  },
  "heldout": {
-  "threshold": 0.989,
-  "attacks": 730,
-  "detected": 721,
-  "recall": 0.9877,
-  "normals": 1405,
+  "threshold": 0.9422,
+  "attacks": 1665,
+  "detected": 1660,
+  "recall": 0.997,
+  "normals": 3178,
   "false_positives": 0,
   "false_positive_rate": 0.0,
   "modern_false_positives": 0,
   "by_category": {
+   "benign_comment": {
+    "total": 75,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_graphql": {
+    "total": 77,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "benign_order": {
+    "total": 83,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
    "benign_redirect": {
     "total": 69,
     "detected": 0,
@@ -29,17 +47,29 @@
     "false_positives": 0,
     "recall": 0.0
    },
+   "benign_template": {
+    "total": 72,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
    "benign_upload": {
     "total": 70,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
-   "cmdi": {
-    "total": 12,
-    "detected": 9,
+   "benign_webhook": {
+    "total": 58,
+    "detected": 0,
     "false_positives": 0,
-    "recall": 0.75
+    "recall": 0.0
+   },
+   "cmdi": {
+    "total": 103,
+    "detected": 101,
+    "false_positives": 0,
+    "recall": 0.9806
    },
    "crlf": {
     "total": 46,
@@ -48,26 +78,56 @@
     "recall": 1.0
    },
    "deserialization": {
-    "total": 6,
-    "detected": 2,
+    "total": 47,
+    "detected": 44,
     "false_positives": 0,
-    "recall": 0.3333
+    "recall": 0.9362
+   },
+   "graphql_injection": {
+    "total": 66,
+    "detected": 66,
+    "false_positives": 0,
+    "recall": 1.0
    },
    "hard_cmdi": {
+    "total": 90,
+    "detected": 90,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_sqli": {
+    "total": 237,
+    "detected": 237,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_ssrf": {
+    "total": 36,
+    "detected": 36,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hard_ssti": {
+    "total": 45,
+    "detected": 45,
+    "false_positives": 0,
+    "recall": 1.0
+   },
+   "hpp": {
     "total": 64,
     "detected": 64,
     "false_positives": 0,
     "recall": 1.0
    },
-   "hard_sqli": {
-    "total": 164,
-    "detected": 164,
+   "json_injection": {
+    "total": 67,
+    "detected": 67,
     "false_positives": 0,
     "recall": 1.0
    },
-   "hpp": {
-    "total": 38,
-    "detected": 38,
+   "jwt_tamper": {
+    "total": 23,
+    "detected": 23,
     "false_positives": 0,
     "recall": 1.0
    },
@@ -84,7 +144,7 @@
     "recall": 1.0
    },
    "normal": {
-    "total": 46,
+    "total": 49,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
@@ -95,8 +155,32 @@
     "false_positives": 0,
     "recall": 0.0
    },
+   "normal_attachment": {
+    "total": 88,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_create": {
+    "total": 114,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
    "normal_download": {
     "total": 53,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_file_meta": {
+    "total": 171,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_filter": {
+    "total": 110,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
@@ -113,8 +197,20 @@
     "false_positives": 0,
     "recall": 0.0
    },
+   "normal_patch": {
+    "total": 118,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
    "normal_query": {
     "total": 125,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_quote": {
+    "total": 77,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
@@ -137,14 +233,38 @@
     "false_positives": 0,
     "recall": 0.0
    },
+   "normal_short": {
+    "total": 118,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
    "normal_sql_filter": {
-    "total": 115,
+    "total": 339,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_template": {
+    "total": 104,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_update": {
+    "total": 106,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
    },
    "normal_upload": {
     "total": 108,
+    "detected": 0,
+    "false_positives": 0,
+    "recall": 0.0
+   },
+   "normal_webhook": {
+    "total": 175,
     "detected": 0,
     "false_positives": 0,
     "recall": 0.0
@@ -167,6 +287,12 @@
     "false_positives": 0,
     "recall": 1.0
    },
+   "prototype_pollution": {
+    "total": 76,
+    "detected": 76,
+    "false_positives": 0,
+    "recall": 1.0
+   },
    "shellshock": {
     "total": 2,
     "detected": 2,
@@ -179,21 +305,27 @@
     "false_positives": 0,
     "recall": 1.0
    },
+   "sqli_base64": {
+    "total": 81,
+    "detected": 81,
+    "false_positives": 0,
+    "recall": 1.0
+   },
    "ssrf": {
-    "total": 17,
-    "detected": 17,
+    "total": 86,
+    "detected": 86,
     "false_positives": 0,
     "recall": 1.0
    },
    "ssti": {
-    "total": 3,
-    "detected": 3,
+    "total": 66,
+    "detected": 66,
     "false_positives": 0,
     "recall": 1.0
    },
    "traversal": {
-    "total": 17,
-    "detected": 17,
+    "total": 75,
+    "detected": 75,
     "false_positives": 0,
     "recall": 1.0
    },
@@ -205,9 +337,9 @@
    },
    "webshell": {
     "total": 9,
-    "detected": 7,
+    "detected": 9,
     "false_positives": 0,
-    "recall": 0.7778
+    "recall": 1.0
    },
    "webshell_upload": {
     "total": 69,
@@ -227,14 +359,20 @@
     "false_positives": 0,
     "recall": 1.0
    },
+   "xss_json": {
+    "total": 75,
+    "detected": 75,
+    "false_positives": 0,
+    "recall": 1.0
+   },
    "xxe": {
-    "total": 46,
-    "detected": 46,
+    "total": 65,
+    "detected": 65,
     "false_positives": 0,
     "recall": 1.0
    }
   }
  },
- "vocabulary": 29236,
+ "vocabulary": 53737,
  "epochs": 500
 }

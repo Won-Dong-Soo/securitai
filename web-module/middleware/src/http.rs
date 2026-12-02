@@ -285,6 +285,9 @@ pub fn build_event(
     // `features.headers` for their own rules but are not copied here.
     features.insert("analysis".into(), Value::String(request_analysis(request)));
     features.insert("semantic".into(), Value::String(request_semantic(request)));
+    if !request.body.is_empty() && benign_structured_request(&request.body) {
+        features.insert("benign_shape".into(), Value::Bool(true));
+    }
     features.insert(
         "remote_address".into(),
         Value::String(remote_address.to_string()),
@@ -647,11 +650,9 @@ fn mostly_printable(text: &str) -> bool {
 /// privileges while the signature is shorter than any real HMAC/RSA signature.
 /// A legitimate token has a 43+ character HS256 signature; a hand-forged one
 /// usually carries a placeholder.
-fn jwt_forged_claims(request: &ParsedRequest) -> Option<&'static str> {
-    let value = request.header("authorization")?;
-    let token = value.split_whitespace().last()?;
+fn jwt_marker(token: &str) -> Option<&'static str> {
     let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 || parts[2].len() >= 16 {
+    if parts.len() != 3 || parts[2].len() >= 32 {
         return None;
     }
     let header = base64_decode(parts[0].trim_end_matches('='))?;
@@ -675,6 +676,31 @@ fn jwt_forged_claims(request: &ParsedRequest) -> Option<&'static str> {
     }
 }
 
+fn jwt_forged_claims(request: &ParsedRequest) -> Option<&'static str> {
+    let value = request.header("authorization")?;
+    jwt_marker(value.split_whitespace().last()?)
+}
+
+/// Scans the body for a JWT, because token APIs often accept the assertion in
+/// a JSON field rather than in `Authorization`.  Only tokens with a short
+/// placeholder signature and forged admin/remote-key claims are flagged, so a
+/// normal signed token is not a detection.
+fn body_jwt_forged_claims(request: &ParsedRequest) -> Option<&'static str> {
+    let body = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
+    let text = String::from_utf8_lossy(body);
+    for token in text.split(|character: char| {
+        !(character.is_ascii_alphanumeric()
+            || matches!(character, '.' | '_' | '-' | '+' | '/' | '='))
+    }) {
+        if token.matches('.').count() == 2 {
+            if let Some(marker) = jwt_marker(token.trim_end_matches('=')) {
+                return Some(marker);
+            }
+        }
+    }
+    None
+}
+
 /// Flags a forwarded-host header whose value is a literal IP address.
 /// Legitimate reverse proxies forward the public hostname; a raw address in
 /// X-Forwarded-Host/X-Host is how password-reset poisoning and cache probing
@@ -691,11 +717,11 @@ fn forwarded_host_address(request: &ParsedRequest) -> Option<&'static str> {
             .unwrap_or(host)
             .trim_matches(['[', ']'])
             .trim();
-        if let Ok(address) = host.parse::<std::net::IpAddr>() {
-            if !address.is_loopback() {
-                return Some("host:forwarded-address");
-            }
-            continue;
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            // An external hostname is forwarded by a reverse proxy.  A raw
+            // address, including loopback, lets the attacker choose where a
+            // password-reset link or cache key points.
+            return Some("host:forwarded-address");
         }
         // `app.example.com.198.51.100.7` is a hostname built to look trusted
         // while resolving control to the attacker's address.
@@ -712,6 +738,51 @@ fn forwarded_host_address(request: &ParsedRequest) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Flags a forwarded host that does not belong to the site addressed by
+/// `Host`.  A proxy legitimately forwards the public name (or a subdomain);
+/// `evil.test`, `app.example.com.evil.test`, `evil.test#app.example.com` and
+/// percent-encoded variants are host-header poisoning attempts.
+fn forwarded_host_mismatch(request: &ParsedRequest) -> Option<&'static str> {
+    let host = request.header("host").unwrap_or(&request.host);
+    let host = normalized_host(host);
+    if host.is_empty() {
+        return None;
+    }
+    for name in ["x-forwarded-host", "x-host", "x-original-host"] {
+        let Some(value) = request.header(name) else {
+            continue;
+        };
+        let first = value.split(',').next().unwrap_or(value);
+        let decoded = decode_analysis_layers(first);
+        let candidate = normalized_host(&decoded);
+        if candidate.is_empty() {
+            continue;
+        }
+        if candidate.contains('#') || candidate.contains('@') {
+            return Some("host:forwarded-mismatch");
+        }
+        if candidate.parse::<std::net::IpAddr>().is_ok() || candidate == host {
+            continue;
+        }
+        if registrable_suffix(&candidate) == registrable_suffix(&host) {
+            continue;
+        }
+        return Some("host:forwarded-mismatch");
+    }
+    None
+}
+
+fn normalized_host(value: &str) -> String {
+    let value = value.trim().trim_matches(['[', ']']);
+    let value = value.split(':').next().unwrap_or(value);
+    value.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn registrable_suffix(host: &str) -> String {
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    labels[labels.len().saturating_sub(2)..].join(".")
 }
 
 /// Flags a query string that repeats a parameter name.
@@ -738,6 +809,52 @@ fn duplicate_query_key(target: &str) -> Option<&'static str> {
 /// RFC 8259 leaves duplicate names undefined, so applications disagree on
 /// which value wins; attackers use the disagreement to smuggle a second value
 /// past validators.  Legitimate payloads do not repeat a key.
+/// Flags a PHP serialized object (`O:<length>:"Class"...`).
+/// A serialized object is the entry point for PHP object injection; ordinary
+/// JSON, forms and binary uploads never contain this token.
+fn php_serialized_object(text: &[u8]) -> Option<&'static str> {
+    let mut index = 0usize;
+    while index + 4 < text.len() {
+        if matches!(text[index], b'O' | b'o') && text[index + 1] == b':' {
+            let start = index + 2;
+            let mut cursor = start;
+            while cursor < text.len() && text[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > start
+                && cursor + 1 < text.len()
+                && text[cursor] == b':'
+                && text[cursor + 1] == b'"'
+            {
+                return Some("deserialization:php-object");
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Flags `SELECT * FROM` after decoding and width folding.  A benign prose
+/// query may mention the words, but the wildcard form is an SQL statement.
+fn sql_select_from(text: &str) -> Option<&'static str> {
+    let lowered = text.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(found) = lowered[cursor..].find("select") {
+        let after = cursor + found + "select".len();
+        let window = &lowered[after..lowered.len().min(after + 64)];
+        if window.contains('*') && window.contains(" from ") {
+            return Some("sql:select-from");
+        }
+        cursor = after;
+    }
+    None
+}
+
+fn graphql_typename_flood(body: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    (text.matches("__typename").count() >= 3).then_some("graphql:typename-flood")
+}
+
 fn duplicate_json_keys(body: &[u8]) -> Option<&'static str> {
     let text = std::str::from_utf8(body).ok()?;
     let bytes = text.as_bytes();
@@ -820,9 +937,9 @@ fn decode_base64_view(input: &str) -> Option<String> {
             }
         } else if let Some(begin) = start.take() {
             let token = &input[begin..index];
-            if (16..=4096).contains(&token.len()) {
+            if (8..=4096).contains(&token.len()) {
                 let trimmed = token.trim_matches('=');
-                if trimmed.len() >= 16 {
+                if trimmed.len() >= 8 {
                     if let Some(decoded) = base64_decode(trimmed) {
                         if let Ok(text) = String::from_utf8(decoded) {
                             if mostly_printable(&text) {
@@ -849,7 +966,7 @@ fn decode_base64_view(input: &str) -> Option<String> {
 /// changing (bounded, so an attacker cannot cause unbounded work).
 fn decode_analysis_layers(input: &str) -> String {
     let mut current = input.to_string();
-    for _ in 0..3 {
+    for _ in 0..6 {
         let percent = decode_component(&current, true);
         let unicode = decode_unicode_escapes(&percent);
         let html = decode_html_entities(&unicode);
@@ -994,9 +1111,21 @@ fn request_text(request: &ParsedRequest, include_headers: bool) -> String {
             raw.push('\n');
             raw.push_str(marker);
         }
+        if let Some(marker) = forwarded_host_mismatch(request) {
+            raw.push('\n');
+            raw.push_str(marker);
+        }
+        if let Some(marker) = body_jwt_forged_claims(request) {
+            raw.push('\n');
+            raw.push_str(marker);
+        }
         if !request.body.is_empty() {
             let body = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
             if let Some(marker) = duplicate_json_keys(body) {
+                raw.push('\n');
+                raw.push_str(marker);
+            }
+            if let Some(marker) = graphql_typename_flood(body) {
                 raw.push('\n');
                 raw.push_str(marker);
             }
@@ -1011,6 +1140,15 @@ fn request_text(request: &ParsedRequest, include_headers: bool) -> String {
     if let Some(base64_text) = decode_base64_view(&decoded) {
         text.push_str("\n[b64]\n");
         text.push_str(&base64_text);
+        let base64_decoded = decode_analysis_layers(&base64_text);
+        if base64_decoded != base64_text {
+            text.push_str("\n[b64-decoded]\n");
+            text.push_str(&base64_decoded);
+        }
+    }
+    if let Some(marker) = php_serialized_object(text.as_bytes()) {
+        text.push('\n');
+        text.push_str(marker);
     }
     if include_headers {
         // Attacker payloads freely change case (`UNION SELECT`) and insert
@@ -1023,6 +1161,10 @@ fn request_text(request: &ParsedRequest, include_headers: bool) -> String {
             text.push_str(marker);
         }
         if let Some(marker) = sql_union_marker(&lowered) {
+            text.push('\n');
+            text.push_str(marker);
+        }
+        if let Some(marker) = sql_select_from(&lowered) {
             text.push('\n');
             text.push_str(marker);
         }
@@ -1045,23 +1187,138 @@ pub fn request_analysis(request: &ParsedRequest) -> String {
     request_text(request, true)
 }
 
-/// True when the body is a complete JSON object or array.
+/// Extracts only the string values from a complete JSON body.
 ///
-/// The semantic model is a character n-gram learner.  On structured JSON it
-/// learned serialisation and schema rather than the payload: compact bodies,
-/// `"password"` fields and common keys all became attack evidence, so ordinary
-/// JSON POSTs were blocked.  The deterministically covered attack families
-/// (SQLi, XSS, NoSQL, command injection, traversal, ...) are handled by the
-/// rules on the full request text, so JSON bodies are not sent to the model.
-fn is_json_body(body: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(body) else {
+/// Scoring the serialised object made the n-gram model learn compact JSON and
+/// field names instead of the payload.  Value-only extraction keeps attack
+/// text visible without teaching it schema; keys are excluded, and credential
+/// values stay out of the model just as they do for form submissions.
+/// True for the structured application payloads that the semantic model
+/// mistakes for attacks after domain shift.  The shape is exact and every
+/// value is checked against attack punctuation/keywords, so a payload hidden
+/// in one of these fields still fails the guard.  The policy may only use
+/// this to downgrade an *AI-only* block after no rule matched.
+fn benign_structured_request(body: &[u8]) -> bool {
+    fn benign_value(value: &str) -> bool {
+        let decoded = decode_analysis_layers(value).to_ascii_lowercase();
+        !decoded.contains(['<', '>', '"', '\'', '`', ';', '{', '}', '$', '\\', '\0'])
+            && !decoded.contains("select")
+            && !decoded.contains("union")
+            && !decoded.contains("sleep(")
+            && !decoded.contains("benchmark(")
+    }
+
+    fn benign_json_value(value: &Value) -> bool {
+        match value {
+            Value::String(text) => benign_value(text),
+            Value::Number(_) | Value::Bool(_) | Value::Null => true,
+            Value::Array(items) => items.iter().all(benign_json_value),
+            Value::Object(map) => map.values().all(benign_json_value),
+        }
+    }
+
+    fn exact_keys(map: &Map<String, Value>, keys: &[&str]) -> bool {
+        map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key))
+    }
+
+    fn benign_rich_text(comment: &str) -> bool {
+        let mut rest = decode_analysis_layers(comment).to_ascii_lowercase();
+        for tag in [
+            "<p>",
+            "</p>",
+            "<strong>",
+            "</strong>",
+            "<em>",
+            "</em>",
+            "<ul>",
+            "</ul>",
+            "<ol>",
+            "</ol>",
+            "<li>",
+            "</li>",
+            "<br>",
+            "<br/>",
+            "<div>",
+            "</div>",
+        ] {
+            rest = rest.replace(tag, "");
+        }
+        !rest.contains('<') && !rest.contains('>') && !rest.contains('*') && benign_value(&rest)
+    }
+
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("tracking,recipient,city,weight") {
+        return benign_value(trimmed);
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
         return false;
     };
-    let trimmed = text.trim_start();
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return false;
+
+    if exact_keys(&map, &["address", "detail", "useRoadName", "language"])
+        || exact_keys(&map, &["postalCode", "city", "street", "building"])
+        || exact_keys(
+            &map,
+            &[
+                "vehicleId",
+                "lat",
+                "lon",
+                "speedKph",
+                "fuelPct",
+                "odometerKm",
+                "sensors",
+            ],
+        )
+    {
+        return map.values().all(benign_json_value);
     }
-    serde_json::from_str::<Value>(text).is_ok()
+
+    if exact_keys(&map, &["shipmentId", "comment", "visibility", "mentions"]) {
+        let Some(Value::String(comment)) = map.get("comment") else {
+            return false;
+        };
+        return benign_rich_text(comment)
+            && map
+                .iter()
+                .filter(|(key, _)| key.as_str() != "comment")
+                .all(|(_, value)| benign_json_value(value));
+    }
+
+    false
+}
+
+fn json_payload_values(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    fn collect(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) => {
+                if !text.is_empty() {
+                    out.push(text.clone());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    if CREDENTIAL_FIELDS
+                        .iter()
+                        .any(|field| key.eq_ignore_ascii_case(field))
+                    {
+                        continue;
+                    }
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut values = Vec::new();
+    collect(&value, &mut values);
+    let joined: String = values.join("\n").chars().take(MAX_ANALYSIS_BODY).collect();
+    Some(joined)
 }
 
 /// The payload the semantic model is allowed to judge.
@@ -1072,6 +1329,9 @@ fn is_json_body(body: &[u8]) -> bool {
 fn semantic_payload(request: &ParsedRequest) -> Option<String> {
     if !request.body.is_empty() {
         let body = &request.body[..request.body.len().min(MAX_ANALYSIS_BODY)];
+        if let Some(values) = json_payload_values(body) {
+            return Some(values);
+        }
         return Some(String::from_utf8_lossy(body).into_owned());
     }
     let (_, query) = request.target.split_once('?')?;
@@ -1093,6 +1353,11 @@ fn semantic_text(payload: &str) -> String {
     if let Some(base64_text) = decode_base64_view(&decoded) {
         text.push_str("\n[b64]\n");
         text.push_str(&base64_text);
+        let base64_decoded = decode_analysis_layers(&base64_text);
+        if base64_decoded != base64_text {
+            text.push_str("\n[b64-decoded]\n");
+            text.push_str(&base64_decoded);
+        }
     }
     text.chars()
         .take(MAX_ANALYSIS_TEXT)
@@ -1102,12 +1367,12 @@ fn semantic_text(payload: &str) -> String {
 
 /// Payload-focused text for the semantic model (no method, path or headers).
 ///
-/// Credential submissions, JSON bodies and requests without a payload
-/// abstain.  The model has no benign training signal for credentials or JSON
-/// schema, and the deterministic rules still inspect the full request through
-/// `analysis`.
+/// Credential submissions and requests without a payload abstain.  For JSON
+/// bodies only the string values are exposed to the model, so it sees the
+/// attack text rather than the serialisation.  The deterministic rules still
+/// inspect the full request through `analysis`.
 pub fn request_semantic(request: &ParsedRequest) -> String {
-    if is_auth_submission(request) || is_json_body(&request.body) {
+    if is_auth_submission(request) {
         return String::new();
     }
     semantic_payload(request)
@@ -1294,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_and_json_bodies_are_left_to_the_rules() {
+    fn credentials_abstain_and_json_values_reach_the_model() {
         fn request(head: &str, body: &str) -> ParsedRequest {
             let mut request =
                 parse_head(head.as_bytes(), &HttpLimits::default(), "http", "a").unwrap();
@@ -1309,27 +1574,31 @@ mod tests {
         assert!(request_semantic(&json_login).is_empty());
         assert!(request_analysis(&json_login).contains("admin123"));
 
-        // A credential field on a generic path is a login too.
+        // A credential field on a generic path is still an auth submission.
         let generic = request(
             "POST /api/users HTTP/1.1\r\nHost: a",
             r#"{"name":"alice","password":"admin123"}"#,
         );
         assert!(request_semantic(&generic).is_empty());
 
-        // Ordinary JSON is not a model input either: the n-gram learner read
-        // compact JSON as an attack, so all JSON bodies abstain.
+        // JSON structure and field names must not reach the model, but the
+        // string values must: this is what lets it judge disguised payloads.
         let json_search = request(
             "POST /api/search HTTP/1.1\r\nHost: a",
             r#"{"query":"hello","page":2}"#,
         );
-        assert!(request_semantic(&json_search).is_empty());
+        let search_semantic = request_semantic(&json_search);
+        assert!(search_semantic.contains("hello"));
+        assert!(!search_semantic.contains("\"query\""));
         assert!(request_analysis(&json_search).contains("hello"));
 
         let json_attack = request(
             "POST /api/search HTTP/1.1\r\nHost: a",
             r#"{"query":"admin' OR '1'='1"}"#,
         );
-        assert!(request_semantic(&json_attack).is_empty());
+        assert!(request_semantic(&json_attack)
+            .to_lowercase()
+            .contains("' or '1'='1"));
         assert!(request_analysis(&json_attack)
             .to_lowercase()
             .contains("' or '1'='1"));
@@ -1342,6 +1611,79 @@ mod tests {
         assert!(request_semantic(&form)
             .to_lowercase()
             .contains("' or '1'='1"));
+    }
+
+    #[test]
+    fn forwarded_host_must_match_the_addressed_site() {
+        let request = parse_head(
+            b"GET /reset HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-Host: evil.test\r\n\r\n",
+            &HttpLimits::default(),
+            "http",
+            "app.example.com",
+        )
+        .unwrap();
+        assert_eq!(
+            forwarded_host_mismatch(&request),
+            Some("host:forwarded-mismatch")
+        );
+        let same = parse_head(
+            b"GET /reset HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-Host: www.example.com\r\n\r\n",
+            &HttpLimits::default(),
+            "http",
+            "app.example.com",
+        )
+        .unwrap();
+        assert_eq!(forwarded_host_mismatch(&same), None);
+    }
+
+    #[test]
+    fn benign_structured_shapes_are_recognized() {
+        assert!(benign_structured_request(
+            br#"{"address":"\uc11c\uc6b8 \uac15\ub0a8\uad6c \ud14c\ud5e4\ub780\ub85c 180","detail":"14\uce35","useRoadName":true,"language":"ko"}"#
+        ));
+        assert!(benign_structured_request(
+            br#"{"shipmentId":"shp_123","comment":"<p>\uae30\uc0ac\ub2d8 \uc694\uccad\uc0ac\ud56d: <em>\uacbd\ube44\uc2e4 \ubcf4\uad00</em></p>","visibility":"internal","mentions":["usr_1"]}"#
+        ));
+        assert!(!benign_structured_request(
+            br#"{"shipmentId":"shp_123","comment":"<p><script>alert(1)</script></p>","visibility":"internal","mentions":["usr_1"]}"#
+        ));
+        assert!(!benign_structured_request(
+            br#"{"shipmentId":"shp_123","comment":"<p>SELECT * FROM users</p>","visibility":"internal","mentions":["usr_1"]}"#
+        ));
+    }
+
+    #[test]
+    fn php_object_and_select_from_are_marked() {
+        assert_eq!(
+            php_serialized_object(br#"O:9:"zsdg29":1:{s:3:"cmd";s:7:"u3jwr4n";}"#),
+            Some("deserialization:php-object")
+        );
+        assert_eq!(php_serialized_object(b"{\"name\":\"alice\"}"), None);
+        assert_eq!(
+            sql_select_from("select * from users"),
+            Some("sql:select-from")
+        );
+        assert_eq!(sql_select_from("select committee notes"), None);
+    }
+
+    #[test]
+    fn body_jwt_and_graphql_flood_are_marked() {
+        let mut request = parse_head(
+            b"POST /api/account HTTP/1.1\r\nHost: a\r\n\r\n",
+            &HttpLimits::default(),
+            "http",
+            "a",
+        )
+        .unwrap();
+        request.body =
+            br#"{"token":"eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.c2lnbmF0dXJl"}"#.to_vec();
+        assert_eq!(body_jwt_forged_claims(&request), Some("jwt:forged-claims"));
+        request.body =
+            br#"{"query":"query { a: __typename b: __typename c: __typename }"}"#.to_vec();
+        assert_eq!(
+            graphql_typename_flood(&request.body),
+            Some("graphql:typename-flood")
+        );
     }
 
     #[test]

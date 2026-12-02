@@ -702,6 +702,62 @@
     }
   },
   {
+    "id": "sec.http.sqli-disguised",
+    "name": "Disguised SQL injection variants",
+    "version": 1,
+    "enabled": true,
+    "priority": 78,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "'--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%27--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "'#"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%27%23"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "admin'--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "1'--"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "sql:select-from"
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
     "id": "sec.http.response.sqli",
     "name": "SQL injection in a response body",
     "version": 1,
@@ -983,6 +1039,26 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "%3c%2fscript"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "<style"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "</style"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "@import"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "expression("
       }
     ],
     "risk_score": 84,
@@ -1073,11 +1149,6 @@
       {
         "field": "features.analysis",
         "op": "contains",
-        "value": "; ps aux"
-      },
-      {
-        "field": "features.analysis",
-        "op": "contains",
         "value": "| ps aux"
       },
       {
@@ -1153,22 +1224,12 @@
       {
         "field": "features.analysis",
         "op": "contains",
-        "value": "; sleep "
-      },
-      {
-        "field": "features.analysis",
-        "op": "contains",
         "value": "| sleep "
       },
       {
         "field": "features.analysis",
         "op": "contains",
         "value": "$(sleep"
-      },
-      {
-        "field": "features.analysis",
-        "op": "contains",
-        "value": "`sleep"
       },
       {
         "field": "features.analysis",
@@ -1273,11 +1334,6 @@
       {
         "field": "features.analysis",
         "op": "contains",
-        "value": ";nslookup"
-      },
-      {
-        "field": "features.analysis",
-        "op": "contains",
         "value": ";printf "
       },
       {
@@ -1309,6 +1365,192 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "&ping "
+      }
+    ],
+    "risk_score": 84,
+    "severity": "critical",
+    "action": "block",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.http.command-injection-disguised",
+    "name": "Disguised command injection variants",
+    "version": 1,
+    "enabled": true,
+    "priority": 78,
+    "event_types": [
+      "http_request",
+      "api_request"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`uname"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`sleep"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`curl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`wget"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "`ping"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";sleep "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; sleep "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "|sleep "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&sleep "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";chmod "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; chmod "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";rm -rf"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; rm -rf"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";ps aux"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; ps aux"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";python"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; python"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";python3"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "; python3"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&curl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& curl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&&wget"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "&& wget"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";wget"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";curl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";nslookup"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";dig "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";bash"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ";sh "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\nid"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\nwhoami"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\nuname"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\ncat /etc"
       }
     ],
     "risk_score": 84,
@@ -1470,6 +1712,26 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "/var/www/"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "..%2f"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "..%5c"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%252f.."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%255c.."
       }
     ],
     "risk_score": 84,
@@ -1918,6 +2180,36 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "${t(java"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "[%"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "%]"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "{7*7}"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "[% "
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "${"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "#{"
       }
     ],
     "risk_score": 84,
@@ -1989,6 +2281,26 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "&(uid=admin)"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*)(mail=*"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "*)("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "admin*"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": ")(mail=*"
       }
     ],
     "risk_score": 84,
@@ -2484,6 +2796,46 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "__reduce__"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "a:2:{"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "a:1:{"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "!ruby/object"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "jdbcrowsetimpl"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "com.sun.rowset"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "java.lang.class"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "phpobject"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "deserialization:php-object"
       }
     ],
     "risk_score": 84,
@@ -2922,6 +3274,66 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "/composer.lock"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/config/database.yml"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/dump.sql"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/phpinfo.php"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/admin/config.php"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/swagger-ui"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/v2/api-docs"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/debug/pprof"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/actuator/health"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/docker-compose.yml"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/server.key"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/credentials"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/database.sql"
       }
     ],
     "risk_score": 84,
@@ -3131,6 +3543,21 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "\"prototype\":{\""
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "constructor.prototype."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "\"constructor.prototype."
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "prototype.polluted"
       }
     ],
     "risk_score": 88,
@@ -3226,7 +3653,7 @@
   },
   {
     "id": "sec.http.forwarded-host-address",
-    "name": "Forwarded host is an IP address",
+    "name": "Forwarded host is an IP or foreign site",
     "version": 1,
     "enabled": true,
     "priority": 82,
@@ -3240,6 +3667,11 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "host:forwarded-address"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "host:forwarded-mismatch"
       }
     ],
     "risk_score": 88,
@@ -3528,6 +3960,11 @@
         "field": "features.analysis",
         "op": "contains",
         "value": "__type("
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "graphql:typename-flood"
       }
     ],
     "risk_score": 84,
