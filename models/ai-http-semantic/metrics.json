@@ -374,5 +374,14 @@
   }
  },
  "vocabulary": 53737,
- "epochs": 500
+ "epochs": 500,
+ "block_threshold": 0.999814,
+ "block_threshold_calibration": {
+  "corpus": "bench-normal-seed-20261205",
+  "scorable_normals": 2482,
+  "skipped_normals": 518,
+  "false_positive_budget": 0.0001,
+  "false_positives": 0,
+  "max_normal_probability": 0.999813124327698
+ }
 }
