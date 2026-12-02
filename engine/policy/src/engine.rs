@@ -193,23 +193,24 @@ impl PolicyEngine {
         outcome.decision = decision;
         outcome.reason = reason;
 
-        // A structured application payload (address, rich-text notification,
-        // telemetry, CSV import) can sit just above the semantic model's
-        // threshold after a domain shift.  When no deterministic rule matched,
-        // keep the AI risk visible in the audit log but do not block ordinary
-        // business data.  A payload hidden in one of these fields still fires
-        // its rule, so this path is AI-only.
+        // No hard-coded shape allow-list.  A positive from the semantic
+        // model alone is not enough to block a web request: after a domain
+        // shift it flags ordinary business JSON (addresses, Korean HTML,
+        // telemetry, CSV) as attacks.  The deterministic rules carry the
+        // blocking decision; an AI-only positive is logged with its risk and
+        // evidence so it can be reviewed and used for retraining.  This keeps
+        // AI in the decision (risk, reason, audit, review priority) without
+        // granting it a unilateral block.
         if outcome.decision == PolicyDecision::Block
             && outcome.matched_rule_ids.is_empty()
-            && event
-                .features
-                .get("benign_shape")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
+            && matches!(
+                event.event_type,
+                EventType::HttpRequest | EventType::ApiRequest
+            )
         {
             outcome.decision = PolicyDecision::AllowAndLog;
             outcome.reason =
-                "AI-only positive on a benign structured payload; logged for review".to_string();
+                "AI-only web positive without a matching rule; logged for review".to_string();
         }
 
         outcome
@@ -303,34 +304,41 @@ mod tests {
     }
 
     #[test]
-    fn benign_structured_shape_downgrades_only_an_ai_only_block() {
+    fn ai_only_web_block_is_logged_not_blocked() {
         let policy = Policy::free_default();
-        let mut benign = event(EventType::HttpRequest);
-        benign
-            .features
-            .insert("benign_shape".into(), serde_json::Value::Bool(true));
-        let ai_only = PolicyEngine::new().decide(
+        let http = PolicyEngine::new().decide(
             &policy,
             &StaticEntitlement::free(),
-            &benign,
+            &event(EventType::HttpRequest),
             &assessment(98.0, 0.95),
             vec![],
         );
-        assert_eq!(ai_only.decision, PolicyDecision::AllowAndLog);
+        assert_eq!(http.decision, PolicyDecision::AllowAndLog);
         assert!(
-            ai_only.reason.contains("benign structured"),
+            http.reason.contains("AI-only web positive"),
             "{}",
-            ai_only.reason
+            http.reason
         );
 
         let with_rule = PolicyEngine::new().decide(
             &policy,
             &StaticEntitlement::free(),
-            &benign,
+            &event(EventType::HttpRequest),
             &assessment(98.0, 0.95),
             vec!["sec.http.xss".to_string()],
         );
         assert_eq!(with_rule.decision, PolicyDecision::Block);
+
+        // Non-web events keep the AI-only block: this change removes the
+        // unilateral block only where the HTTP rules can corroborate it.
+        let file = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::FileCreated),
+            &assessment(98.0, 0.95),
+            vec![],
+        );
+        assert_eq!(file.decision, PolicyDecision::Block);
     }
 
     #[test]
@@ -424,7 +432,7 @@ mod tests {
             &StaticEntitlement::free(),
             &event(EventType::HttpRequest),
             &assessment(88.0, 0.85),
-            vec![],
+            vec!["rule.test".to_string()],
         );
         assert_eq!(outcome.decision, PolicyDecision::Block);
         assert!(outcome.advanced_ignored);

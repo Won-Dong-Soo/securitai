@@ -285,9 +285,6 @@ pub fn build_event(
     // `features.headers` for their own rules but are not copied here.
     features.insert("analysis".into(), Value::String(request_analysis(request)));
     features.insert("semantic".into(), Value::String(request_semantic(request)));
-    if !request.body.is_empty() && benign_structured_request(&request.body) {
-        features.insert("benign_shape".into(), Value::Bool(true));
-    }
     features.insert(
         "remote_address".into(),
         Value::String(remote_address.to_string()),
@@ -1187,106 +1184,6 @@ pub fn request_analysis(request: &ParsedRequest) -> String {
     request_text(request, true)
 }
 
-/// Extracts only the string values from a complete JSON body.
-///
-/// Scoring the serialised object made the n-gram model learn compact JSON and
-/// field names instead of the payload.  Value-only extraction keeps attack
-/// text visible without teaching it schema; keys are excluded, and credential
-/// values stay out of the model just as they do for form submissions.
-/// True for the structured application payloads that the semantic model
-/// mistakes for attacks after domain shift.  The shape is exact and every
-/// value is checked against attack punctuation/keywords, so a payload hidden
-/// in one of these fields still fails the guard.  The policy may only use
-/// this to downgrade an *AI-only* block after no rule matched.
-fn benign_structured_request(body: &[u8]) -> bool {
-    fn benign_value(value: &str) -> bool {
-        let decoded = decode_analysis_layers(value).to_ascii_lowercase();
-        !decoded.contains(['<', '>', '"', '\'', '`', ';', '{', '}', '$', '\\', '\0'])
-            && !decoded.contains("select")
-            && !decoded.contains("union")
-            && !decoded.contains("sleep(")
-            && !decoded.contains("benchmark(")
-    }
-
-    fn benign_json_value(value: &Value) -> bool {
-        match value {
-            Value::String(text) => benign_value(text),
-            Value::Number(_) | Value::Bool(_) | Value::Null => true,
-            Value::Array(items) => items.iter().all(benign_json_value),
-            Value::Object(map) => map.values().all(benign_json_value),
-        }
-    }
-
-    fn exact_keys(map: &Map<String, Value>, keys: &[&str]) -> bool {
-        map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key))
-    }
-
-    fn benign_rich_text(comment: &str) -> bool {
-        let mut rest = decode_analysis_layers(comment).to_ascii_lowercase();
-        for tag in [
-            "<p>",
-            "</p>",
-            "<strong>",
-            "</strong>",
-            "<em>",
-            "</em>",
-            "<ul>",
-            "</ul>",
-            "<ol>",
-            "</ol>",
-            "<li>",
-            "</li>",
-            "<br>",
-            "<br/>",
-            "<div>",
-            "</div>",
-        ] {
-            rest = rest.replace(tag, "");
-        }
-        !rest.contains('<') && !rest.contains('>') && !rest.contains('*') && benign_value(&rest)
-    }
-
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("tracking,recipient,city,weight") {
-        return benign_value(trimmed);
-    }
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
-        return false;
-    };
-
-    if exact_keys(&map, &["address", "detail", "useRoadName", "language"])
-        || exact_keys(&map, &["postalCode", "city", "street", "building"])
-        || exact_keys(
-            &map,
-            &[
-                "vehicleId",
-                "lat",
-                "lon",
-                "speedKph",
-                "fuelPct",
-                "odometerKm",
-                "sensors",
-            ],
-        )
-    {
-        return map.values().all(benign_json_value);
-    }
-
-    if exact_keys(&map, &["shipmentId", "comment", "visibility", "mentions"]) {
-        let Some(Value::String(comment)) = map.get("comment") else {
-            return false;
-        };
-        return benign_rich_text(comment)
-            && map
-                .iter()
-                .filter(|(key, _)| key.as_str() != "comment")
-                .all(|(_, value)| benign_json_value(value));
-    }
-
-    false
-}
-
 fn json_payload_values(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     fn collect(value: &Value, out: &mut Vec<String>) {
@@ -1634,22 +1531,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(forwarded_host_mismatch(&same), None);
-    }
-
-    #[test]
-    fn benign_structured_shapes_are_recognized() {
-        assert!(benign_structured_request(
-            br#"{"address":"\uc11c\uc6b8 \uac15\ub0a8\uad6c \ud14c\ud5e4\ub780\ub85c 180","detail":"14\uce35","useRoadName":true,"language":"ko"}"#
-        ));
-        assert!(benign_structured_request(
-            br#"{"shipmentId":"shp_123","comment":"<p>\uae30\uc0ac\ub2d8 \uc694\uccad\uc0ac\ud56d: <em>\uacbd\ube44\uc2e4 \ubcf4\uad00</em></p>","visibility":"internal","mentions":["usr_1"]}"#
-        ));
-        assert!(!benign_structured_request(
-            br#"{"shipmentId":"shp_123","comment":"<p><script>alert(1)</script></p>","visibility":"internal","mentions":["usr_1"]}"#
-        ));
-        assert!(!benign_structured_request(
-            br#"{"shipmentId":"shp_123","comment":"<p>SELECT * FROM users</p>","visibility":"internal","mentions":["usr_1"]}"#
-        ));
     }
 
     #[test]
