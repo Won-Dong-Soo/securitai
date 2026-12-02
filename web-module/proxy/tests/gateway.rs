@@ -584,6 +584,31 @@ async fn packaged_nexus_http_sequence_login_is_allowed_and_sqli_is_blocked() {
             "expected F to run on the complete request history: {}",
             serde_json::to_string(&inferences).unwrap()
         );
+        for inference in &inferences {
+            if [
+                "B_temporal_cse2018",
+                "C_flow_cicids2017",
+                "C_flow_unsw_nb15",
+                "D_semantic_hdfs",
+                "E_graph_optc",
+                "E_graph_hdfs",
+            ]
+            .contains(&inference["model_id"].as_str().unwrap_or_default())
+            {
+                assert_ne!(
+                    inference["applicable"],
+                    serde_json::json!(true),
+                    "out-of-domain model {} must not run on HTTP: {}",
+                    inference["model_id"],
+                    serde_json::to_string(&inference).unwrap()
+                );
+                assert!(
+                    inference["risk"].as_f64().unwrap_or(0.0) <= 0.0,
+                    "out-of-domain model must not contribute risk: {}",
+                    serde_json::to_string(&inference).unwrap()
+                );
+            }
+        }
         if expected_status == 200 {
             assert!(
                 decision == "allow" || decision == "allow_and_log",

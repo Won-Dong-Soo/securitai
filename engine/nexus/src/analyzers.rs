@@ -6,17 +6,13 @@
 //! | feature | written by | read by |
 //! |---|---|---|
 //! | `pe_features` (97 floats) | proxy, only when a body parses as a PE | A |
-//! | `flow_window` (≤16 observations) | proxy ring buffer per client IP and destination | B |
-//! | `flow_now` (one observation) | current proxy transaction | C |
-//! | `host_graph` (x/src/dst/weight) | client/destination-scoped host window | E |
+//! | `http_sequence` (16 × 16) | proxy request history | F |
 //!
-//! A model whose input is absent contributes **nothing** (`confidence 0`,
-//! `uncertainty 1`, and `applicable: false` in its detail) rather than a score
-//! computed from placeholder numbers.
+//! Flow, HDFS, and provenance models remain in the bundle for their proper
+//! domains, but are not invoked by this HTTP analyzer. A model whose compatible
+//! input is absent contributes nothing rather than a placeholder score.
 
 use crate::applicability::{Direction, ModelRole, APPLICABILITY};
-use crate::flow::{self, FlowObservation};
-use crate::graph::HostGraph;
 use crate::runtime::{Feeds, Runner};
 use crate::NexusError;
 use securitai_core::{EventType, Evidence, Recommendation, SecurityEvent};
@@ -93,7 +89,6 @@ impl RiskAnalyzer for NexusAnalyzer {
             return Ok(self.not_applicable(self.app.reason, direction));
         }
 
-        let started = std::time::Instant::now();
         let (feeds, ood, note) = match self.build_feeds(input.event) {
             Ok(Some(value)) => value,
             Ok(None) => {
@@ -129,7 +124,7 @@ impl RiskAnalyzer for NexusAnalyzer {
             "direction": direction_of(input.event).as_str(),
         });
 
-        let mut evidence = vec![Evidence::new(
+        let evidence = vec![Evidence::new(
             format!("{}:score", self.id()),
             format!(
                 "{} = {:.3} (risk {:.1}, ceiling {:.0}{})",
@@ -141,14 +136,6 @@ impl RiskAnalyzer for NexusAnalyzer {
             ),
             confidence,
         )];
-        for missing in &note_missing(&feeds) {
-            evidence.push(Evidence::new(
-                format!("{}:missing", self.id()),
-                format!("not observable from web traffic: {missing}"),
-                0.5,
-            ));
-        }
-
         let mut out = AnalyzerOutput::new(risk, confidence, (1.0 - confidence).clamp(0.0, 1.0))
             .with_evidence(evidence)
             .with_detail(detail);
@@ -167,21 +154,12 @@ impl RiskAnalyzer for NexusAnalyzer {
         } else {
             out = out.with_recommendation(Recommendation::Allow);
         }
-        let _ = started;
         Ok(out)
     }
 }
 
 fn describe(error: &NexusError) -> String {
     error.to_string()
-}
-
-fn note_missing(feeds: &Feeds) -> Vec<&'static str> {
-    match feeds {
-        Feeds::Sequence { .. } => vec!["packet counts, inter-arrival times, TCP flags"],
-        Feeds::Features { .. } => vec!["packet-level flow statistics"],
-        _ => Vec::new(),
-    }
 }
 
 impl NexusAnalyzer {
@@ -233,65 +211,12 @@ impl NexusAnalyzer {
                     "features recomputed from the transferred file; EMBER instrumentation values are approximated",
                 )))
             }
-            "B_temporal_cse2018" => {
-                let Some(window) = event.feature("flow_window").and_then(Value::as_array) else {
-                    return Ok(None);
-                };
-                let observations: Vec<FlowObservation> =
-                    window.iter().filter_map(parse_observation).collect();
-                if observations.is_empty() {
-                    return Ok(None);
-                }
-                let (mean, std) = self.sequence_preprocessing();
-                let features = flow::cse_window(&observations, &mean, &std)
-                    .map_err(|error| NexusError::Input(self.model_id.to_string(), error))?;
-                let ood = features.is_ood();
-                Ok(Some((
-                    Feeds::Sequence {
-                        time: 16,
-                        width: flow::CSE_FEATURES.len(),
-                        values: features.values,
-                    },
-                    ood,
-                    "16-request window; packet-level columns are not observable",
-                )))
-            }
-            "C_flow_cicids2017" | "C_flow_unsw_nb15" => {
-                let Some(observation) = event.feature("flow_now").and_then(parse_observation) else {
-                    return Ok(None);
-                };
-                let features = if self.model_id == "C_flow_cicids2017" {
-                    flow::cicids2017(&observation)
-                } else {
-                    flow::unsw_nb15(&observation)
-                };
-                let ood = features.is_ood();
-                Ok(Some((
-                    Feeds::Features {
-                        width: features.values.len(),
-                        values: features.values,
-                    },
-                    ood,
-                    "transaction-level flow statistics; packet columns are placeholders",
-                )))
-            }
-            "E_graph_optc" | "E_graph_hdfs" => {
-                let Some(graph) = event.feature("host_graph").and_then(parse_graph) else {
-                    return Ok(None);
-                };
-                let width = if self.model_id.ends_with("hdfs") { 5 } else { 17 };
-                Ok(Some((
-                    Feeds::Graph {
-                        x_width: width,
-                        x: graph.x,
-                        src: graph.src,
-                        dst: graph.dst,
-                        weight: graph.weight,
-                    },
-                    true,
-                    "host graph built from web transactions, not the provenance graph the model was trained on",
-                )))
-            }
+            "B_temporal_cse2018"
+            | "C_flow_cicids2017"
+            | "C_flow_unsw_nb15"
+            | "D_semantic_hdfs"
+            | "E_graph_optc"
+            | "E_graph_hdfs" => Ok(None),
             "F_http_sequence" => {
                 let Some(sequence) = event.feature("http_sequence").and_then(Value::as_array) else {
                     return Ok(None);
@@ -372,74 +297,6 @@ impl NexusAnalyzer {
         }
     }
 
-    fn sequence_preprocessing(&self) -> (Vec<f32>, Vec<f32>) {
-        match self.runner.entry(self.model_id) {
-            Some(entry) => match entry.preprocessing.as_ref() {
-                Some(preprocessing) if !preprocessing.mean.is_empty() => (
-                    preprocessing.mean.clone(),
-                    preprocessing.std.clone(),
-                ),
-                _ => (vec![0.0; flow::CSE_FEATURES.len()], vec![1.0; flow::CSE_FEATURES.len()]),
-            },
-            None => (vec![0.0; flow::CSE_FEATURES.len()], vec![1.0; flow::CSE_FEATURES.len()]),
-        }
-    }
-}
-
-fn parse_observation(value: &Value) -> Option<FlowObservation> {
-    Some(FlowObservation {
-        dst_port: value.get("dst_port")?.as_u64()?.min(u16::MAX as u64) as u16,
-        duration_us: value.get("duration_us")?.as_u64()?,
-        bytes_fwd: value.get("bytes_fwd")?.as_u64()?,
-        bytes_bwd: value.get("bytes_bwd")?.as_u64()?,
-        request_count: value
-            .get("requests")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .min(u32::MAX as u64) as u32,
-        more_fragments: false,
-    })
-}
-
-fn parse_graph(value: &Value) -> Option<HostGraph> {
-    let x: Vec<f32> = value
-        .get("x")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_f64)
-        .map(|value| value as f32)
-        .collect();
-    let src: Vec<i64> = value
-        .get("src")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_i64)
-        .collect();
-    let dst: Vec<i64> = value
-        .get("dst")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_i64)
-        .collect();
-    let weight: Vec<f32> = value
-        .get("weight")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_f64)
-        .map(|value| value as f32)
-        .collect();
-    let x_width = value.get("x_width")?.as_u64()? as usize;
-    if x_width == 0 || x.len() % x_width != 0 {
-        return None;
-    }
-    Some(HostGraph {
-        nodes: x.len() / x_width,
-        x,
-        src,
-        dst,
-        weight,
-        host_node: 1,
-    })
 }
 
 /// Builds one analyzer per executable model. Each analyzer inspects the event

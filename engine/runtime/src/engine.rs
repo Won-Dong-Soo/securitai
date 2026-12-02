@@ -1519,9 +1519,11 @@ mod tests {
         let state = engine
             .nexus_state()
             .expect("Premium should auto-load the packaged NEXUS model");
-        assert_eq!(state.models, vec!["F_http_sequence".to_string()]);
-        assert_eq!(state.executable, 1);
-        assert_eq!(state.unavailable, 0);
+        assert_eq!(state.models.len(), 8);
+        assert!(state.models.contains(&"A_static_ember".to_string()));
+        assert!(state.models.contains(&"F_http_sequence".to_string()));
+        assert_eq!(state.executable, 7);
+        assert_eq!(state.unavailable, 1);
         assert!(engine
             .config()
             .nexus_bundle

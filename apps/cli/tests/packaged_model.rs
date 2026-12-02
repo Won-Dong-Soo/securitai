@@ -26,9 +26,13 @@ fn securitai_binary_discovers_packaged_nexus_from_an_unconfigured_directory() {
         "{stdout}"
     );
     assert!(stdout.contains("legacy build"), "{stdout}");
-    assert!(stdout.contains("NEXUS HTTP sequence model"), "{stdout}");
+    assert!(stdout.contains("NEXUS model bundle"), "{stdout}");
     assert!(
-        stdout.contains("1 total, 1 executable, 0 unavailable"),
+        stdout.contains("8 total, 7 executable, 1 unavailable"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("A_static_ember (PE body only), F_http_sequence (HTTP requests)"),
         "{stdout}"
     );
 }
@@ -239,7 +243,7 @@ fn premium_proxy_startup_loads_packaged_nexus() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("NEXUS           1 of 1 models executable"),
+        stdout.contains("NEXUS           7 of 8 models executable"),
         "{stdout}"
     );
 }

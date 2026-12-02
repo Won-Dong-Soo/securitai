@@ -17,9 +17,9 @@
 //! | `E_graph_optc` / `E_graph_hdfs` | node features + edges | OpTC provenance, HDFS blocks |
 //! | `F_http_sequence` | 16 × 16 HTTP request sequence | CAPEC HTTP corpus |
 //!
-//! A–E were not trained on HTTP traffic. F is the HTTP-native sequence model;
-//! [`applicability`] limits it to request context and prevents it from blocking
-//! on its own.
+//! The proxy runs A only when a transferred body parses as a PE file and F on
+//! HTTP request sequences. The flow, HDFS, and provenance models remain
+//! discoverable in the bundle but are not invoked on HTTP traffic.
 
 pub mod analyzers;
 pub mod applicability;
@@ -82,21 +82,25 @@ mod tests {
             .expect("packaged NEXUS bundle should be discoverable");
 
         assert!(bundle.join("nexus_bundle.json").is_file());
-        let runner = Runner::load(&bundle).expect("packaged HTTP model should load");
-        assert_eq!(runner.model_ids(), vec!["F_http_sequence".to_string()]);
+        let runner = Runner::load(&bundle).expect("packaged NEXUS models should load");
+        assert_eq!(runner.model_ids().len(), 8);
         assert!(runner.is_available("F_http_sequence"));
-        assert!(!runner.is_available("A_static_ember"));
+        assert!(runner.is_available("A_static_ember"));
+        assert!(!runner.is_available("D_semantic_hdfs"));
         let report = availability_report(&runner);
-        assert_eq!(report["executable"], 1);
-        assert_eq!(report["bundle"]["models"], 1);
-        assert_eq!(
+        assert_eq!(report["executable"], 7);
+        assert_eq!(report["unavailable"], 1);
+        assert_eq!(report["bundle"]["models"], 8);
+        assert!(
             report["models"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|model| model["model_id"] == "A_static_ember")
-                .unwrap()["unavailable_reason"],
-            "not included in this bundle"
+                .find(|model| model["model_id"] == "D_semantic_hdfs")
+                .unwrap()["unavailable_reason"]
+                .as_str()
+                .unwrap()
+                .contains("the inference library panicked on this input")
         );
     }
 

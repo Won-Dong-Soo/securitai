@@ -7,10 +7,9 @@
 //! * `A_static_ember` — all-zero features → benign 0.998. Missing PE structure
 //!   reads as "no evidence", which is the behaviour a detector should have.
 //! * `B_temporal_cse2018` — all-zero window → malicious 0.9995, and its test set
-//!   is 99.85 % positive. It is a *sequence-of-attacks* model, not a per-request
-//!   classifier; on HTTP-derived features it is out of distribution.
-//! * `C_flow_*` — zero flows → benign, but a uniform 0.1 vector → malicious
-//!   0.82. Arbitrary numeric inputs flip it, so it is capped at review.
+//!   is 99.85 % positive. It requires timestamped network flows, not HTTP requests.
+//! * `C_flow_*` — trained on packet-derived flow statistics that the HTTP proxy
+//!   does not observe; these models are not run on proxy transactions.
 //! * `D_semantic_hdfs` — all tokens out-of-vocabulary → anomaly 0.992. Its
 //!   vocabulary is HDFS log templates; HTTP has no representation in it.
 //! * `E_graph_*` — an empty graph returns ≈0.6. It needs a graph that matches
@@ -23,7 +22,7 @@ use securitai_core::Recommendation;
 pub enum ModelRole {
     /// Its input domain matches the observed payload (PE bytes): full signal.
     Payload,
-    /// Structurally valid but out-of-distribution for HTTP: capped at review.
+    /// Compatible HTTP context, but capped at review.
     ContextCapped,
     /// Executed and recorded for completeness, never used for a decision.
     RecordOnly,
@@ -71,27 +70,27 @@ pub const APPLICABILITY: [Applicability; 8] = [
     },
     Applicability {
         model_id: "B_temporal_cse2018",
-        role: ModelRole::ContextCapped,
-        directions: &[Direction::Request],
-        max_recommendation: Recommendation::Review,
-        weight: 0.25,
-        reason: "16-flow GRU trained on CSE-CIC-IDS2018; HTTP flow statistics are out of distribution (neutral input scores 0.9995)",
+        role: ModelRole::NotApplicable,
+        directions: &[],
+        max_recommendation: Recommendation::Allow,
+        weight: 0.0,
+        reason: "16-flow GRU trained on timestamped CSE-CIC-IDS2018 network flows; the HTTP proxy does not observe its packet-level input contract",
     },
     Applicability {
         model_id: "C_flow_cicids2017",
-        role: ModelRole::ContextCapped,
-        directions: &[Direction::Request],
-        max_recommendation: Recommendation::Review,
-        weight: 0.30,
-        reason: "flow tabular model trained on CICIDS2017; packet-level fields are not observable in an HTTP proxy",
+        role: ModelRole::NotApplicable,
+        directions: &[],
+        max_recommendation: Recommendation::Allow,
+        weight: 0.0,
+        reason: "CICIDS2017 model requires packet-derived flow statistics that are not observed by the HTTP proxy",
     },
     Applicability {
         model_id: "C_flow_unsw_nb15",
-        role: ModelRole::RecordOnly,
-        directions: &[Direction::Request],
+        role: ModelRole::NotApplicable,
+        directions: &[],
         max_recommendation: Recommendation::Allow,
         weight: 0.0,
-        reason: "alternate flow domain; executed for comparison only and disabled for decisions by default",
+        reason: "UNSW-NB15 model requires network-flow fields not observed by the HTTP proxy",
     },
     Applicability {
         model_id: "D_semantic_hdfs",
@@ -103,11 +102,11 @@ pub const APPLICABILITY: [Applicability; 8] = [
     },
     Applicability {
         model_id: "E_graph_optc",
-        role: ModelRole::RecordOnly,
-        directions: &[Direction::Request],
+        role: ModelRole::NotApplicable,
+        directions: &[],
         max_recommendation: Recommendation::Allow,
         weight: 0.0,
-        reason: "provenance-graph GCN; a host graph built from HTTP traffic is not the graph it was trained on, so its score is recorded but never decisive",
+        reason: "OpTC subject-level provenance GCN; the graph built from HTTP transactions is not its training-domain provenance graph",
     },
     Applicability {
         model_id: "E_graph_hdfs",
@@ -156,8 +155,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hdfs_models_are_declared_not_applicable() {
-        for id in ["D_semantic_hdfs", "E_graph_hdfs"] {
+    fn models_without_http_inputs_are_declared_not_applicable() {
+        for id in [
+            "B_temporal_cse2018",
+            "C_flow_cicids2017",
+            "C_flow_unsw_nb15",
+            "D_semantic_hdfs",
+            "E_graph_hdfs",
+            "E_graph_optc",
+        ] {
             let entry = for_model(id).unwrap();
             assert_eq!(entry.role, ModelRole::NotApplicable);
             assert!(entry.directions.is_empty());
@@ -176,6 +182,16 @@ mod tests {
             .map(|entry| entry.model_id)
             .collect();
         assert_eq!(ids, vec!["A_static_ember"]);
+    }
+
+    #[test]
+    fn only_pe_payload_and_http_sequence_models_are_invoked_by_the_proxy() {
+        let ids: Vec<&str> = APPLICABILITY
+            .iter()
+            .filter(|entry| !entry.directions.is_empty())
+            .map(|entry| entry.model_id)
+            .collect();
+        assert_eq!(ids, vec!["A_static_ember", "F_http_sequence"]);
     }
 
     #[test]

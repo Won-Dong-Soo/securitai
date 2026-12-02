@@ -1375,7 +1375,7 @@ fn handle_model_status(json: bool) -> Result<u8, Box<dyn std::error::Error>> {
                 println!("  note         this bundle is separate from NEXUS below");
             }
         }
-        println!("NEXUS HTTP sequence model");
+        println!("NEXUS model bundle");
         match nexus["status"].as_str() {
             Some("available") => {
                 println!("  status       available");
@@ -1386,6 +1386,7 @@ fn handle_model_status(json: bool) -> Result<u8, Box<dyn std::error::Error>> {
                     nexus["report"]["executable"].as_u64().unwrap_or(0),
                     nexus["report"]["unavailable"].as_u64().unwrap_or(0)
                 );
+                println!("  proxy models A_static_ember (PE body only), F_http_sequence (HTTP requests)");
                 println!("  runtime      Premium entitlement required for proxy inference");
             }
             _ => {
