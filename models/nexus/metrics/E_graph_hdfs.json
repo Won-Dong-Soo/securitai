@@ -1,0 +1,60 @@
+{
+  "id": "E_graph_hdfs",
+  "task": "block anomaly detection from block-datanode graph structure",
+  "validation": {
+    "roc_auc": 0.6930329550874624,
+    "pr_auc": 0.39159798262355805,
+    "f1_at_0.5": 0.4928571428571429,
+    "accuracy": 0.9594401599542988,
+    "positive_rate": 0.04627249357326478,
+    "rows": 3501
+  },
+  "test": {
+    "roc_auc": 0.7061654468840097,
+    "pr_auc": 0.4174570431920372,
+    "f1_at_0.5": 0.4726027397260274,
+    "accuracy": 0.9560251284980011,
+    "positive_rate": 0.04625928041119361,
+    "rows": 3502
+  },
+  "nodes": {
+    "blocks": 23342,
+    "ips": 204
+  },
+  "edges": 139370,
+  "source": "LogHub HDFS_v1 (HDFS.log + preprocessed/anomaly_label.csv)",
+  "notes": [
+    "300,000 log lines streamed, 300,000 kept, 33 templates",
+    "transductive: graph structure is shared across splits, only node labels are masked"
+  ],
+  "history": [
+    {
+      "epoch": 56,
+      "loss": 1.2678
+    },
+    {
+      "epoch": 57,
+      "loss": 1.2671
+    },
+    {
+      "epoch": 58,
+      "loss": 1.2665
+    },
+    {
+      "epoch": 59,
+      "loss": 1.2658
+    },
+    {
+      "epoch": 60,
+      "loss": 1.2651
+    }
+  ],
+  "export": {
+    "file": "E_graph_hdfs.onnx",
+    "sha256": "dea633ed7eed6dd98599a16f781a617bd6f6cfe056257263efc82f07acac63a3",
+    "bytes": 16743,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "seconds": 4.1
+}

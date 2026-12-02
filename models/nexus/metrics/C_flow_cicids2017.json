@@ -1,0 +1,71 @@
+{
+  "id": "C_flow_cicids2017",
+  "task": "binary network intrusion detection",
+  "validation": {
+    "roc_auc": 0.9999926989399369,
+    "pr_auc": 0.9999879060124263,
+    "f1_at_0.5": 0.999122229536976,
+    "accuracy": 0.9993333333333333,
+    "positive_rate": 0.3797083333333333,
+    "rows": 24000
+  },
+  "test": {
+    "roc_auc": 0.9999907867621604,
+    "pr_auc": 0.9999847339568723,
+    "f1_at_0.5": 0.9989027869212201,
+    "accuracy": 0.9991667013874422,
+    "positive_rate": 0.37969251281196614,
+    "rows": 24001
+  },
+  "features": [
+    "Destination_Port",
+    "Flow_Duration",
+    "Total_Fwd_Packets",
+    "Total_Backward_Packets",
+    "Total_Length_of_Fwd_Packets",
+    "Total_Length_of_Bwd_Packets",
+    "Flow_Bytes/s",
+    "Flow_Packets/s",
+    "Flow_IAT_Mean",
+    "Flow_IAT_Std",
+    "Fwd_Packet_Length_Mean",
+    "Bwd_Packet_Length_Mean",
+    "Min_Packet_Length",
+    "Max_Packet_Length",
+    "SYN_Flag_Count",
+    "PSH_Flag_Count",
+    "ACK_Flag_Count",
+    "Down/Up_Ratio",
+    "Average_Packet_Size",
+    "Subflow_Fwd_Bytes",
+    "Init_Win_bytes_forward",
+    "Init_Win_bytes_backward",
+    "Active_Mean",
+    "Idle_Mean"
+  ],
+  "source": "CIC-IDS-2017 (8 daily CSVs, 4 used)",
+  "notes": [
+    "up to 40,000 rows per day, sampled with seed 42"
+  ],
+  "rows": {
+    "train": 111999,
+    "val": 24000,
+    "test": 24001
+  },
+  "export": {
+    "file": "C_flow_cicids2017.onnx",
+    "sha256": "b16882fa2279d3646cd0566a86b53733192218c859f5b0ecaff4191ba272e73d",
+    "bytes": 484551,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "benign_only_anomaly": {
+    "roc_auc": 0.7427693919787811,
+    "pr_auc": 0.5720028470967371,
+    "f1_at_0.5": 0.5142091530921655,
+    "accuracy": 0.7129702929044623,
+    "positive_rate": 0.37969251281196614,
+    "rows": 24001
+  },
+  "seconds": 2.6
+}

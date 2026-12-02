@@ -18,7 +18,7 @@ held-out 730건에서 **98.77% recall, 0.00% FP**를 기록했습니다. 학습�
 | `network_anomaly_detector.joblib` | 1.7 MB | `IsolationForest` 150트리, 9개 특징 (`src_ip_code`/`dst_ip_code`/`request_host_code` 포함) | **미서빙** |
 | `behavior_feature_extractor.joblib` | 1.4 KB | `__main__.SlidingWindowFeatureExtractor`(window 10, step 1) + 메타데이터만 | **미서빙** |
 
-`models/*.joblib`와 `models/export/`는 `.gitignore`에 있습니다(대용량 아티팩트는 저장소에 넣지 않습니다).
+NEXUS A–F 실행 번들은 `models/nexus/`에, 레거시 static 추론 번들은 `models/export/`에 커밋되어 있습니다. A/network/behavior 원본 joblib도 포함되지만, 4.4GB `static_classifier.joblib`은 GitHub 파일 크기 제한 때문에 `.gitignore`로 제외하며 `scripts/export_models.py`의 입력으로만 사용합니다.
 
 ### 왜 일부는 서빙하지 않는가
 
@@ -81,7 +81,7 @@ static_classifier.joblib
 
 ## 안전장치
 
-- AI 분석은 Premium이면 기본 번들 경로에서 자동으로 로드됩니다. `SECURITAI_MODELS_DIR`(또는 `--models`)로 위치를 바꿀 수 있고, `--no-ai`(또는 `SECURITAI_NO_AI=1`)를 명시해야 규칙 전용으로 실행됩니다.
+- 내장 semantic AI는 모든 티어에서 기본 활성화됩니다. 외부 static/NEXUS 번들은 Premium에서 `models/export`·`models/nexus`(또는 `SECURITAI_MODELS_DIR`/`SECURITAI_NEXUS_BUNDLE`)에서 자동으로 로드되며, `--no-ai`(또는 `SECURITAI_NO_AI=1`)를 명시해야 규칙 전용으로 실행됩니다.
 - 모델 신뢰도 0.65 → 모델 단독 최대 기여 65점. 정책의 block 임계값(80)에 도달할 수 없어 **AI만으로 차단되지 않습니다**(hold까지).
 - HTTP 요청 이벤트에만 적용되고, 파일/프로세스/DNS 이벤트에는 0점·신뢰도 0을 반환합니다.
 - 번들 블롭이 변조되면 로드가 거부됩니다(`engine.model` 감사 항목에 `skipped`/실패 사유 기록). 단, 매니페스트 자체는 **서명되지 않았습니다**. SHA-256은 손상·부분 변조를 잡지만, 쓰기 권한을 가진 공격자가 매니페스트와 블롭을 함께 바꾸면 통과합니다. 신뢰 경계는 모델 디렉터리의 파일 권한입니다.

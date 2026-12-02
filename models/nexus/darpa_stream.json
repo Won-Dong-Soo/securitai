@@ -1,0 +1,105 @@
+{
+  "folder": "1n3kkS3KR31KUegn42yk3-e6JkZvf0Caa",
+  "tree": {
+    "id": "1n3kkS3KR31KUegn42yk3-e6JkZvf0Caa",
+    "kind": "folder",
+    "name": "OpTC",
+    "children": [
+      {
+        "id": "1lX8kfrdZGJwaqSdwTlEBGwmz069lZWh-",
+        "kind": "file",
+        "name": "OpTCRedTeamGroundTruth.pdf"
+      },
+      {
+        "id": "1T1kXs0G9cTxi7p2Jqi60ApWNOfvVqFkp",
+        "kind": "folder",
+        "name": "day-2019-09-25",
+        "children": [
+          {
+            "id": "1i8T_Eqs2OMb-KLne4w2-PDuZP4Mex-eA",
+            "kind": "file",
+            "name": "2019-09-25-day.tgz"
+          }
+        ]
+      },
+      {
+        "id": "1NwaCWRyr_coyPbF2SvScbani5O9MXp7_",
+        "kind": "folder",
+        "name": "subfolder-b",
+        "children": []
+      },
+      {
+        "id": "1pJ5sZGrMBVtJdODKZzlH6dNTPCkF-rD9",
+        "kind": "folder",
+        "name": "subfolder-c",
+        "children": []
+      },
+      {
+        "id": "1aYpnGFjDkHkb_DmeKy71jmBoJ4GkOA4I",
+        "kind": "folder",
+        "name": "AIA-351-375",
+        "children": [
+          {
+            "id": "1QL8-u7S8wq5xj2YZTIG84GcHq3aRAjbP",
+            "kind": "file",
+            "name": "AIA-351-375.ecar-last.json.gz.cryptOPTC2019"
+          },
+          {
+            "id": "1B73Vd2CYnzSk7s5k6EvhiWIALuWhUmeg",
+            "kind": "file",
+            "name": "AIA-351-375.ecar-last.json.zip.passwdOPTC2019"
+          },
+          {
+            "id": "1F5Uc53UWMNWw_Ps6vad_GhGcLsHlvIFr",
+            "kind": "file",
+            "name": "optc-errata.md"
+          }
+        ]
+      }
+    ],
+    "requests": 1
+  },
+  "streams": [
+    {
+      "name": "optc-errata.md",
+      "id": "1F5Uc53UWMNWw_Ps6vad_GhGcLsHlvIFr",
+      "bytes": 2040,
+      "head": "3c21444f43545950",
+      "seconds": 1.66,
+      "complete": true
+    },
+    {
+      "name": "AIA-351-375.ecar-last.json.zip.passwdOPTC2019",
+      "id": "1B73Vd2CYnzSk7s5k6EvhiWIALuWhUmeg",
+      "bytes": 2493,
+      "head": "3c21444f43545950",
+      "seconds": 0.77,
+      "complete": true
+    },
+    {
+      "name": "AIA-351-375.ecar-last.json.gz.cryptOPTC2019",
+      "id": "1QL8-u7S8wq5xj2YZTIG84GcHq3aRAjbP",
+      "bytes": 2491,
+      "head": "3c21444f43545950",
+      "seconds": 0.8,
+      "complete": true
+    },
+    {
+      "name": "2019-09-25-day.tgz",
+      "id": "1i8T_Eqs2OMb-KLne4w2-PDuZP4Mex-eA",
+      "bytes": 2040,
+      "head": "3c21444f43545950",
+      "seconds": 7.36,
+      "complete": true
+    },
+    {
+      "name": "OpTCRedTeamGroundTruth.pdf",
+      "id": "1lX8kfrdZGJwaqSdwTlEBGwmz069lZWh-",
+      "bytes": 2040,
+      "head": "3c21444f43545950",
+      "seconds": 1.55,
+      "complete": true
+    }
+  ],
+  "note": "OpTC archives are hundreds of GB; only bounded prefixes were streamed."
+}

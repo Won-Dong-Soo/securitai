@@ -1,0 +1,39 @@
+{
+  "id": "A_static_ember",
+  "task": "binary PE malware detection",
+  "validation": {
+    "roc_auc": 0.9912941117440947,
+    "pr_auc": 0.9832782036507287,
+    "f1_at_0.5": 0.9359528487229862,
+    "accuracy": 0.9630804077010192,
+    "positive_rate": 0.29648924122310305,
+    "rows": 4415
+  },
+  "test": {
+    "roc_auc": 0.9214458125774457,
+    "pr_auc": 0.9234906359365088,
+    "f1_at_0.5": 0.8385104129897635,
+    "accuracy": 0.8475,
+    "positive_rate": 0.498,
+    "rows": 12000
+  },
+  "features": 97,
+  "rows": {
+    "train": 20597,
+    "val": 4415,
+    "test": 12000
+  },
+  "source": "EMBER 2018 (ember_dataset_2018_2.tar.bz2)",
+  "notes": [
+    "4 jsonl members streamed, max 12000 rows each, 6573 unlabelled (-1) rows dropped",
+    "97-dim reduction of EMBER's 2,381-dim vector"
+  ],
+  "export": {
+    "file": "A_static_ember.onnx",
+    "sha256": "2e2dc4d42d0db778606855461d69b59687c3009e0116950c63ac893fdd127683",
+    "bytes": 832140,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "seconds": 56.3
+}

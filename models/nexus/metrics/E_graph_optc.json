@@ -1,0 +1,123 @@
+{
+  "id": "E_graph_optc",
+  "task": "subject-level maliciousness from OpTC provenance graph",
+  "validation": {
+    "roc_auc": 0.8454515272244355,
+    "pr_auc": 0.306268493066144,
+    "f1_at_0.5": 0.2,
+    "accuracy": 0.6958174904942965,
+    "positive_rate": 0.045627376425855515,
+    "rows": 263
+  },
+  "test": {
+    "roc_auc": 0.7905046480743692,
+    "pr_auc": 0.21947191445589884,
+    "f1_at_0.5": 0.16071428571428573,
+    "accuracy": 0.6425855513307985,
+    "positive_rate": 0.045627376425855515,
+    "rows": 263
+  },
+  "nodes": 47061,
+  "edges": 726782,
+  "subjects": 1752,
+  "malicious_subjects": 81,
+  "event_types": {
+    "OPEN": 94943,
+    "LOAD": 57990,
+    "MODIFY": 54253,
+    "READ": 48900,
+    "CREATE": 31684,
+    "WRITE": 29359,
+    "TERMINATE": 21858,
+    "EDIT": 5886,
+    "RENAME": 4556,
+    "ADD": 4242
+  },
+  "client": "sysclient0051",
+  "day": "2019-09-25",
+  "file": "AIA-51-75.ecar-2019-09-25-sysclient0051.json.gz",
+  "source": "Corrected DARPA OpTC (Inria, doi:10.57745/UXCWOC) 2019-09-25 sysclient0051",
+  "cv": {
+    "folds": [
+      {
+        "roc_auc": 0.7576492537313433,
+        "pr_auc": 0.2971545229977123,
+        "f1_at_0.5": 0.2716049382716049,
+        "accuracy": 0.8319088319088319,
+        "positive_rate": 0.045584045584045586,
+        "rows": 351
+      },
+      {
+        "roc_auc": 0.7707089552238806,
+        "pr_auc": 0.3209557338687374,
+        "f1_at_0.5": 0.2376237623762376,
+        "accuracy": 0.7806267806267806,
+        "positive_rate": 0.045584045584045586,
+        "rows": 351
+      },
+      {
+        "roc_auc": 0.8512350299401198,
+        "pr_auc": 0.22816992397561897,
+        "f1_at_0.5": 0.30434782608695654,
+        "accuracy": 0.8171428571428572,
+        "positive_rate": 0.045714285714285714,
+        "rows": 350
+      },
+      {
+        "roc_auc": 0.8519835329341318,
+        "pr_auc": 0.30171909279966364,
+        "f1_at_0.5": 0.2524271844660194,
+        "accuracy": 0.78,
+        "positive_rate": 0.045714285714285714,
+        "rows": 350
+      },
+      {
+        "roc_auc": 0.7964071856287425,
+        "pr_auc": 0.19737052562643245,
+        "f1_at_0.5": 0.20869565217391303,
+        "accuracy": 0.74,
+        "positive_rate": 0.045714285714285714,
+        "rows": 350
+      }
+    ],
+    "roc_auc_mean": 0.8055967914916436,
+    "roc_auc_std": 0.03958574223876407,
+    "positives": 80
+  },
+  "notes": [
+    "labels: host ground-truth malicious actors (103 for sc3/sysclient0051)",
+    "5-fold stratified CV over subject nodes; single split has only a handful of positives",
+    "transductive: graph structure shared across splits, only subject labels masked",
+    "363,391 CDM events parsed from 142 MB"
+  ],
+  "history": [
+    {
+      "epoch": 96,
+      "loss": 0.9011
+    },
+    {
+      "epoch": 97,
+      "loss": 0.9002
+    },
+    {
+      "epoch": 98,
+      "loss": 0.8918
+    },
+    {
+      "epoch": 99,
+      "loss": 0.8512
+    },
+    {
+      "epoch": 100,
+      "loss": 0.8554
+    }
+  ],
+  "export": {
+    "file": "E_graph_optc.onnx",
+    "sha256": "dd86cc7e5b5b13ef9487d3976ec1c9489e2c82c8352bc0e247b648e35aad5d95",
+    "bytes": 19047,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "seconds": 78.8
+}

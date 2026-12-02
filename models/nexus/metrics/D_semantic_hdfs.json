@@ -1,0 +1,71 @@
+{
+  "id": "D_semantic_hdfs",
+  "task": "block-level HDFS anomaly classification from log templates",
+  "validation": {
+    "roc_auc": 0.7357621672785893,
+    "pr_auc": 0.528121114165128,
+    "f1_at_0.5": 0.6558704453441295,
+    "accuracy": 0.9757212225078549,
+    "positive_rate": 0.04627249357326478,
+    "rows": 3501
+  },
+  "test": {
+    "roc_auc": 0.7611360612109115,
+    "pr_auc": 0.5795990342832852,
+    "f1_at_0.5": 0.680161943319838,
+    "accuracy": 0.9774414620217019,
+    "positive_rate": 0.04625928041119361,
+    "rows": 3502
+  },
+  "vocabulary": 34,
+  "seq_len": 32,
+  "source": "LogHub HDFS_v1 (HDFS.log + preprocessed/anomaly_label.csv)",
+  "notes": [
+    "300,000 log lines streamed, 300,000 kept, 33 templates"
+  ],
+  "blocks": {
+    "train": 16337,
+    "val": 3501,
+    "test": 3502
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.5432,
+      "val_loss": 0.5402
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.4897,
+      "val_loss": 0.484
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.4815,
+      "val_loss": 0.4931
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.4849,
+      "val_loss": 0.4878
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.4811,
+      "val_loss": 0.4841
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.4781,
+      "val_loss": 0.4882
+    }
+  ],
+  "export": {
+    "file": "D_semantic_hdfs.onnx",
+    "sha256": "984a908e5064d349e27f1bbc92ec70ceb3214e6f8914c9278acf9c097b61e9f8",
+    "bytes": 344040,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "seconds": 18.4
+}

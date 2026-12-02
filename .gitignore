@@ -6,8 +6,8 @@
 /export.json
 .DS_Store
 
-# local model artifacts (not source)
-/models/*.joblib
+# The 4.4 GB sklearn training source is distributed separately; the served
+# export and the NEXUS bundle are committed under models/.
+/models/static_classifier.joblib
 /.venv-models/
-/models/export/
 __pycache__/

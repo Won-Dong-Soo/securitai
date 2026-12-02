@@ -1,0 +1,114 @@
+{
+  "id": "B_temporal_cse2018",
+  "task": "sequence-level attack detection over timestamped flows",
+  "validation": {
+    "roc_auc": 0.99983308295777,
+    "pr_auc": 0.9999997495455459,
+    "f1_at_0.5": 0.9997496035389366,
+    "accuracy": 0.9995,
+    "positive_rate": 0.9985,
+    "rows": 6000
+  },
+  "test": {
+    "roc_auc": 1.0,
+    "pr_auc": 1.0000000000000002,
+    "f1_at_0.5": 0.9999165484436284,
+    "accuracy": 0.9998333333333334,
+    "positive_rate": 0.9985,
+    "rows": 6000
+  },
+  "features": [
+    "Dst Port",
+    "Protocol",
+    "Flow Duration",
+    "Tot Fwd Pkts",
+    "Tot Bwd Pkts",
+    "TotLen Fwd Pkts",
+    "TotLen Bwd Pkts",
+    "Flow Byts/s",
+    "Flow Pkts/s",
+    "Flow IAT Mean",
+    "Fwd Pkt Len Mean",
+    "Bwd Pkt Len Mean"
+  ],
+  "seq_len": 16,
+  "source": "CSE-CIC-IDS2018 ML CSVs (3 days)",
+  "notes": [
+    "first 120,000 rows per file (files are time ordered), then merged by timestamp"
+  ],
+  "windows": {
+    "train": 28000,
+    "val": 6000,
+    "test": 6000
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.182,
+      "val_loss": 0.0127
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.0374,
+      "val_loss": 0.0068
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.0255,
+      "val_loss": 0.0035
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.0194,
+      "val_loss": 0.0022
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.0162,
+      "val_loss": 0.0075
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.013,
+      "val_loss": 0.0022
+    }
+  ],
+  "export": {
+    "file": "B_temporal_cse2018.onnx",
+    "sha256": "034348e48e7be0e902d9f1a3663521875cb2b0e45639cc0f33dee18659fe4387",
+    "bytes": 63439,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "preprocessing": {
+    "mean": [
+      4.1458210945129395,
+      0.40663662552833557,
+      7.019449234008789,
+      1.084241509437561,
+      0.8606703281402588,
+      1.9555034637451172,
+      1.91000235080719,
+      2.6809072494506836,
+      8.470427513122559,
+      6.4077935218811035,
+      1.497408390045166,
+      1.5472878217697144
+    ],
+    "std": [
+      1.735093355178833,
+      0.18371911346912384,
+      6.5946245193481445,
+      0.5894445180892944,
+      0.6532544493675232,
+      2.7454099655151367,
+      3.0118579864501953,
+      4.204507827758789,
+      5.756826400756836,
+      5.887077808380127,
+      2.05554461479187,
+      2.38973331451416
+    ]
+  },
+  "seconds": 5.2
+}

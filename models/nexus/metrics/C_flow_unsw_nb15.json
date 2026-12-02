@@ -1,0 +1,73 @@
+{
+  "id": "C_flow_unsw_nb15",
+  "task": "binary network intrusion detection",
+  "validation": {
+    "roc_auc": 0.9914828787593446,
+    "pr_auc": 0.9959341049949262,
+    "f1_at_0.5": 0.9643490885626714,
+    "accuracy": 0.9508888888888889,
+    "positive_rate": 0.6813333333333333,
+    "rows": 18000
+  },
+  "test": {
+    "roc_auc": 0.9906169352395006,
+    "pr_auc": 0.9954708499686833,
+    "f1_at_0.5": 0.9632905793896506,
+    "accuracy": 0.949280595522471,
+    "positive_rate": 0.6812954835842453,
+    "rows": 18001
+  },
+  "features": [
+    "dur",
+    "spkts",
+    "dpkts",
+    "sbytes",
+    "dbytes",
+    "rate",
+    "sttl",
+    "dttl",
+    "sload",
+    "dload",
+    "sinpkt",
+    "dinpkt",
+    "sjit",
+    "djit",
+    "swin",
+    "dwin",
+    "tcprtt",
+    "synack",
+    "ackdat",
+    "smean",
+    "dmean",
+    "trans_depth",
+    "response_body_len",
+    "ct_src_dport_ltm",
+    "ct_dst_sport_ltm",
+    "is_sm_ips_ports"
+  ],
+  "source": "UNSW-NB15 official training split",
+  "notes": [
+    "120,000 rows sampled"
+  ],
+  "rows": {
+    "train": 83999,
+    "val": 18000,
+    "test": 18001
+  },
+  "export": {
+    "file": "C_flow_unsw_nb15.onnx",
+    "sha256": "e7f687c5779ca2301931d8c33f06971e45a2f15850e241b9d49252dbc3f47d30",
+    "bytes": 584981,
+    "onnxruntime_ok": true,
+    "max_abs_diff": 0.0
+  },
+  "benign_only_anomaly": {
+    "roc_auc": 0.8461693606384938,
+    "pr_auc": 0.8657744395463192,
+    "f1_at_0.5": 0.273020226259856,
+    "accuracy": 0.41097716793511474,
+    "positive_rate": 0.6812954835842453,
+    "rows": 18001
+  },
+  "seconds": 3.0
+}

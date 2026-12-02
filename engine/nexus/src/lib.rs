@@ -40,13 +40,21 @@ pub use tree::TreeEnsemble;
 /// Environment variable pointing at the NEXUS bundle directory.
 pub const BUNDLE_ENV: &str = "SECURITAI_NEXUS_BUNDLE";
 
-/// Default bundle location: the training project's read-only export.
+/// Default bundle location.
+///
+/// `$SECURITAI_NEXUS_BUNDLE` wins. Otherwise the bundle committed under
+/// `models/nexus` is used when present, so a source checkout is self-contained.
+/// The training project's read-only export remains the last fallback.
 pub fn default_bundle_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os(BUNDLE_ENV) {
         let path = std::path::PathBuf::from(dir);
         if !path.as_os_str().is_empty() {
             return Some(path);
         }
+    }
+    let local = std::path::PathBuf::from("models").join("nexus");
+    if local.join("nexus_bundle.json").is_file() {
+        return Some(local);
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
     let fallback = home
