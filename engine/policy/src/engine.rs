@@ -193,28 +193,56 @@ impl PolicyEngine {
         outcome.decision = decision;
         outcome.reason = reason;
 
-        // No hard-coded shape allow-list.  A positive from the semantic
-        // model alone is not enough to block a web request: after a domain
-        // shift it flags ordinary business JSON (addresses, Korean HTML,
-        // telemetry, CSV) as attacks.  The deterministic rules carry the
-        // blocking decision; an AI-only positive is logged with its risk and
-        // evidence so it can be reviewed and used for retraining.  This keeps
-        // AI in the decision (risk, reason, audit, review priority) without
-        // granting it a unilateral block.
+        // No hard-coded shape allow-list.  A single static-model view is not
+        // enough to block a web request: after a domain shift it flags
+        // ordinary business JSON (addresses, Korean HTML, telemetry, CSV) as
+        // attacks.  The semantic model is a second, independent view of the
+        // same payload.  Keep the AI-only block only when semantic analysis
+        // also says `attack`; static-only positives fall back to review and
+        // rules are never downgraded.  This restores the semantic model's
+        // authority without a structure allow-list.
         if outcome.decision == PolicyDecision::Block
             && outcome.matched_rule_ids.is_empty()
             && matches!(
                 event.event_type,
                 EventType::HttpRequest | EventType::ApiRequest
             )
+            && !semantic_attack(&assessment)
         {
             outcome.decision = PolicyDecision::AllowAndLog;
             outcome.reason =
-                "AI-only web positive without a matching rule; logged for review".to_string();
+                "AI-only web positive without a matching rule or semantic attack; logged for review"
+                    .to_string();
         }
 
         outcome
     }
+}
+
+/// The semantic bundle carries `block_threshold`, calibrated on a separate
+/// normal corpus with a false-positive budget.  The policy reads it from the
+/// analyser detail rather than hard-coding a score chosen on the benchmark,
+/// so changing the model/calibration changes the decision without a code
+/// change.  A bundle without the field cannot grant an AI-only block.
+fn semantic_attack(assessment: &RiskAssessment) -> bool {
+    assessment.contributions.iter().any(|contribution| {
+        if contribution.analyzer != "ai-http-semantic" {
+            return false;
+        }
+        let Some(detail) = contribution.detail.as_ref() else {
+            return false;
+        };
+        let threshold = detail
+            .get("block_threshold")
+            .and_then(|value| value.as_f64());
+        let probability = detail
+            .get("probability")
+            .and_then(|value| value.as_f64());
+        detail.get("prediction").and_then(|value| value.as_str()) == Some("attack")
+            && threshold
+                .zip(probability)
+                .is_some_and(|(threshold, probability)| probability >= threshold)
+    })
 }
 
 #[cfg(test)]
@@ -223,7 +251,78 @@ mod tests {
     use crate::entitlement::StaticEntitlement;
     use crate::model::{AdvancedPolicy, EventTypePolicy};
     use securitai_core::{EventSource, EventType, Evidence, Recommendation, SecurityEvent};
-    use securitai_risk::AnalyzerContribution;
+    use securitai_risk::{AnalysisStatus, AnalyzerContribution};
+
+    fn semantic_contribution(
+        prediction: &str,
+        probability: f64,
+        block_threshold: f64,
+    ) -> AnalyzerContribution {
+        AnalyzerContribution {
+            analyzer: "ai-http-semantic".to_string(),
+            risk_score: 98.0,
+            confidence: 0.95,
+            weight: 0.98,
+            status: AnalysisStatus::Complete,
+            error: None,
+            detail: Some(serde_json::json!({
+                "prediction": prediction,
+                "probability": probability,
+                "block_threshold": block_threshold
+            })),
+        }
+    }
+
+    #[test]
+    fn ai_only_web_block_needs_a_semantic_attack() {
+        let policy = Policy::free_default();
+
+        let mut below = assessment(98.0, 0.95);
+        below
+            .contributions
+            .push(semantic_contribution("attack", 0.9998, 0.9999));
+        let logged = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &below,
+            vec![],
+        );
+        assert_eq!(logged.decision, PolicyDecision::AllowAndLog);
+
+        let mut above = assessment(98.0, 0.95);
+        above
+            .contributions
+            .push(semantic_contribution("attack", 0.99995, 0.9999));
+        let blocked = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &above,
+            vec![],
+        );
+        assert_eq!(blocked.decision, PolicyDecision::Block);
+
+        let mut no_bundle = assessment(98.0, 0.95);
+        no_bundle
+            .contributions
+            .push(semantic_contribution("attack", 1.0, 1.0));
+        no_bundle.contributions[1].detail = Some(serde_json::json!({
+            "prediction": "attack",
+            "probability": 1.0
+        }));
+        let logged_without_threshold = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &event(EventType::HttpRequest),
+            &no_bundle,
+            vec![],
+        );
+        assert_eq!(
+            logged_without_threshold.decision,
+            PolicyDecision::AllowAndLog
+        );
+    }
 
     fn event(event_type: EventType) -> SecurityEvent {
         let mut event = SecurityEvent::new(EventSource::Endpoint, event_type);

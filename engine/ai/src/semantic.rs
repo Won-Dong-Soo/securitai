@@ -69,6 +69,11 @@ struct SemanticModel {
     /// confidence.
     #[serde(default = "default_positive_confidence")]
     positive_confidence: f64,
+    /// Threshold for the policy's AI-only web block, calibrated on a
+    /// separate normal corpus with a false-positive budget.  `None` means
+    /// the bundle does not grant an AI-only block; the policy then logs.
+    #[serde(default)]
+    block_threshold: Option<f64>,
     weights: HashMap<String, f64>,
 }
 
@@ -97,6 +102,9 @@ impl SemanticModel {
             || !(0.0..=1.0).contains(&model.threshold)
             || !(0.0..=100.0).contains(&model.positive_risk)
             || !(0.0..=1.0).contains(&model.positive_confidence)
+            || model
+                .block_threshold
+                .is_some_and(|threshold| !(0.0..=1.0).contains(&threshold))
         {
             return Err(SemanticError::Empty);
         }
@@ -228,6 +236,7 @@ impl RiskAnalyzer for SemanticHttpAnalyzer {
                 "raw_score": score,
                 "features": features,
                 "prediction": prediction,
+                "block_threshold": self.model.block_threshold,
                 "document_bytes": document.len(),
             }));
         output = if positive {
