@@ -205,7 +205,7 @@ impl SecurityEngine {
             )?;
         }
         migrate_legacy_sqli_rule(&storage)?;
-        migrate_oversized_command_rule(&storage)?;
+        migrate_oversized_rules(&storage)?;
 
         let rules = RuleSet::new(storage.list_rules()?)?;
         let rules_total = rules.len();
@@ -996,62 +996,30 @@ fn migrate_legacy_sqli_rule(storage: &Storage) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn migrate_oversized_command_rule(storage: &Storage) -> Result<(), EngineError> {
-    const RULE_ID: &str = "sec.http.command-injection";
-
+fn migrate_oversized_rules(storage: &Storage) -> Result<(), EngineError> {
     let rules = storage.list_rules()?;
-    let Some(mut rule) = rules
+    let normalized = securitai_rules::recover_oversized_any_rule_partitions(rules.clone())?;
+    let existing_ids: std::collections::HashSet<_> =
+        rules.iter().map(|rule| rule.id.as_str()).collect();
+
+    // Write new partitions before replacing their oversized source rows. If a
+    // write is interrupted, the normalizer recognizes and verifies those parts
+    // on the next startup.
+    for rule in normalized
         .iter()
-        .find(|rule| {
-            rule.id == RULE_ID
-                && rule.conditions.len() > securitai_rules::model::MAX_CONDITIONS
-        })
-        .cloned()
-    else {
-        return Ok(());
-    };
-
-    if rule.match_mode != MatchMode::Any {
-        return Err(securitai_rules::RuleError::invalid(
-            RULE_ID,
-            "oversized command-injection rule cannot be split without changing its non-Any match semantics",
-        )
-        .into());
+        .filter(|rule| !existing_ids.contains(rule.id.as_str()))
+    {
+        storage.upsert_rule(rule)?;
     }
-    rule.verify_integrity()?;
-
-    // Keep every signature while partitioning the original OR rule.
-    let chunks: Vec<Vec<Condition>> = rule
-        .conditions
-        .chunks(securitai_rules::model::MAX_CONDITIONS)
-        .map(<[Condition]>::to_vec)
-        .collect();
-    let version = rule.version.saturating_add(1);
-    for index in 1..chunks.len() {
-        let part_id = format!("{RULE_ID}.part-{}", index + 1);
-        if rules.iter().any(|existing| existing.id == part_id) {
-            return Err(securitai_rules::RuleError::invalid(
-                RULE_ID,
-                format!("cannot migrate oversized rule because '{part_id}' is already in use"),
-            )
-            .into());
-        }
+    for rule in normalized.iter().filter(|rule| {
+        existing_ids.contains(rule.id.as_str())
+            && rules
+                .iter()
+                .find(|existing| existing.id == rule.id)
+                .is_some_and(|existing| existing != *rule)
+    }) {
+        storage.upsert_rule(rule)?;
     }
-
-    for (index, conditions) in chunks.iter().enumerate().skip(1) {
-        let mut part = rule.clone();
-        part.id = format!("{RULE_ID}.part-{}", index + 1);
-        part.name = format!("{} (part {})", rule.name, index + 1);
-        part.version = version;
-        part.conditions = conditions.clone();
-        part.integrity = None;
-        storage.upsert_rule(&part)?;
-    }
-
-    rule.version = version;
-    rule.conditions = chunks[0].clone();
-    rule.integrity = None;
-    storage.upsert_rule(&rule)?;
     Ok(())
 }
 
@@ -1332,7 +1300,7 @@ mod tests {
         let error = SecurityEngine::bootstrap(config).unwrap_err();
         assert!(error
             .to_string()
-            .contains("cannot be split without changing its non-Any match semantics"));
+            .contains("non-Any rule cannot be split without changing its match semantics"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -14,7 +14,10 @@ pub mod model;
 pub use condition::{evaluate_condition, resolve_field, ConditionTrace};
 pub use conflict::{detect_conflicts, RuleConflict};
 pub use evaluation::{RuleEvaluation, RuleMatch, RuleSet};
-pub use loader::{default_rules, load_rules, load_rules_from_slice, RuleLoadError};
+pub use loader::{
+    default_rules, load_rules, load_rules_from_slice, recover_oversized_any_rule_partitions,
+    split_oversized_any_rules, RuleLoadError,
+};
 pub use model::{
     Condition, ConditionOp, MatchMode, Rule, RuleAction, RuleError, RuleMetadata,
 };

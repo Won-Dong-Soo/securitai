@@ -45,7 +45,6 @@ fn diagnostics_succeeds_with_a_fresh_database() {
         .output()
         .unwrap();
 
-    std::fs::remove_dir_all(&temp_dir).unwrap();
     assert!(
         output.status.success(),
         "diagnostics failed: {}",
@@ -53,29 +52,65 @@ fn diagnostics_succeeds_with_a_fresh_database() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("NEXUS analysis: not loaded"), "{stdout}");
+    let rules = securitai_storage::Storage::open(&database)
+        .unwrap()
+        .list_rules()
+        .unwrap();
+    assert!(rules
+        .iter()
+        .all(|rule| rule.conditions.len() <= securitai_rules::model::MAX_CONDITIONS));
+    std::fs::remove_dir_all(&temp_dir).unwrap();
 }
 
 #[test]
-fn diagnostics_migrates_an_oversized_builtin_rule() {
+fn diagnostics_migrates_all_oversized_command_rule_variants() {
     let temp_dir =
         std::env::temp_dir().join(format!("securitai-cli-diagnostics-{}", std::process::id()));
     std::fs::create_dir_all(&temp_dir).unwrap();
     let database = temp_dir.join("securitai.db");
     let mut rules = securitai_rules::default_rules().unwrap();
-    let command_rule = rules
-        .iter_mut()
+    let expected_command_conditions;
+    {
+        let command_rule = rules
+            .iter_mut()
+            .find(|rule| rule.id == "sec.http.command-injection")
+            .unwrap();
+        let target_conditions = securitai_rules::model::MAX_CONDITIONS + 3;
+        let additional_conditions = target_conditions.saturating_sub(command_rule.conditions.len());
+        for index in 0..additional_conditions {
+            command_rule
+                .conditions
+                .push(securitai_rules::Condition::new(
+                    "features.query",
+                    securitai_rules::ConditionOp::Contains,
+                    serde_json::Value::String(format!("legacy-command-marker-{index}")),
+                ));
+        }
+        expected_command_conditions = command_rule.conditions.clone();
+        command_rule.integrity = None;
+    }
+    let mut obfuscated_rule = rules
+        .iter()
         .find(|rule| rule.id == "sec.http.command-injection")
-        .unwrap();
+        .unwrap()
+        .clone();
+    obfuscated_rule.id = "sec.http.command-injection-obfuscated".to_string();
+    obfuscated_rule.name = "Legacy obfuscated command injection".to_string();
+    obfuscated_rule.metadata.source = "legacy-import".to_string();
+    obfuscated_rule.conditions.clear();
     for index in 0..(securitai_rules::model::MAX_CONDITIONS + 3) {
-        command_rule
+        obfuscated_rule
             .conditions
             .push(securitai_rules::Condition::new(
                 "features.query",
                 securitai_rules::ConditionOp::Contains,
-                serde_json::Value::String(format!("legacy-command-marker-{index}")),
+                serde_json::Value::String(format!("legacy-obfuscated-marker-{index}")),
             ));
     }
-    command_rule.integrity = None;
+    let expected_obfuscated_conditions = obfuscated_rule.conditions.clone();
+    obfuscated_rule.integrity = None;
+    rules.push(obfuscated_rule);
+
     let storage = securitai_storage::Storage::open(&database).unwrap();
     for rule in &rules {
         storage.upsert_rule(rule).unwrap();
@@ -90,7 +125,6 @@ fn diagnostics_migrates_an_oversized_builtin_rule() {
         .output()
         .unwrap();
 
-    std::fs::remove_dir_all(&temp_dir).unwrap();
     assert!(
         output.status.success(),
         "diagnostics failed: {}",
@@ -98,6 +132,57 @@ fn diagnostics_migrates_an_oversized_builtin_rule() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("NEXUS analysis: not loaded"), "{stdout}");
+    let migrated = securitai_storage::Storage::open(&database)
+        .unwrap()
+        .list_rules()
+        .unwrap();
+    let command_rules: Vec<_> = migrated
+        .iter()
+        .filter(|rule| {
+            rule.id == "sec.http.command-injection"
+                || rule.id.starts_with("sec.http.command-injection.part-")
+                || rule.id == "sec.http.command-injection-obfuscated"
+                || rule
+                    .id
+                    .starts_with("sec.http.command-injection-obfuscated.part-")
+        })
+        .collect();
+    assert_eq!(command_rules.len(), 4);
+    assert!(command_rules
+        .iter()
+        .all(|rule| rule.conditions.len() <= securitai_rules::model::MAX_CONDITIONS));
+    assert_eq!(
+        command_rules
+            .iter()
+            .map(|rule| rule.conditions.len())
+            .sum::<usize>(),
+        2 * (securitai_rules::model::MAX_CONDITIONS + 3)
+    );
+    let command_conditions: Vec<_> = command_rules
+        .iter()
+        .filter(|rule| {
+            rule.id == "sec.http.command-injection"
+                || rule.id.starts_with("sec.http.command-injection.part-")
+        })
+        .flat_map(|rule| rule.conditions.iter().cloned())
+        .collect();
+    assert_eq!(command_conditions, expected_command_conditions);
+    let obfuscated_conditions: Vec<_> = command_rules
+        .iter()
+        .filter(|rule| {
+            rule.id == "sec.http.command-injection-obfuscated"
+                || rule
+                    .id
+                    .starts_with("sec.http.command-injection-obfuscated.part-")
+        })
+        .flat_map(|rule| rule.conditions.iter().cloned())
+        .collect();
+    assert_eq!(obfuscated_conditions, expected_obfuscated_conditions);
+    assert!(command_rules
+        .iter()
+        .filter(|rule| rule.id.starts_with("sec.http.command-injection-obfuscated"))
+        .all(|rule| rule.metadata.source == "legacy-import"));
+    std::fs::remove_dir_all(&temp_dir).unwrap();
 }
 
 #[test]
