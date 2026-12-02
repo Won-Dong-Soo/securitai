@@ -81,7 +81,14 @@ mod tests {
         let bundle = default_bundle_dir_from(None, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
             .expect("packaged NEXUS bundle should be discoverable");
 
+        assert!(bundle.join("manifest.json").is_file());
         assert!(bundle.join("nexus_bundle.json").is_file());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
+        let compatibility_manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(bundle.join("nexus_bundle.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest, compatibility_manifest);
         let runner = Runner::load(&bundle).expect("packaged NEXUS models should load");
         assert_eq!(runner.model_ids().len(), 8);
         assert!(runner.is_available("F_http_sequence"));

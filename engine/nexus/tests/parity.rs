@@ -200,8 +200,7 @@ fn a_tampered_model_is_refused() {
         return;
     };
     let mut manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("nexus_bundle.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     let temp = std::env::temp_dir().join(format!("nexus-tamper-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(temp.join("models")).unwrap();
@@ -218,7 +217,7 @@ fn a_tampered_model_is_refused() {
     manifest["models"][first_model.as_str()]["sha256"] =
         serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
     std::fs::write(
-        temp.join("nexus_bundle.json"),
+        temp.join("manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
     )
     .unwrap();

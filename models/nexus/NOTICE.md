@@ -1,7 +1,8 @@
 # NEXUS model provenance and notices
 
 This directory contains the eight ONNX inference exports listed in
-`nexus_bundle.json`. The model files total 2,411,470 bytes. Their SHA-256
+`manifest.json` (also mirrored as `nexus_bundle.json` for compatibility). The
+model files total 2,411,470 bytes. Their SHA-256
 digests are recorded in the manifest and checked before inference. No training
 datasets, `.pt` checkpoints, `.joblib` files, or intermediate feature arrays
 are included.

@@ -14,7 +14,7 @@
 
 ## 저장소에 포함된 NEXUS 모델
 
-`models/nexus/`에는 training bundle의 8개 NEXUS ONNX 모델을 포함합니다 (모델 파일 합계 2,411,470 bytes). 각 파일의 SHA-256은 `nexus_bundle.json`에 있고, 런타임에서 로드 전에 검증합니다. 원본 데이터, 4.4 GB joblib, `.pt` 체크포인트, 학습 중간 파일은 포함하지 않습니다. 출처와 라이선스 상태는 `models/nexus/NOTICE.md`를 확인하세요.
+`models/nexus/`에는 training bundle의 8개 NEXUS ONNX 모델과 전체 인벤토리 `manifest.json`을 포함합니다 (모델 파일 합계 2,411,470 bytes). 각 파일의 SHA-256은 manifest에 있고, 런타임에서 로드 전에 검증합니다. `nexus_bundle.json`은 기존 도구와 번들을 위한 동일한 호환 사본입니다. 이 NEXUS manifest는 별도인 legacy `models/export/manifest.json`과 다릅니다. 원본 데이터, 4.4 GB joblib, `.pt` 체크포인트, 학습 중간 파일은 포함하지 않습니다. 출처와 라이선스 상태는 `models/nexus/NOTICE.md`를 확인하세요.
 
 The bundle includes models for PE files, network flows, HDFS logs/graphs,
 OpTC provenance graphs, and HTTP request sequences. The HTTP proxy invokes

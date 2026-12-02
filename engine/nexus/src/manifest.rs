@@ -1,4 +1,4 @@
-//! The model bundle manifest (`nexus_bundle.json`) and its integrity checks.
+//! The model bundle manifest (`manifest.json`) and its integrity checks.
 //!
 //! The manifest is produced by the training project and is treated as
 //! read-only input: this crate never rewrites weights, re-trains, or invents
@@ -95,9 +95,25 @@ pub struct BundleFiles {
 impl BundleFiles {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
-        let manifest_path = root.join("nexus_bundle.json");
-        let text = std::fs::read_to_string(&manifest_path)
-            .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
+        let manifest_path = root.join("manifest.json");
+        let legacy_manifest_path = root.join("nexus_bundle.json");
+        let (manifest_path, text) = match std::fs::read_to_string(&manifest_path) {
+            Ok(text) => (manifest_path, text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let text =
+                    std::fs::read_to_string(&legacy_manifest_path).map_err(|legacy_error| {
+                        format!(
+                            "cannot read {} ({error}) or legacy {} ({legacy_error})",
+                            manifest_path.display(),
+                            legacy_manifest_path.display()
+                        )
+                    })?;
+                (legacy_manifest_path, text)
+            }
+            Err(error) => {
+                return Err(format!("cannot read {}: {error}", manifest_path.display()));
+            }
+        };
         let manifest: Manifest = serde_json::from_str(&text)
             .map_err(|error| format!("cannot parse {}: {error}", manifest_path.display()))?;
         if manifest.models.is_empty() {
@@ -174,13 +190,50 @@ mod tests {
         std::fs::create_dir_all(root.join("models")).unwrap();
         std::fs::write(root.join("models/model.onnx"), b"model bytes").unwrap();
         std::fs::write(
-            root.join("nexus_bundle.json"),
+            root.join("manifest.json"),
             r#"{"models":{"model":{"onnx":"model.onnx"}}}"#,
         )
         .unwrap();
 
         let error = BundleFiles::load(&root).unwrap_err();
         assert!(error.contains("sha256 is missing"), "{error}");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prefers_manifest_json_and_falls_back_to_legacy_nexus_bundle_json() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "nexus-manifest-names-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        let model_bytes = b"model bytes";
+        std::fs::write(root.join("models/model.onnx"), model_bytes).unwrap();
+        let sha256 = securitai_core::hash::sha256_hex(model_bytes);
+        let manifest_for = |id: &str| {
+            let mut models = serde_json::Map::new();
+            models.insert(
+                id.to_string(),
+                serde_json::json!({"onnx":"model.onnx","sha256":sha256}),
+            );
+            serde_json::to_string(&serde_json::json!({"models":models})).unwrap()
+        };
+        std::fs::write(root.join("manifest.json"), manifest_for("primary")).unwrap();
+        std::fs::write(root.join("nexus_bundle.json"), manifest_for("legacy")).unwrap();
+
+        let bundle = BundleFiles::load(&root).expect("manifest.json should be preferred");
+        assert!(bundle.models.contains_key("primary"));
+        assert!(!bundle.models.contains_key("legacy"));
+
+        std::fs::remove_file(root.join("manifest.json")).unwrap();
+        let bundle = BundleFiles::load(&root).expect("legacy manifest should remain supported");
+        assert!(bundle.models.contains_key("legacy"));
+        assert!(!bundle.models.contains_key("primary"));
 
         std::fs::remove_dir_all(root).unwrap();
     }
