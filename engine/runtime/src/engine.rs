@@ -205,6 +205,7 @@ impl SecurityEngine {
             )?;
         }
         migrate_legacy_sqli_rule(&storage)?;
+        migrate_oversized_command_rule(&storage)?;
 
         let rules = RuleSet::new(storage.list_rules()?)?;
         let rules_total = rules.len();
@@ -995,6 +996,65 @@ fn migrate_legacy_sqli_rule(storage: &Storage) -> Result<(), EngineError> {
     Ok(())
 }
 
+fn migrate_oversized_command_rule(storage: &Storage) -> Result<(), EngineError> {
+    const RULE_ID: &str = "sec.http.command-injection";
+    const BUILTIN_SOURCE: &str = "builtin:seruritai";
+
+    let rules = storage.list_rules()?;
+    let Some(mut rule) = rules
+        .iter()
+        .find(|rule| {
+            rule.id == RULE_ID
+                && rule.metadata.source == BUILTIN_SOURCE
+                && rule.conditions.len() > securitai_rules::model::MAX_CONDITIONS
+        })
+        .cloned()
+    else {
+        return Ok(());
+    };
+
+    if rule.match_mode != MatchMode::Any {
+        return Ok(());
+    }
+    rule.verify_integrity()?;
+
+    // Keep every signature while partitioning the original OR rule.
+    let chunks: Vec<Vec<Condition>> = rule
+        .conditions
+        .chunks(securitai_rules::model::MAX_CONDITIONS)
+        .map(<[Condition]>::to_vec)
+        .collect();
+    let version = rule.version.saturating_add(1);
+    for index in 1..chunks.len() {
+        let part_id = format!("{RULE_ID}.part-{}", index + 1);
+        if rules.iter().any(|existing| {
+            existing.id == part_id && existing.metadata.source != BUILTIN_SOURCE
+        }) {
+            return Err(securitai_rules::RuleError::invalid(
+                RULE_ID,
+                format!("cannot migrate oversized rule because '{part_id}' is already in use"),
+            )
+            .into());
+        }
+    }
+
+    for (index, conditions) in chunks.iter().enumerate().skip(1) {
+        let mut part = rule.clone();
+        part.id = format!("{RULE_ID}.part-{}", index + 1);
+        part.name = format!("{} (part {})", rule.name, index + 1);
+        part.version = version;
+        part.conditions = conditions.clone();
+        part.integrity = None;
+        storage.upsert_rule(&part)?;
+    }
+
+    rule.version = version;
+    rule.conditions = chunks[0].clone();
+    rule.integrity = None;
+    storage.upsert_rule(&rule)?;
+    Ok(())
+}
+
 fn is_sqli_body_rule(rule: &Rule) -> bool {
     rule.id == "sec.http.sqli.body-union-select"
         && rule.metadata.source == "builtin:seruritai"
@@ -1139,6 +1199,98 @@ mod tests {
             .outcome
             .matched_rule_ids
             .contains(&"sec.http.sqli.body-union-select".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn splits_oversized_builtin_command_rule_without_losing_signatures() {
+        let dir = workspace();
+        let config = EngineConfig::with_data_dir(&dir);
+        let engine = SecurityEngine::bootstrap(config.clone()).unwrap();
+        let mut oversized = engine
+            .storage()
+            .list_rules()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.id == "sec.http.command-injection")
+            .unwrap();
+        for index in 0..(securitai_rules::model::MAX_CONDITIONS + 3) {
+            oversized.conditions.push(Condition::new(
+                "features.query",
+                ConditionOp::Contains,
+                serde_json::Value::String(format!("legacy-command-marker-{index}")),
+            ));
+        }
+        let expected_conditions = oversized.conditions.clone();
+        oversized.integrity = None;
+        engine.storage().upsert_rule(&oversized).unwrap();
+        drop(engine);
+
+        let engine = SecurityEngine::bootstrap(config).unwrap();
+        let rules = engine.storage().list_rules().unwrap();
+        let command_rules: Vec<_> = rules
+            .iter()
+            .filter(|rule| {
+                rule.id == "sec.http.command-injection"
+                    || rule.id.starts_with("sec.http.command-injection.part-")
+            })
+            .collect();
+        assert_eq!(command_rules.len(), 2);
+        assert!(command_rules.iter().all(|rule| {
+            rule.conditions.len() <= securitai_rules::model::MAX_CONDITIONS
+        }));
+        let migrated_conditions: Vec<_> = command_rules
+            .iter()
+            .flat_map(|rule| rule.conditions.iter().cloned())
+            .collect();
+        assert_eq!(migrated_conditions, expected_conditions);
+
+        let decision = engine
+            .evaluate(&http_event("q=legacy-command-marker-34"))
+            .unwrap();
+        assert_eq!(decision.decision(), PolicyDecision::Block);
+        assert!(decision
+            .outcome
+            .matched_rule_ids
+            .contains(&"sec.http.command-injection.part-2".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn does_not_rewrite_oversized_custom_command_rule() {
+        let dir = workspace();
+        let config = EngineConfig::with_data_dir(&dir);
+        let engine = SecurityEngine::bootstrap(config.clone()).unwrap();
+        let mut custom = engine
+            .storage()
+            .list_rules()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.id == "sec.http.command-injection")
+            .unwrap();
+        custom.metadata.source = "operator".to_string();
+        for index in 0..(securitai_rules::model::MAX_CONDITIONS + 1) {
+            custom.conditions.push(Condition::new(
+                "features.query",
+                ConditionOp::Contains,
+                serde_json::Value::String(format!("custom-command-marker-{index}")),
+            ));
+        }
+        custom.integrity = None;
+        engine.storage().upsert_rule(&custom).unwrap();
+        drop(engine);
+
+        let error = SecurityEngine::bootstrap(config).unwrap_err();
+        assert!(error.to_string().contains("at most 32 conditions"));
+        let stored = Storage::open(&EngineConfig::with_data_dir(&dir).database_path)
+            .unwrap()
+            .list_rules()
+            .unwrap();
+        assert!(stored.iter().any(|rule| {
+            rule.id == "sec.http.command-injection"
+                && rule.metadata.source == "operator"
+                && rule.conditions.len() > securitai_rules::model::MAX_CONDITIONS
+        }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
