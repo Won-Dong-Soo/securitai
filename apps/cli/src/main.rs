@@ -1,4 +1,4 @@
-//! Seruritai Security CLI.
+//! Securitai Security CLI.
 //!
 //! Commands implemented in this phase are wired to the real engine. Commands for
 //! later phases exist so the surface is stable, but print an explicit
@@ -26,10 +26,10 @@ const EXIT_NOT_IMPLEMENTED: u8 = 3;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "seruritai",
+    name = "securitai",
     version,
-    about = "Seruritai Security — local, rule-based security engine",
-    long_about = "Seruritai Security runs a rule-based detection engine over endpoint, web, \
+    about = "Securitai Security — local, rule-based security engine",
+    long_about = "Securitai Security runs a rule-based detection engine over endpoint, web, \
 network and behaviour events. Phase 1 is observe-only: decisions are recorded and shown, \
 never enforced against the operating system."
 )]
@@ -414,6 +414,10 @@ enum DashboardCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    cli_entry().await
+}
+
+pub(crate) async fn cli_entry() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
@@ -941,7 +945,7 @@ async fn handle_agent(
             let engine = Arc::new(open_engine(db)?);
             let capabilities = platform_capabilities();
             if !json {
-                println!("seruritai agent — observe mode (no OS enforcement)");
+                println!("securitai agent — observe mode (no OS enforcement)");
                 println!("database    {}", engine.config().database_path.display());
                 println!(
                     "quarantine  {}",
@@ -1609,7 +1613,7 @@ async fn handle_proxy(
                 match dev_tier.as_deref() {
                     Some("premium") => {
                         eprintln!(
-                            "seruritai: development tier override (premium) — no licence was verified"
+                            "securitai: development tier override (premium) — no licence was verified"
                         );
                         Some(Arc::new(securitai_policy::StaticEntitlement::premium()))
                     }
@@ -2215,7 +2219,7 @@ fn handle_update(command: UpdateCommand, json: bool) -> Result<u8, Box<dyn std::
                     file_name: artifact
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "seruritai".to_string()),
+                        .unwrap_or_else(|| "securitai".to_string()),
                     size_bytes,
                 }],
             };
@@ -2341,7 +2345,7 @@ fn print_status(status: &StatusSnapshot, json: bool) -> Result<(), Box<dyn std::
         println!("{}", serde_json::to_string_pretty(status)?);
         return Ok(());
     }
-    println!("Seruritai Security {}", status.version);
+    println!("Securitai Security {}", status.version);
     println!(
         "{:<20}{} ({})",
         "mode", status.enforcement, status.enforcement_note
@@ -2361,6 +2365,11 @@ fn print_status(status: &StatusSnapshot, json: bool) -> Result<(), Box<dyn std::
     );
     println!("{:<20}{}", "analysis", status.analysis_sources.join("+"));
     println!("{:<20}{}", "ai provider", status.ai);
+    println!(
+        "{:<20}{}",
+        "NEXUS",
+        status.nexus.as_deref().unwrap_or("not loaded")
+    );
     println!(
         "{:<20}{} stored / {} processed this session",
         "events", status.storage.events, status.metrics.processed

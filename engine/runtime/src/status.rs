@@ -48,6 +48,8 @@ pub struct Diagnostics {
     pub schema_version: i64,
     pub queue: QueueStats,
     pub dead_letters: Vec<DeadLetterEntry>,
+    /// NEXUS bundle summary, when loaded for this process.
+    pub nexus: Option<String>,
     pub platform: PlatformInfo,
     pub redaction_keys: Vec<String>,
     pub unavailable_capabilities: Vec<String>,

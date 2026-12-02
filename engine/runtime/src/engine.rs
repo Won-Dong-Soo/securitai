@@ -849,12 +849,27 @@ impl SecurityEngine {
     }
 
     pub fn diagnostics(&self) -> Result<Diagnostics, EngineError> {
+        let nexus = self.nexus.as_ref().map(NexusState::summary);
+        let nexus_note = nexus.clone().unwrap_or_else(|| {
+            if !self.entitlement.allows_ai_analysis() {
+                "not loaded (requires an AI-enabled licence)".to_string()
+            } else if self.config.nexus_bundle.is_some() {
+                "not loaded (configured bundle failed verification; inspect the engine.nexus audit entry)"
+                    .to_string()
+            } else {
+                format!(
+                    "not loaded (no bundle found; set --nexus-bundle or {})",
+                    securitai_nexus::BUNDLE_ENV
+                )
+            }
+        });
         Ok(Diagnostics {
             integrity: self.storage.integrity_check()?,
             audit: self.storage.verify_audit_chain()?,
             schema_version: self.storage.schema_version()?,
             queue: self.events.queue_stats(),
             dead_letters: self.events.dead_letters(),
+            nexus,
             platform: PlatformInfo {
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
@@ -868,6 +883,7 @@ impl SecurityEngine {
                     "macOS execution blocking needs com.apple.developer.endpoint-security.client (Apple approval) plus a notarised system extension; that hook is absent.".to_string(),
                     "The DNS proxy and HTTP proxy protect only traffic routed through them; system-wide filtering needs a Network Extension.".to_string(),
                     format!("AI analysis: {}.", self.ai.summary()),
+                    format!("NEXUS analysis: {nexus_note}."),
                     format!("Licence: {}.", self.license_state.summary()),
                     format!("Behaviour context retains {} events.", self.context_events()),
                 ];
@@ -1346,6 +1362,13 @@ mod tests {
             .nexus_bundle
             .as_ref()
             .is_some_and(|path| path.ends_with("models/nexus")));
+        let expected_summary = state.summary();
+        let diagnostics = engine.diagnostics().unwrap();
+        assert_eq!(diagnostics.nexus.as_deref(), Some(expected_summary.as_str()));
+        assert!(diagnostics
+            .notes
+            .iter()
+            .any(|note| note == &format!("NEXUS analysis: {expected_summary}.")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1405,6 +1428,11 @@ mod tests {
         assert!(diagnostics.audit.valid);
         assert!(diagnostics.audit.entries >= 1);
         assert!(!diagnostics.unavailable_capabilities.is_empty());
+        assert!(diagnostics.nexus.is_none());
+        assert!(diagnostics
+            .notes
+            .iter()
+            .any(|note| note.contains("NEXUS analysis: not loaded")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
