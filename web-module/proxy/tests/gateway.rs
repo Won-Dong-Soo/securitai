@@ -197,6 +197,53 @@ async fn same_origin_private_login_reaches_upstream() {
 }
 
 #[tokio::test]
+async fn private_url_ssrf_in_query_and_body_is_still_blocked_with_ai_disabled() {
+    let workspace = TestWorkspace::new("gateway-private-ssrf");
+    let mut config = workspace.config();
+    config.no_ai = true;
+    let engine = Arc::new(SecurityEngine::bootstrap(config).unwrap());
+    assert!(!engine.ai_active(), "AI must be off for this regression");
+
+    let upstream = upstream(OK_RESPONSE.to_vec()).await;
+    let (addr, _proxy) = start(
+        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr),
+        engine.clone(),
+    )
+    .await;
+
+    let cases: [(&str, &str, &str); 3] = [
+        ("GET", "/fetch?url=http://192.168.45.85:8787/admin", ""),
+        ("POST", "/fetch", "url=http://10.0.0.5/internal"),
+        ("POST", "/fetch", r#"{"url":"http://172.16.0.10/internal"}"#),
+    ];
+    for (method, target, body) in cases {
+        let content_type = if body.starts_with('{') {
+            "application/json"
+        } else {
+            "application/x-www-form-urlencoded"
+        };
+        let request = if body.is_empty() {
+            format!("{method} {target} HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        } else {
+            format!(
+                "{method} {target} HTTP/1.1\r\nHost: example.test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let response = exchange(addr, request.as_bytes()).await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{method} {target} {body} was not blocked: {response}"
+        );
+    }
+    assert_eq!(
+        upstream.hits.load(Ordering::SeqCst),
+        0,
+        "a private-URL SSRF request reached the upstream"
+    );
+}
+
+#[tokio::test]
 async fn forwards_benign_traffic_and_records_both_directions() {
     let (_workspace, engine) = engine();
     let upstream = upstream(OK_RESPONSE.to_vec()).await;
