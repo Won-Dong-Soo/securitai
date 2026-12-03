@@ -369,6 +369,41 @@ async fn connect_tunnels_without_inspection_and_records_it() {
 }
 
 #[tokio::test]
+async fn large_responses_are_forwarded_in_full_after_prefix_inspection() {
+    let (_workspace, engine) = engine();
+    let body = vec![b'x'; 200_000];
+    let mut raw_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw_response.extend_from_slice(&body);
+    let upstream = upstream(raw_response).await;
+
+    let mut config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstream.addr);
+    config.max_inspect_body = 64;
+    config = config.observe();
+    let (addr, _proxy) = start(config, engine.clone()).await;
+    let response = exchange(addr, b"GET /main.js HTTP/1.1\r\nHost: example.test\r\n\r\n").await;
+
+    let (head, received) = response.split_once("\r\n\r\n").expect("complete response");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let declared = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .expect("Content-Length")
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(declared, body.len(), "the full upstream length is kept");
+    assert_eq!(
+        received.len(),
+        body.len(),
+        "the browser receives every byte"
+    );
+    assert!(received.bytes().all(|byte| byte == b'x'));
+}
+
+#[tokio::test]
 async fn rejects_oversized_and_malformed_requests() {
     let (_workspace, engine) = engine();
     let upstream = upstream(OK_RESPONSE.to_vec()).await;

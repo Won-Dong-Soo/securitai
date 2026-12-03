@@ -82,6 +82,8 @@ struct TcpStats {
     bytes_forwarded: AtomicU64,
     errors: AtomicU64,
     smb_frames: AtomicU64,
+    smb_requests: AtomicU64,
+    smb_responses: AtomicU64,
     smb_opaque: AtomicU64,
     smb_errors: AtomicU64,
 }
@@ -94,6 +96,8 @@ pub struct TcpStatsSnapshot {
     pub bytes_forwarded: u64,
     pub errors: u64,
     pub smb_frames: u64,
+    pub smb_requests: u64,
+    pub smb_responses: u64,
     pub smb_opaque: u64,
     pub smb_errors: u64,
 }
@@ -477,6 +481,11 @@ impl TcpProxy {
         let mut decision = PolicyDecision::Allow;
         for mut message in messages {
             self.stats.smb_frames.fetch_add(1, Ordering::Relaxed);
+            if message.is_response {
+                self.stats.smb_responses.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stats.smb_requests.fetch_add(1, Ordering::Relaxed);
+            }
             if message.opaque {
                 self.stats.smb_opaque.fetch_add(1, Ordering::Relaxed);
             }
@@ -689,6 +698,8 @@ fn snapshot(stats: &TcpStats) -> TcpStatsSnapshot {
         bytes_forwarded: stats.bytes_forwarded.load(Ordering::Relaxed),
         errors: stats.errors.load(Ordering::Relaxed),
         smb_frames: stats.smb_frames.load(Ordering::Relaxed),
+        smb_requests: stats.smb_requests.load(Ordering::Relaxed),
+        smb_responses: stats.smb_responses.load(Ordering::Relaxed),
         smb_opaque: stats.smb_opaque.load(Ordering::Relaxed),
         smb_errors: stats.smb_errors.load(Ordering::Relaxed),
     }

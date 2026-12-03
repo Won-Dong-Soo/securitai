@@ -501,7 +501,11 @@ fn build_inputs(feeds: &Feeds) -> Result<TVec<TValue>, NexusError> {
             dst,
             weight,
         } => {
-            let nodes = if *x_width > 0 { x.len() / *x_width } else { 1 };
+            let nodes = if *x_width > 0 {
+                x.len().checked_div(*x_width).unwrap_or(1)
+            } else {
+                1
+            };
             let x = Array::from_shape_vec((nodes, *x_width), x.clone())
                 .map_err(|_| fail("node feature shape mismatch"))?;
             let src = Array::from_shape_vec((src.len(),), src.clone())
@@ -523,7 +527,10 @@ fn build_inputs(feeds: &Feeds) -> Result<TVec<TValue>, NexusError> {
 
 fn flatten_probabilities(outputs: &TVec<TValue>) -> Result<Vec<f32>, String> {
     let mut values = Vec::new();
-    for (index, output) in outputs.iter().enumerate() {
+    let Some((index, output)) = outputs.iter().enumerate().next() else {
+        return Err("model produced no outputs".to_string());
+    };
+    {
         let view = output
             .to_array_view::<f32>()
             .map_err(|_| format!("output {index} is not f32"))?;
@@ -539,7 +546,6 @@ fn flatten_probabilities(outputs: &TVec<TValue>) -> Result<Vec<f32>, String> {
             view.iter().copied().collect()
         };
         values.extend(last_row);
-        return Ok(values);
+        Ok(values)
     }
-    Err("model produced no outputs".to_string())
 }

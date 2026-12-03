@@ -8,9 +8,11 @@ use securitai_tests::TestWorkspace;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Barrier;
+use tokio::task::JoinSet;
 
 const COMMAND_TREE_CONNECT: u16 = 0x0003;
 const COMMAND_CREATE: u16 = 0x0005;
@@ -410,6 +412,24 @@ async fn encrypted_smb3_frame_is_forwarded_and_counted_as_opaque() {
 }
 
 #[tokio::test]
+async fn smb_stats_separate_request_and_response_directions() {
+    let responder = responder().await;
+    let (handle, _workspace) = start(responder.addr, true).await;
+
+    let (mut client, mut buffered) = open_bench_client(handle.local_addr).await;
+    send_read(&mut client, &mut buffered, 77).await;
+
+    let stats = handle.stats();
+    assert_eq!(stats.smb_requests, 2, "tree connect + read request");
+    assert_eq!(stats.smb_responses, 2, "one response for each request");
+    assert_eq!(stats.smb_frames, 4);
+    assert_eq!(stats.blocked, 0);
+
+    let _ = client.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn without_the_smb_flag_the_same_flow_is_not_blocked() {
     let upstream = upstream().await;
     let (handle, _workspace) = start(upstream.addr, false).await;
@@ -429,6 +449,219 @@ async fn without_the_smb_flag_the_same_flow_is_not_blocked() {
     assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
     assert_eq!(handle.stats().blocked, 0);
     assert_eq!(handle.stats().smb_frames, 0);
+
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Loopback gateway benchmark
+// ---------------------------------------------------------------------------
+
+const COMMAND_READ: u16 = 0x0008;
+const BENCH_LATENCY_REQUESTS: usize = 20_000;
+const BENCH_CLIENTS: usize = 16;
+const BENCH_REQUESTS_PER_CLIENT: usize = 5_000;
+const BENCH_WARMUP_REQUESTS: usize = 500;
+
+fn read_request(message_id: u64, tree_id: u32) -> Vec<u8> {
+    let mut body = vec![0u8; 49];
+    body[0..2].copy_from_slice(&49u16.to_le_bytes());
+    body[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    body[16..32].copy_from_slice(&[42u8; 16]);
+    transport(&smb2(COMMAND_READ, 0, message_id, tree_id, &body))
+}
+
+/// Reads one Direct TCP framed SMB message, preserving any following bytes.
+async fn read_smb_frame(
+    socket: &mut TcpStream,
+    buffered: &mut Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    loop {
+        if buffered.len() >= 4 {
+            let length = u32::from_be_bytes([0, buffered[1], buffered[2], buffered[3]]) as usize;
+            if buffered.len() >= 4 + length {
+                return Ok(buffered.drain(..4 + length).collect());
+            }
+        }
+        let mut chunk = [0u8; 16 * 1024];
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "SMB peer closed",
+            ));
+        }
+        buffered.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn response_for(request: &[u8]) -> Vec<u8> {
+    let message = &request[4..];
+    let mut response = message[..64].to_vec();
+    response[8..12].fill(0); // NT_STATUS_SUCCESS
+    let flags = u32::from_le_bytes(response[16..20].try_into().unwrap());
+    response[16..20].copy_from_slice(&(flags | FLAG_RESPONSE).to_le_bytes());
+    response.extend_from_slice(&[0u8; 8]);
+    transport(&response)
+}
+
+struct Responder {
+    addr: SocketAddr,
+    requests: Arc<AtomicUsize>,
+}
+
+async fn responder() -> Responder {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut buffered = Vec::new();
+                loop {
+                    let frame = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        read_smb_frame(&mut socket, &mut buffered),
+                    )
+                    .await
+                    {
+                        Ok(Ok(frame)) => frame,
+                        Ok(Err(_)) | Err(_) => break,
+                    };
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if socket.write_all(&response_for(&frame)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    Responder { addr, requests }
+}
+
+async fn open_bench_client(addr: SocketAddr) -> (TcpStream, Vec<u8>) {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut buffered = Vec::new();
+    client
+        .write_all(&tree_connect("\\\\server\\public"))
+        .await
+        .unwrap();
+    read_smb_frame(&mut client, &mut buffered).await.unwrap();
+    (client, buffered)
+}
+
+async fn send_read(client: &mut TcpStream, buffered: &mut Vec<u8>, message_id: u64) {
+    client
+        .write_all(&read_request(message_id, 5))
+        .await
+        .unwrap();
+    read_smb_frame(client, buffered).await.unwrap();
+}
+
+fn percentile(sorted: &[u64], fraction: f64) -> f64 {
+    let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+    sorted[index] as f64 / 1_000.0
+}
+
+/// Drives synthetic SMB2 frames through the real gateway to a loopback responder.
+///
+/// This measures the whole gateway path: proxy framing, SMB parsing, risk/policy,
+/// AI inference and forwarding. It is not a disk or network SMB throughput test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "benchmark: cargo test --release -p securitai-proxy --test smb -- --ignored --nocapture smb_gateway_benchmark"]
+async fn smb_gateway_benchmark() {
+    let responder = responder().await;
+    let (handle, _workspace) = start(responder.addr, true).await;
+
+    // Single-flow request/response latency.
+    let (mut client, mut buffered) = open_bench_client(handle.local_addr).await;
+    for message_id in 0..BENCH_WARMUP_REQUESTS as u64 {
+        send_read(&mut client, &mut buffered, message_id).await;
+    }
+    let mut samples = Vec::with_capacity(BENCH_LATENCY_REQUESTS);
+    for message_id in 0..BENCH_LATENCY_REQUESTS as u64 {
+        let started = Instant::now();
+        send_read(&mut client, &mut buffered, message_id + 1_000_000).await;
+        samples.push(started.elapsed().as_nanos() as u64);
+    }
+    samples.sort_unstable();
+    let mean =
+        samples.iter().map(|sample| *sample as f64).sum::<f64>() / samples.len() as f64 / 1_000.0;
+    println!(
+        "SMB gateway latency  n={}  p50 {:.2}us  p95 {:.2}us  p99 {:.2}us  mean {:.2}us",
+        samples.len(),
+        percentile(&samples, 0.50),
+        percentile(&samples, 0.95),
+        percentile(&samples, 0.99),
+        mean
+    );
+    let _ = client.shutdown().await;
+
+    // Aggregate throughput: all clients start together after their warmup.
+    let barrier = Arc::new(Barrier::new(BENCH_CLIENTS + 1));
+    let listen = handle.local_addr;
+    let mut tasks = JoinSet::new();
+    for _ in 0..BENCH_CLIENTS {
+        let barrier = barrier.clone();
+        tasks.spawn(async move {
+            let (mut client, mut buffered) = open_bench_client(listen).await;
+            for message_id in 0..BENCH_WARMUP_REQUESTS as u64 {
+                send_read(&mut client, &mut buffered, message_id).await;
+            }
+            barrier.wait().await;
+            for message_id in 0..BENCH_REQUESTS_PER_CLIENT as u64 {
+                send_read(&mut client, &mut buffered, message_id + 2_000_000).await;
+            }
+            let _ = client.shutdown().await;
+        });
+    }
+    barrier.wait().await;
+    let started = Instant::now();
+    while let Some(result) = tasks.join_next().await {
+        result.expect("benchmark client panicked");
+    }
+    let elapsed = started.elapsed();
+    let total = BENCH_CLIENTS * BENCH_REQUESTS_PER_CLIENT;
+    println!(
+        "SMB gateway throughput  clients={}  requests={}  elapsed={:.3}s  {:.0} req/s",
+        BENCH_CLIENTS,
+        total,
+        elapsed.as_secs_f64(),
+        total as f64 / elapsed.as_secs_f64()
+    );
+
+    let stats = handle.stats();
+    println!(
+        "SMB gateway stats  frames={} ({} req / {} resp)  blocked={}  held={}  opaque={}  errors={}",
+        stats.smb_frames,
+        stats.smb_requests,
+        stats.smb_responses,
+        stats.blocked,
+        stats.held,
+        stats.smb_opaque,
+        stats.smb_errors
+    );
+    assert_eq!(stats.blocked, 0, "benign benchmark frames must not block");
+    assert_eq!(stats.smb_errors, 0, "benchmark frames must parse cleanly");
+    let upstream_requests = responder.requests.load(Ordering::Relaxed) as u64;
+    assert_eq!(
+        stats.smb_requests, upstream_requests,
+        "every client request must reach the local upstream exactly once"
+    );
+    assert_eq!(
+        stats.smb_responses, upstream_requests,
+        "the local upstream must return exactly one response per request"
+    );
+    assert_eq!(
+        stats.smb_frames,
+        stats.smb_requests + stats.smb_responses,
+        "the frame count must be the sum of request and response directions"
+    );
 
     handle.shutdown().await;
 }

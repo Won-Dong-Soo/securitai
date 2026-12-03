@@ -114,7 +114,10 @@ fn spec(path: &[String], command: &clap::Command) -> ActionSpec {
     });
     let about_ko = about_ko(&name).map(str::to_string);
     ActionSpec {
-        long_running: matches!(name.as_str(), "proxy run" | "agent run" | "net dns"),
+        long_running: matches!(
+            name.as_str(),
+            "proxy run" | "tcp run" | "agent run" | "net dns"
+        ),
         name,
         path: path.to_vec(),
         about: command
@@ -169,6 +172,7 @@ fn about_ko(name: &str) -> Option<&'static str> {
             "해시를 검증하고 실행 가능한 모든 모델을 한 번씩 실행해 지연을 보고합니다."
         }
         "proxy run" => "게이트웨이를 실행합니다: 포워드 프록시 또는 리버스 프록시.",
+        "tcp run" => "TCP 게이트웨이를 실행합니다: 포워드 또는 리버스.",
         "proxy ca" => "검사용 CA 인증서 경로를 표시합니다(자동 신뢰 설치 안 함).",
         "net dns" => "정책 검사를 포함한 로컬 DNS 포워더를 실행합니다.",
         "net connections" => "설립된 TCP 연결을 샘플링합니다.",
@@ -545,6 +549,7 @@ mod tests {
             "quarantine restore",
             "transactions show",
             "proxy run",
+            "tcp run",
             "agent service install",
             "net connections",
             "update apply",

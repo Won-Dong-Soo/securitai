@@ -1197,8 +1197,12 @@ SMB3 encrypted or compressed frames are opaque"
                 );
                 if smb {
                     println!(
-                        "smb frames {}  opaque {}  parse errors {}",
-                        stats.smb_frames, stats.smb_opaque, stats.smb_errors
+                        "smb frames {} ({} request / {} response)  opaque {}  parse errors {}",
+                        stats.smb_frames,
+                        stats.smb_requests,
+                        stats.smb_responses,
+                        stats.smb_opaque,
+                        stats.smb_errors
                     );
                 }
             }

@@ -577,6 +577,7 @@ impl Proxy {
         };
 
         let streaming = response.is_streaming();
+        let response_length = declared_content_length(&response.headers).ok().flatten();
         let mut rest_stream = Vec::new();
         let mut response_complete = false;
         if streaming {
@@ -588,7 +589,13 @@ impl Proxy {
                 .await;
             response.body = buffered;
             rest_stream = rest;
-            response_complete = rest_stream.is_empty();
+            // The inspected prefix alone does not prove EOF. With a declared
+            // length, compare against it; without one, an exactly-full prefix
+            // may still have unread bytes, so keep copying until close.
+            response_complete = match response_length {
+                Some(length) => response.body.len() + rest_stream.len() >= length,
+                None => response.body.len() < self.config.max_inspect_body,
+            };
             if !response_complete {
                 response.truncated = true;
             }
@@ -640,6 +647,9 @@ impl Proxy {
         }
 
         // ---- deliver
+        // `response.body` is only the inspected prefix when the upstream body
+        // is larger than `max_inspect_body`. Preserve the upstream framing so
+        // the browser receives the whole body, not a 1 MiB truncated slice.
         let mut out = format!(
             "HTTP/1.1 {} {}\r\n",
             response.status,
@@ -659,16 +669,13 @@ impl Proxy {
             }
             out.push_str(&format!("{name}: {value}\r\n"));
         }
-        if streaming {
-            // Keep the upstream framing (chunked or close) for the stream.
-            if let Some(encoding) = response.header("transfer-encoding") {
-                out.push_str(&format!("Transfer-Encoding: {encoding}\r\n"));
-            }
-            out.push_str("Connection: close\r\n\r\n");
-        } else {
-            out.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
-            out.push_str("Connection: close\r\n\r\n");
+        if let Some(encoding) = response.header("transfer-encoding") {
+            out.push_str(&format!("Transfer-Encoding: {encoding}\r\n"));
+        } else if let Some(length) = response_length {
+            out.push_str(&format!("Content-Length: {length}\r\n"));
         }
+        // Without Content-Length or chunked framing, close is the delimiter.
+        out.push_str("Connection: close\r\n\r\n");
         let _ = client.write_all(out.as_bytes()).await;
         let _ = client.write_all(&response.body).await;
         let mut sent = response.body.len();
@@ -925,6 +932,10 @@ impl Proxy {
         mut buffered: Vec<u8>,
         limit: usize,
     ) -> (Vec<u8>, Vec<u8>) {
+        if buffered.len() >= limit {
+            let rest = buffered.split_off(limit);
+            return (buffered, rest);
+        }
         let mut chunk = vec![0u8; 16 * 1024];
         while buffered.len() < limit {
             match upstream.read(&mut chunk).await {

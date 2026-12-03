@@ -235,9 +235,7 @@ fn semantic_attack(assessment: &RiskAssessment) -> bool {
         let threshold = detail
             .get("block_threshold")
             .and_then(|value| value.as_f64());
-        let probability = detail
-            .get("probability")
-            .and_then(|value| value.as_f64());
+        let probability = detail.get("probability").and_then(|value| value.as_f64());
         detail.get("prediction").and_then(|value| value.as_str()) == Some("attack")
             && threshold
                 .zip(probability)

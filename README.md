@@ -157,6 +157,128 @@ cargo run --release -p securitai-ai --example smb_bench
 
 이 수치는 SMB 게이트웨이의 전체 처리량이 아니라 모델 추론 오버헤드입니다. 실제 처리량은 디스크 지연, 프레임 크기, upstream 응답 시간에 좌우됩니다.
 
+#### SMB 게이트웨이 end-to-end 성능 (2026-12-03, macOS arm64)
+
+합성 SMB2 `READ` 요청을 실제 `tcp run --smb` 게이트웨이와 loopback SMB2 responder 사이에 통과시켜 측정했습니다. 프레임 파싱·세션 상태·위험도/정책·AI 추론·전달·응답까지 포함하며, 디스크 파일 읽기와 실제 이더넷은 포함하지 않습니다. Apple M4, rustc 1.98.1, release, 2회 측정입니다.
+
+| 실행 | 지연 p50 | p95 | p99 | 평균 | 동시 16클라이언트 처리량 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1,079 µs | 1,474 µs | 6,086 µs | 1,223 µs | 1,850 req/s |
+| 2 | 1,059 µs | 1,177 µs | 5,809 µs | 1,164 µs | 2,046 req/s |
+
+지연은 단일 연결에서 20,000회, 처리량은 16개 연결에서 각 5,000회(총 80,000회) 측정했습니다. 양쪽 실행 모두 `frames=217,034 (108,517 request / 108,517 response)`, `blocked=0`, `held=0`, `opaque=0`, `errors=0`으로 요청·응답 방향과 upstream 전달 수가 일치했습니다. 위 217,034에는 tree connect와 warmup이 포함되고, 처리량 계산에는 측정 구간 80,000건만 사용했습니다.
+
+```bash
+cargo test --release -p securitai-proxy --test smb -- \
+  --ignored --nocapture smb_gateway_benchmark
+```
+
+모델 단독 수치(약 2.4 µs/event)와 직접 비교하면 안 됩니다. 이 경로는 이벤트마다 DB 영속화와 정책 평가를 수행하므로, 실제 운영 용량은 저장 매체·동시 세션·프레임 크기·AI 활성화 여부에 따라 달라집니다. 이 벤치마크는 회귀 측정용이며 처리량 보장 수치가 아닙니다.
+
+### 실제 SMB 캡처 전 오탐 측정 — `--observe`
+
+실제 공유에서는 처음부터 enforce하지 말고 **hold만 기록하고 트래픽은 전달하는 observe 모드**로 시작합니다. `--observe`는 규칙/AI의 block을 hold로 바꾸므로 사용자 공유를 막지 않으면서 최종 정책 결정을 수집할 수 있습니다. 아래 절차는 “실제 캡처 검증”이 아니라 그 전에 오탐을 정량화하는 단계입니다.
+
+#### 1) 별도 observe DB와 관찰 창
+
+운영 DB와 분리한 DB로 실행합니다. 한 번의 관찰은 최소 1주, 가능하면 2주 이상이 좋고, 월말 결산·백업·백신 검사·소프트웨어 배포·대량 복사가 모두 포함된 기간이어야 합니다.
+
+```bash
+BIN="$HOME/.local/bin/securitai"
+OBS_DB="$HOME/.local/share/securitai/observe/securitai.db"
+mkdir -p "$(dirname "$OBS_DB")"
+
+"$BIN" --db "$OBS_DB" tcp run \
+  --listen 10.8.0.1:8787 \
+  --upstream 127.0.0.1:1445 \
+  --smb --observe
+```
+
+관찰 중에는 공격 테스트·레드팀·취약점 스캔을 같은 공유에서 하지 않습니다. 그런 창은 공격 라벨로 분리하고 오탐 계산에서 제외해야 합니다.
+
+#### 2) 방향과 SMB 커버리지를 먼저 확인
+
+```bash
+"$BIN" --db "$OBS_DB" --json events list --limit 1000 \
+  | jq '[.events[]
+      | select(.event_type == "network_connection")
+      | select((.features.protocol // "" | ascii_downcase) == "smb")]
+    | {
+        total: length,
+        requests: (map(select(.features.smb_direction == "request")) | length),
+        responses: (map(select(.features.smb_direction == "response")) | length),
+        opaque: (map(select(.features.smb_opaque == true)) | length)
+      }'
+```
+
+`requests`와 `responses`가 방향별로 집계되는지, `opaque`가 얼마인지 확인합니다. SMB3 암호화·압축 프레임은 AI가 판단하지 않으므로 오탐률 분모에서 제외합니다.
+
+#### 3) 일별로 JSON을 내보내고 집계
+
+관찰 기간의 SMB 요청만 골라 최종 hold와 AI 단독 hold를 나눕니다. `matched_rule_ids`가 비어 있고 `analysis_source`에 `ai-smb-structural`이 있으면 AI 단독 결정입니다. 규칙도 매칭된 hold는 AI 단독 오탐으로 세지 않고 별도로 기록합니다.
+
+```bash
+"$BIN" --db "$OBS_DB" --json events list --limit 300000 \
+  > "/tmp/smb-observe-$(date +%F).json"
+
+jq '
+  def detections_by_event:
+    (.detections | map({key: .event_id, value: .}) | from_entries);
+
+  detections_by_event as $det
+  | [ .events[]
+      | select(.event_type == "network_connection")
+      | select((.features.protocol // "" | ascii_downcase) == "smb")
+      | select(.features.smb_direction == "request")
+      | select(.features.smb_opaque != true)
+      | .event_id as $event_id
+      | $det[$event_id]
+      | select(. != null) ]
+  | {
+      inspectable_requests: length,
+      held: (map(select(.decision == "hold")) | length),
+      ai_scored: (map(select((.analysis_source | contains("ai-smb-structural")))) | length),
+      ai_only_held: (map(select((.analysis_source | contains("ai-smb-structural")) and (.decision == "hold") and ((.matched_rule_ids | length) == 0))) | length),
+      rule_held: (map(select((.decision == "hold") and ((.matched_rule_ids | length) > 0))) | length),
+      top_reasons: (map(select(.decision == "hold")) | group_by(.reason) | map({reason: .[0].reason, count: length}) | sort_by(-.count) | .[:10])
+    }
+' "/tmp/smb-observe-$(date +%F).json"
+```
+
+`events list`는 최신 N건만 반환하므로 `--limit`에 걸린 파일은 집계에서 제외하고, 일일 이벤트 수보다 큰 limit을 쓰거나 하루를 더 짧은 시간 창으로 나눠 내보냅니다. 잘린 표본을 분모에 넣으면 오탐률이 왜곡됩니다.
+
+일별 결과를 합산해 다음을 기록합니다.
+
+- `gateway hold rate = held / inspectable_requests`
+- `AI-only hold rate = ai_only_held / ai_scored`
+- `rule-involved hold = rule_held`
+- `opaque 제외율`: SMB 전체 요청 중 `smb_opaque` 비율
+- 클라이언트 OS·SMB dialect·share·업무 시간대별 분포
+
+분모가 작으면 비율만 보고하지 말고 표본 수와 95% 신뢰구간을 함께 기록합니다. 특히 0건은 “오탐 0%”가 아니라 “해당 표본에서 0건”으로 표현합니다.
+
+#### 4) hold를 수동 라벨링
+
+`held`와 `ai_only_held`의 `reason`·`evidence`·`risk_score`를 검토해 **정상 업무 / 실제 공격 / 판단 보류**로 라벨링합니다. 다음은 반드시 정상 hard negative로 따로 표시합니다.
+
+- `svcctl`, `winreg`, `samr`, `lsarpc` 정상 서비스 조회
+- 관리자가 의도한 PsExec/배포 도구의 `ADMIN$` 실행 파일 staging
+- 문서 편집기의 임시 파일 생성·rename·삭제
+- VSS/백업 스냅샷 열거
+- 백신/EDR의 반복 스캔, 로그온/로그오프 폭주
+
+실제 공격으로 확인된 hold는 오탐에서 제외하되, 탐지율 검증용으로 별도 보관합니다. 라벨 없는 hold를 “아마 정상”으로 간주해 오탐률을 낮추면 안 됩니다.
+
+#### 5) enforce 전 판정 기준
+
+팀이 합의한 상한(예: AI 단독 hold rate와 gateway hold rate)을 정하고, **정상 업무에서 발생한 AI 단독 hold가 0건**이 될 때까지 원인을 제거합니다. 상한을 넘으면 바로 enforce하지 말고 다음 중 하나를 합니다.
+
+- sequence feature/threshold를 조정하고 외부 학습 코퍼스로 재학습
+- 정상 서비스 조회·배포·백업 시나리오를 hard negative로 추가
+- hold reason/evidence를 운영자가 이해할 수 있게 보강
+
+그 후 **한 개의 canary share/VLAN**에서만 enforce로 전환해 1주일간 block을 관찰합니다. 예상 밖 block이 한 건이라도 나오면 observe로 되돌리고, 동일 절차를 다시 반복합니다. SMB3 암호화 공유는 이 게이트웨이가 내용을 검사하지 못하므로 “검증 완료”로 표시하지 않습니다.
+
 ```bash
 # SMB 파일 서버 앞단 (예: 445로 포워딩)
 cargo run -p securitai-cli -- tcp run --listen 127.0.0.1:9445 --upstream 127.0.0.1:445 --smb

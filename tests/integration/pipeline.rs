@@ -151,7 +151,10 @@ fn behaviour_and_dns_events_flow_through_the_same_pipeline() {
         .outcome
         .matched_rule_ids
         .contains(&"sec.net.suspicious-dns".to_string()));
-    assert_eq!(long_dns.assessment.analysis_source, "rules");
+    assert_eq!(
+        long_dns.assessment.analysis_source,
+        "rules+ai-http-semantic+ai-tcp-semantic+ai-smb-structural"
+    );
 }
 
 #[test]
@@ -283,13 +286,18 @@ fn status_reports_unimplemented_capabilities() {
 
     assert_eq!(status.enforcement, "observe");
     assert_eq!(status.tier, "free");
-    assert!(status.ai.starts_with("disabled"), "ai: {}", status.ai);
-    assert!(status.ai.contains("no model bundle"));
+    assert!(
+        status.ai.starts_with("active: ai-http-semantic"),
+        "ai: {}",
+        status.ai
+    );
+    assert!(status.ai.contains("ai-tcp-semantic"));
+    assert!(status.ai.contains("ai-smb-structural"));
     assert!(status
         .unavailable_capabilities
         .iter()
         .any(|item| item.contains("execution blocking")));
-    assert!(status
+    assert!(!status
         .unavailable_capabilities
         .iter()
         .any(|item| item.contains("AI")));
