@@ -4,7 +4,7 @@ use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
 use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
     DetectionRecord, DeviceInfo, IncidentRecord, LicenseCacheEntry, ModelRegistryEntry,
-    QuarantinedFileRecord, StorageStats, StoredDetection, StoredEvent,
+    QuarantinedFileRecord, RecentDecision, StorageStats, StoredDetection, StoredEvent,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -289,6 +289,131 @@ impl Storage {
             detections.push(row?.into_stored()?);
         }
         Ok(detections)
+    }
+
+    /// Event decisions by protocol. `uninspected` means the event has no
+    /// detection, or its analysis status is partial/failed.
+    pub fn decision_overview_by_protocol(&self) -> Result<serde_json::Value, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT
+                CASE
+                    WHEN e.event_type IN ('http_request', 'api_request', 'http_response') THEN 'HTTP'
+                    WHEN e.event_type = 'dns_query' THEN 'DNS'
+                    WHEN e.event_type = 'network_connection'
+                         AND lower(coalesce(json_extract(e.features_json, '$.protocol'), '')) = 'smb'
+                        THEN 'SMB'
+                    WHEN e.event_type = 'network_connection' THEN 'TCP'
+                    ELSE 'OTHER'
+                END AS protocol,
+                COALESCE(d.decision, 'none'),
+                COALESCE(d.analysis_status, 'missing'),
+                COALESCE(d.analysis_failure, 0),
+                COUNT(*)
+             FROM events e
+             LEFT JOIN detections d ON d.event_id = e.event_id
+             GROUP BY 1, 2, 3, 4",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        let mut counts: std::collections::BTreeMap<String, ProtocolCounts> =
+            std::collections::BTreeMap::new();
+        for name in ["HTTP", "TCP", "DNS", "SMB", "OTHER"] {
+            counts.insert(name.to_string(), ProtocolCounts::default());
+        }
+        for row in rows {
+            let (protocol, decision, analysis_status, failure, count) = row?;
+            let count = count as u64;
+            let entry = counts.entry(protocol).or_default();
+            entry.observed += count;
+            match decision.as_str() {
+                "allow" | "allow_and_log" => entry.allowed += count,
+                "hold" => entry.held += count,
+                "block" => entry.blocked += count,
+                _ => {}
+            }
+            if analysis_status != "complete" || failure != 0 {
+                entry.uninspected += count;
+            }
+        }
+
+        let mut out = serde_json::Map::new();
+        for (protocol, counts) in counts {
+            out.insert(
+                protocol,
+                serde_json::json!({
+                    "observed": counts.observed,
+                    "allowed": counts.allowed,
+                    "held": counts.held,
+                    "blocked": counts.blocked,
+                    "not_blocked": counts.observed.saturating_sub(counts.blocked),
+                    "uninspected": counts.uninspected,
+                }),
+            );
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
+    /// Most recent detections joined with their events, for `dashboard tail`.
+    pub fn recent_decisions(&self, limit: usize) -> Result<Vec<RecentDecision>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT d.detection_id, d.event_id, d.decided_at, d.decision, d.risk_score,
+                    d.analysis_status, d.analysis_source, d.reason, e.raw_json
+             FROM detections d JOIN events e ON e.event_id = d.event_id
+             ORDER BY d.decided_at DESC, d.rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                detection_id,
+                event_id,
+                decided_at,
+                decision,
+                risk_score,
+                analysis_status,
+                analysis_source,
+                reason,
+                raw_json,
+            ) = row?;
+            let event: SecurityEvent = serde_json::from_str(&raw_json)?;
+            out.push(RecentDecision {
+                detection_id,
+                event_id,
+                decided_at,
+                decision: parse_decision(&decision)?,
+                risk_score: risk_score as f32,
+                analysis_status: parse_status(&analysis_status)?,
+                analysis_source,
+                reason,
+                event_type: event.event_type.as_str().to_string(),
+                protocol: protocol_label(&event).to_string(),
+                summary: event.summary(),
+            });
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------ rules
@@ -1129,6 +1254,35 @@ impl Storage {
     }
 }
 
+#[derive(Default)]
+struct ProtocolCounts {
+    observed: u64,
+    allowed: u64,
+    held: u64,
+    blocked: u64,
+    uninspected: u64,
+}
+
+fn protocol_label(event: &SecurityEvent) -> &'static str {
+    match event.event_type {
+        securitai_core::EventType::HttpRequest
+        | securitai_core::EventType::ApiRequest
+        | securitai_core::EventType::HttpResponse => "HTTP",
+        securitai_core::EventType::DnsQuery => "DNS",
+        securitai_core::EventType::NetworkConnection => {
+            if event
+                .feature_str("protocol")
+                .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+            {
+                "SMB"
+            } else {
+                "TCP"
+            }
+        }
+        _ => "OTHER",
+    }
+}
+
 struct RawDetection {
     detection_id: String,
     event_id: String,
@@ -1292,6 +1446,70 @@ mod tests {
         assert_eq!(detections[0].analysis_status, AnalysisStatus::Complete);
         assert_eq!(detections[0].evidence.len(), 1);
         assert!((detections[0].risk_score - 42.0).abs() < 0.001);
+    }
+
+    fn http_event() -> SecurityEvent {
+        SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
+            .with_feature("method", "GET")
+            .with_feature("url", "https://example.test/")
+    }
+
+    fn network_event(protocol: &str) -> SecurityEvent {
+        SecurityEvent::new(EventSource::Network, EventType::NetworkConnection)
+            .with_feature("remote_address", "203.0.113.10")
+            .with_feature("remote_port", 445)
+            .with_feature("protocol", protocol)
+    }
+
+    fn dns_event() -> SecurityEvent {
+        SecurityEvent::new(EventSource::Network, EventType::DnsQuery)
+            .with_feature("query", "example.test")
+    }
+
+    #[test]
+    fn protocol_overview_separates_http_tcp_dns_and_smb() {
+        let storage = Storage::open_in_memory().unwrap();
+        let http = http_event();
+        let mut http_detection = detection(http.event_id);
+        http_detection.decision = PolicyDecision::Block;
+
+        let tcp = network_event("tcp");
+        let tcp_detection = detection(tcp.event_id);
+
+        let dns = dns_event();
+        let mut dns_detection = detection(dns.event_id);
+        dns_detection.decision = PolicyDecision::Hold;
+        dns_detection.assessment.status = AnalysisStatus::Partial;
+
+        let smb = network_event("smb");
+        let smb_detection = detection(smb.event_id);
+
+        for (event, detection) in [
+            (&http, &http_detection),
+            (&tcp, &tcp_detection),
+            (&dns, &dns_detection),
+            (&smb, &smb_detection),
+        ] {
+            storage.record_evaluation(event, detection).unwrap();
+        }
+
+        let overview = storage.decision_overview_by_protocol().unwrap();
+        assert_eq!(overview["HTTP"]["observed"], 1);
+        assert_eq!(overview["HTTP"]["blocked"], 1);
+        assert_eq!(overview["HTTP"]["not_blocked"], 0);
+        assert_eq!(overview["TCP"]["observed"], 1);
+        assert_eq!(overview["TCP"]["allowed"], 1);
+        assert_eq!(overview["DNS"]["held"], 1);
+        assert_eq!(overview["DNS"]["uninspected"], 1);
+        assert_eq!(overview["SMB"]["observed"], 1);
+        assert_eq!(overview["OTHER"]["observed"], 0);
+
+        let recent = storage.recent_decisions(10).unwrap();
+        assert_eq!(recent.len(), 4);
+        assert!(recent
+            .iter()
+            .any(|row| row.protocol == "SMB" && row.event_type == "network_connection"));
+        assert!(recent.iter().any(|row| row.protocol == "HTTP"));
     }
 
     #[test]

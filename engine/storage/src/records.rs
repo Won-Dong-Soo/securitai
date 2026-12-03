@@ -43,6 +43,22 @@ pub struct StoredDetection {
     pub analysis_failure: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecentDecision {
+    pub detection_id: String,
+    pub event_id: String,
+    pub decided_at: i64,
+    pub decision: PolicyDecision,
+    pub risk_score: f32,
+    pub analysis_status: AnalysisStatus,
+    pub analysis_source: String,
+    pub reason: String,
+    pub event_type: String,
+    /// HTTP, TCP, DNS, SMB or OTHER.
+    pub protocol: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IncidentRecord {
     pub incident_id: String,

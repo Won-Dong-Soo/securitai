@@ -20,7 +20,7 @@ use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
 use securitai_rules::{load_rules, Rule};
 use securitai_runtime::{SecurityEngine, StatusSnapshot};
 use securitai_storage::{
-    LicenseCacheEntry, QuarantinedFileRecord, TransactionFilter, TransactionRecord,
+    LicenseCacheEntry, QuarantinedFileRecord, RecentDecision, TransactionFilter, TransactionRecord,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -1925,11 +1925,58 @@ async fn handle_dashboard(
             }
             Ok(EXIT_OK)
         }
+        DashboardCommand::Tail {
+            limit,
+            interval_ms,
+            duration,
+        } => {
+            let engine = open_engine(db)?;
+            let storage = engine.storage();
+            let limit = limit.clamp(1, 200);
+            let interval = Duration::from_millis(interval_ms.max(200));
+            let started = tokio::time::Instant::now();
+            if !json {
+                println!(
+                    "SECURITAI TAIL — polling every {}ms; new decisions are appended",
+                    interval.as_millis()
+                );
+                println!("Ctrl-C to stop");
+                println!(
+                    "{:<19}  {:<6}  {:<12}  {:>5}  {:<8}  {}",
+                    "DECIDED", "PROTO", "DECISION", "RISK", "ANALYSIS", "SUMMARY"
+                );
+            }
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                let rows = storage.recent_decisions(limit)?;
+                for row in rows.iter().rev() {
+                    if !seen.insert(row.detection_id.clone()) {
+                        continue;
+                    }
+                    if json {
+                        println!("{}", serde_json::to_string(row)?);
+                    } else {
+                        print_tail_row(row);
+                    }
+                }
+                if duration > 0 && started.elapsed() >= Duration::from_secs(duration) {
+                    break;
+                }
+                tokio::time::sleep(interval).await;
+            }
+            Ok(EXIT_OK)
+        }
         DashboardCommand::Snapshot { limit } => {
             let engine = open_engine(db)?;
             let status = engine.status()?;
             let storage = engine.storage();
             let overview = storage.transaction_overview()?;
+            let protocol_overview = storage.decision_overview_by_protocol()?;
+            let event_observed = protocol_total(&protocol_overview, "observed");
+            let event_allowed = protocol_total(&protocol_overview, "allowed");
+            let event_held = protocol_total(&protocol_overview, "held");
+            let event_blocked = protocol_total(&protocol_overview, "blocked");
+            let event_uninspected = protocol_total(&protocol_overview, "uninspected");
             let rows =
                 storage.list_transactions(limit.clamp(1, 200), &TransactionFilter::default())?;
 
@@ -1944,9 +1991,25 @@ async fn handle_dashboard(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": status,
-                        "traffic": overview,
-                        "not_blocked": not_blocked,
-                        "not_blocked_note": "includes held and uninspected flows; it is not proof of allow",
+                        "events": {
+                            "observed": event_observed,
+                            "allowed": event_allowed,
+                            "held": event_held,
+                            "blocked": event_blocked,
+                            "uninspected": event_uninspected,
+                        },
+                        "events_note": "stored event decisions; status.evaluated is this process session only",
+                        "http_flows": {
+                            "observed": total,
+                            "blocked": blocked,
+                            "held": held,
+                            "uninspected": uninspected,
+                            "not_blocked": not_blocked,
+                            "stored_bodies": overview["stored_bodies"].as_u64().unwrap_or(0),
+                        },
+                        "http_flows_note": "HTTP transactions only; TCP, DNS and SMB event decisions are in protocols",
+                        "protocols": protocol_overview,
+                        "protocols_note": "observed counts stored events; uninspected means no detection or analysis partial/failed",
                         "recent": rows,
                     }))?
                 );
@@ -1976,12 +2039,17 @@ async fn handle_dashboard(
                 println!("{:<12}{}", "tier", status.tier);
                 println!("{:<12}{}", "analysis", status.analysis_sources.join("+"));
                 println!(
-                    "{:<12}evaluated {}  blocked {}  held {}  allowed {}",
-                    "events", status.evaluated, status.blocked, status.held, status.allowed
+                    "{:<12}observed {}  blocked {}  held {}  allowed {}  uninspected {}",
+                    "events",
+                    event_observed,
+                    event_blocked,
+                    event_held,
+                    event_allowed,
+                    event_uninspected
                 );
                 println!(
                     "{:<12}total {}  blocked {}  held {}  not blocked {}",
-                    "flows", total, blocked, held, not_blocked
+                    "HTTP flows", total, blocked, held, not_blocked
                 );
                 println!(
                     "{:<12}uninspected (tunneled) {}  stored bodies {}",
@@ -1990,7 +2058,41 @@ async fn handle_dashboard(
                     overview["stored_bodies"].as_u64().unwrap_or(0)
                 );
                 println!(
+                    "{:<12}HTTP transactions only; TCP/DNS/SMB are not included",
+                    ""
+                );
+                println!(
                     "{:<12}not-blocked includes held and uninspected; it does not mean allowed",
+                    ""
+                );
+                println!();
+                println!("protocols   observed/blocked/held/uninspected event decisions");
+                println!(
+                    "{:<8}  {:>9}  {:>8}  {:>5}  {:>6}  {:>11}  {:>13}",
+                    "PROTOCOL",
+                    "OBSERVED",
+                    "ALLOWED",
+                    "HOLD",
+                    "BLOCK",
+                    "NOT BLOCKED",
+                    "UNINSPECTED"
+                );
+                for protocol in ["HTTP", "TCP", "DNS", "SMB", "OTHER"] {
+                    let observed = protocol_count(&protocol_overview, protocol, "observed");
+                    let blocked = protocol_count(&protocol_overview, protocol, "blocked");
+                    println!(
+                        "{:<8}  {:>9}  {:>8}  {:>5}  {:>6}  {:>11}  {:>13}",
+                        protocol,
+                        observed,
+                        protocol_count(&protocol_overview, protocol, "allowed"),
+                        protocol_count(&protocol_overview, protocol, "held"),
+                        blocked,
+                        observed.saturating_sub(blocked),
+                        protocol_count(&protocol_overview, protocol, "uninspected")
+                    );
+                }
+                println!(
+                    "{:<8} uninspected = no detection or analysis partial/failed; OTHER = endpoint/behaviour",
                     ""
                 );
                 println!();
@@ -2082,6 +2184,36 @@ fn traffic_state(row: &TransactionRecord) -> TrafficState {
         TrafficState::Open
     } else {
         TrafficState::Allowed
+    }
+}
+
+fn protocol_count(overview: &serde_json::Value, protocol: &str, field: &str) -> u64 {
+    overview
+        .get(protocol)
+        .and_then(|value| value.get(field))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn protocol_total(overview: &serde_json::Value, field: &str) -> u64 {
+    ["HTTP", "TCP", "DNS", "SMB", "OTHER"]
+        .iter()
+        .map(|protocol| protocol_count(overview, protocol, field))
+        .sum()
+}
+
+fn print_tail_row(row: &RecentDecision) {
+    println!(
+        "{:<19}  {:<6}  {:<12}  {:>5.1}  {:<8}  {}",
+        chrono_like(row.decided_at),
+        row.protocol,
+        row.decision.as_str(),
+        row.risk_score,
+        row.analysis_status.as_str(),
+        row.summary
+    );
+    if !row.reason.is_empty() {
+        println!("    {}", row.reason);
     }
 }
 

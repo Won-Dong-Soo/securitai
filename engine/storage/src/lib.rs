@@ -21,7 +21,7 @@ pub use audit::{AuditChainStatus, AuditEntry, AuditPin};
 pub use export::ExportSummary;
 pub use records::{
     DetectionRecord, DeviceInfo, HttpMessageRecord, IncidentRecord, LicenseCacheEntry,
-    ModelInferenceRecord, ModelRegistryEntry, QuarantinedFileRecord, StorageStats, StoredDetection,
-    StoredEvent, TransactionFilter, TransactionRecord, TransactionSummary,
+    ModelInferenceRecord, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, StorageStats,
+    StoredDetection, StoredEvent, TransactionFilter, TransactionRecord, TransactionSummary,
 };
 pub use storage::{Storage, StorageError, SUPPORTED_SCHEMA_VERSION};

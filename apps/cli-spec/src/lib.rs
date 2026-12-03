@@ -437,4 +437,16 @@ pub enum DashboardCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Follow new event decisions until Ctrl-C (polling, not streaming).
+    Tail {
+        /// Number of recent decisions to read on each poll.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Poll interval in milliseconds (minimum 200).
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// Stop after this many seconds; 0 runs until Ctrl-C.
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+    },
 }
