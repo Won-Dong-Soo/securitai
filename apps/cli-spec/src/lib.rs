@@ -448,5 +448,17 @@ pub enum DashboardCommand {
         /// Stop after this many seconds; 0 runs until Ctrl-C.
         #[arg(long, default_value_t = 0)]
         duration: u64,
+        /// Only show these protocols (HTTP,TCP,DNS,SMB,OTHER).
+        #[arg(long = "protocol", value_delimiter = ',', value_name = "PROTOCOL")]
+        protocols: Vec<String>,
+        /// Only show these decisions (allow,allow_and_log,hold,block); allow includes allow_and_log.
+        #[arg(long = "decision", value_delimiter = ',', value_name = "DECISION")]
+        decisions: Vec<String>,
+        /// Start strictly after this DECIDED_AT:ROWID cursor.
+        #[arg(long, value_name = "DECIDED_AT:ROWID")]
+        after: Option<String>,
+        /// Read and atomically update this cursor checkpoint file.
+        #[arg(long, value_name = "PATH")]
+        checkpoint: Option<PathBuf>,
     },
 }

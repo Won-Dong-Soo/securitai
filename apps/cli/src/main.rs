@@ -20,7 +20,8 @@ use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
 use securitai_rules::{load_rules, Rule};
 use securitai_runtime::{SecurityEngine, StatusSnapshot};
 use securitai_storage::{
-    LicenseCacheEntry, QuarantinedFileRecord, RecentDecision, TransactionFilter, TransactionRecord,
+    DecisionCursor, DecisionFilter, LicenseCacheEntry, QuarantinedFileRecord, RecentDecision,
+    TransactionFilter, TransactionRecord,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -406,6 +407,81 @@ fn handle_rules(
 
 fn boxed_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(message.into()))
+}
+
+fn normalize_protocols(values: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for value in values {
+        let protocol = value.trim().to_ascii_uppercase();
+        if !["HTTP", "TCP", "DNS", "SMB", "OTHER"].contains(&protocol.as_str()) {
+            return Err(boxed_error(format!(
+                "unknown protocol '{value}'; use HTTP, TCP, DNS, SMB or OTHER"
+            )));
+        }
+        if !out.contains(&protocol) {
+            out.push(protocol);
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_decisions(values: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for value in values {
+        let decision = value.trim().to_ascii_lowercase();
+        let mapped = match decision.as_str() {
+            "allow" => vec!["allow", "allow_and_log"],
+            "allow_and_log" => vec!["allow_and_log"],
+            "hold" => vec!["hold"],
+            "block" => vec!["block"],
+            _ => {
+                return Err(boxed_error(format!(
+                    "unknown decision '{value}'; use allow, allow_and_log, hold or block"
+                )))
+            }
+        };
+        for decision in mapped {
+            if !out.iter().any(|existing| existing == decision) {
+                out.push(decision.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_checkpoint(path: &Path) -> Result<Option<DecisionCursor>, Box<dyn std::error::Error>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(boxed_error(format!(
+            "checkpoint {} is empty; remove it to start from the latest decisions",
+            path.display()
+        )));
+    }
+    let cursor = raw
+        .parse::<DecisionCursor>()
+        .map_err(|error| boxed_error(format!("invalid checkpoint {}: {error}", path.display())))?;
+    Ok(Some(cursor))
+}
+
+fn write_checkpoint(path: &Path, cursor: DecisionCursor) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temp, format!("{cursor}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&temp, path)?;
+    Ok(())
 }
 
 fn handle_quarantine(
@@ -1929,12 +2005,37 @@ async fn handle_dashboard(
             limit,
             interval_ms,
             duration,
+            protocols,
+            decisions,
+            after,
+            checkpoint,
         } => {
             let engine = open_engine(db)?;
             let storage = engine.storage();
             let limit = limit.clamp(1, 200);
             let interval = Duration::from_millis(interval_ms.max(200));
             let started = tokio::time::Instant::now();
+            let filter = DecisionFilter {
+                protocols: normalize_protocols(&protocols)?,
+                decisions: normalize_decisions(&decisions)?,
+            };
+            let checkpoint_cursor = match checkpoint.as_deref() {
+                Some(path) => read_checkpoint(path)?,
+                None => None,
+            };
+            let explicit_after = match after.as_deref() {
+                Some(raw) => Some(
+                    raw.parse::<DecisionCursor>()
+                        .map_err(|error| boxed_error(error.to_string()))?,
+                ),
+                None => None,
+            };
+            if checkpoint_cursor.is_some() && explicit_after.is_some() {
+                return Err(boxed_error(
+                    "use --after or an existing --checkpoint, not both",
+                ));
+            }
+            let mut cursor = checkpoint_cursor.or(explicit_after);
             if !json {
                 println!(
                     "SECURITAI TAIL — polling every {}ms; new decisions are appended",
@@ -1942,22 +2043,58 @@ async fn handle_dashboard(
                 );
                 println!("Ctrl-C to stop");
                 println!(
-                    "{:<19}  {:<6}  {:<12}  {:>5}  {:<8}  {}",
-                    "DECIDED", "PROTO", "DECISION", "RISK", "ANALYSIS", "SUMMARY"
+                    "filter protocol={} decision={}",
+                    if filter.protocols.is_empty() {
+                        "all".to_string()
+                    } else {
+                        filter.protocols.join(",")
+                    },
+                    if filter.decisions.is_empty() {
+                        "all".to_string()
+                    } else {
+                        filter.decisions.join(",")
+                    }
+                );
+                if let Some(path) = checkpoint.as_deref() {
+                    println!(
+                        "checkpoint {}{}",
+                        path.display(),
+                        cursor
+                            .map(|cursor| format!(" (resume at {cursor})"))
+                            .unwrap_or_default()
+                    );
+                }
+                println!(
+                    "{:<19}  {:<6}  {:<12}  {:>5}  {:<8}  SUMMARY",
+                    "DECIDED", "PROTO", "DECISION", "RISK", "ANALYSIS"
                 );
             }
             let mut seen = std::collections::HashSet::new();
             loop {
-                let rows = storage.recent_decisions(limit)?;
-                for row in rows.iter().rev() {
-                    if !seen.insert(row.detection_id.clone()) {
-                        continue;
+                let rows = match cursor {
+                    Some(cursor) => storage.decisions_after(cursor, limit, &filter)?,
+                    None => {
+                        let mut rows = storage.latest_decisions(limit, &filter)?;
+                        rows.reverse();
+                        rows
                     }
-                    if json {
-                        println!("{}", serde_json::to_string(row)?);
-                    } else {
-                        print_tail_row(row);
+                };
+                let mut batch_cursor = cursor;
+                for row in rows {
+                    if let Ok(next) = row.cursor.parse::<DecisionCursor>() {
+                        batch_cursor = Some(next);
                     }
+                    if seen.insert(row.detection_id.clone()) {
+                        if json {
+                            println!("{}", serde_json::to_string(&row)?);
+                        } else {
+                            print_tail_row(&row);
+                        }
+                    }
+                }
+                cursor = batch_cursor;
+                if let (Some(path), Some(cursor)) = (checkpoint.as_deref(), cursor) {
+                    write_checkpoint(path, cursor)?;
                 }
                 if duration > 0 && started.elapsed() >= Duration::from_secs(duration) {
                     break;
@@ -2214,6 +2351,55 @@ fn print_tail_row(row: &RecentDecision) {
     );
     if !row.reason.is_empty() {
         println!("    {}", row.reason);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn protocols_are_upper_cased_and_deduplicated() {
+        let protocols =
+            normalize_protocols(&["http".to_string(), "SMB".to_string(), "HTTP".to_string()])
+                .unwrap();
+        assert_eq!(protocols, vec!["HTTP", "SMB"]);
+    }
+
+    #[test]
+    fn allow_expands_to_allow_and_log() {
+        let decisions = normalize_decisions(&[
+            "allow".to_string(),
+            "allow_and_log".to_string(),
+            "BLOCK".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(decisions, vec!["allow", "allow_and_log", "block"]);
+    }
+
+    #[test]
+    fn unknown_filters_are_rejected() {
+        assert!(normalize_protocols(&["icmp".to_string()]).is_err());
+        assert!(normalize_decisions(&["drop".to_string()]).is_err());
+    }
+
+    #[test]
+    fn checkpoint_round_trips_cursor() {
+        let path = std::env::temp_dir().join(format!(
+            "securitai-tail-{}-{}.cursor",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cursor = DecisionCursor {
+            decided_at: 233,
+            rowid: 7,
+        };
+        write_checkpoint(&path, cursor).unwrap();
+        assert_eq!(read_checkpoint(&path).unwrap(), Some(cursor));
+        std::fs::remove_file(path).ok();
     }
 }
 

@@ -43,6 +43,44 @@ pub struct StoredDetection {
     pub analysis_failure: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionCursor {
+    pub decided_at: i64,
+    pub rowid: i64,
+}
+
+impl std::fmt::Display for DecisionCursor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{}", self.decided_at, self.rowid)
+    }
+}
+
+impl std::str::FromStr for DecisionCursor {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (decided_at, rowid) = value
+            .split_once(':')
+            .ok_or_else(|| format!("cursor '{value}' must be DECIDED_AT:ROWID"))?;
+        Ok(Self {
+            decided_at: decided_at
+                .parse()
+                .map_err(|_| format!("invalid cursor timestamp '{decided_at}'"))?,
+            rowid: rowid
+                .parse()
+                .map_err(|_| format!("invalid cursor rowid '{rowid}'"))?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionFilter {
+    /// HTTP, TCP, DNS, SMB or OTHER; empty means every protocol.
+    pub protocols: Vec<String>,
+    /// allow, allow_and_log, hold or block; empty means every decision.
+    pub decisions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecentDecision {
     pub detection_id: String,
@@ -57,6 +95,8 @@ pub struct RecentDecision {
     /// HTTP, TCP, DNS, SMB or OTHER.
     pub protocol: String,
     pub summary: String,
+    /// Opaque `DECIDED_AT:ROWID` cursor for checkpoint/resume.
+    pub cursor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

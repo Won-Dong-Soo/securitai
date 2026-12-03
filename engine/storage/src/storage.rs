@@ -3,8 +3,9 @@
 use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
 use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
-    DetectionRecord, DeviceInfo, IncidentRecord, LicenseCacheEntry, ModelRegistryEntry,
-    QuarantinedFileRecord, RecentDecision, StorageStats, StoredDetection, StoredEvent,
+    DecisionCursor, DecisionFilter, DetectionRecord, DeviceInfo, IncidentRecord, LicenseCacheEntry,
+    ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, StorageStats, StoredDetection,
+    StoredEvent,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -362,56 +363,88 @@ impl Storage {
         Ok(serde_json::Value::Object(out))
     }
 
-    /// Most recent detections joined with their events, for `dashboard tail`.
+    /// Most recent detections joined with their events, for the legacy tail.
     pub fn recent_decisions(&self, limit: usize) -> Result<Vec<RecentDecision>, StorageError> {
+        self.latest_decisions(limit, &DecisionFilter::default())
+    }
+
+    /// Latest matching detections, newest first, for the initial tail backlog.
+    pub fn latest_decisions(
+        &self,
+        limit: usize,
+        filter: &DecisionFilter,
+    ) -> Result<Vec<RecentDecision>, StorageError> {
         let conn = self.lock();
+        let protocols = serde_json::to_string(&filter.protocols)?;
+        let decisions = serde_json::to_string(&filter.decisions)?;
         let mut stmt = conn.prepare(
             "SELECT d.detection_id, d.event_id, d.decided_at, d.decision, d.risk_score,
-                    d.analysis_status, d.analysis_source, d.reason, e.raw_json
+                    d.analysis_status, d.analysis_source, d.reason, e.raw_json, d.rowid
              FROM detections d JOIN events e ON e.event_id = d.event_id
-             ORDER BY d.decided_at DESC, d.rowid DESC LIMIT ?1",
+             WHERE (?1 = '[]' OR CASE
+                    WHEN e.event_type IN ('http_request', 'api_request', 'http_response') THEN 'HTTP'
+                    WHEN e.event_type = 'dns_query' THEN 'DNS'
+                    WHEN e.event_type = 'network_connection'
+                         AND lower(coalesce(json_extract(e.features_json, '$.protocol'), '')) = 'smb'
+                        THEN 'SMB'
+                    WHEN e.event_type = 'network_connection' THEN 'TCP'
+                    ELSE 'OTHER'
+                  END IN (SELECT value FROM json_each(?1)))
+               AND (?2 = '[]' OR d.decision IN (SELECT value FROM json_each(?2)))
+             ORDER BY d.decided_at DESC, d.rowid DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, f64>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-            ))
-        })?;
-
+        let rows = stmt.query_map(
+            params![protocols, decisions, limit as i64],
+            decision_from_row,
+        )?;
         let mut out = Vec::new();
         for row in rows {
-            let (
-                detection_id,
-                event_id,
-                decided_at,
-                decision,
-                risk_score,
-                analysis_status,
-                analysis_source,
-                reason,
-                raw_json,
-            ) = row?;
-            let event: SecurityEvent = serde_json::from_str(&raw_json)?;
-            out.push(RecentDecision {
-                detection_id,
-                event_id,
-                decided_at,
-                decision: parse_decision(&decision)?,
-                risk_score: risk_score as f32,
-                analysis_status: parse_status(&analysis_status)?,
-                analysis_source,
-                reason,
-                event_type: event.event_type.as_str().to_string(),
-                protocol: protocol_label(&event).to_string(),
-                summary: event.summary(),
-            });
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Matching detections strictly after a `(decided_at, rowid)` cursor, in
+    /// ascending order. The cursor is what makes tail resumable without gaps.
+    pub fn decisions_after(
+        &self,
+        cursor: DecisionCursor,
+        limit: usize,
+        filter: &DecisionFilter,
+    ) -> Result<Vec<RecentDecision>, StorageError> {
+        let conn = self.lock();
+        let protocols = serde_json::to_string(&filter.protocols)?;
+        let decisions = serde_json::to_string(&filter.decisions)?;
+        let mut stmt = conn.prepare(
+            "SELECT d.detection_id, d.event_id, d.decided_at, d.decision, d.risk_score,
+                    d.analysis_status, d.analysis_source, d.reason, e.raw_json, d.rowid
+             FROM detections d JOIN events e ON e.event_id = d.event_id
+             WHERE (?1 = '[]' OR CASE
+                    WHEN e.event_type IN ('http_request', 'api_request', 'http_response') THEN 'HTTP'
+                    WHEN e.event_type = 'dns_query' THEN 'DNS'
+                    WHEN e.event_type = 'network_connection'
+                         AND lower(coalesce(json_extract(e.features_json, '$.protocol'), '')) = 'smb'
+                        THEN 'SMB'
+                    WHEN e.event_type = 'network_connection' THEN 'TCP'
+                    ELSE 'OTHER'
+                  END IN (SELECT value FROM json_each(?1)))
+               AND (?2 = '[]' OR d.decision IN (SELECT value FROM json_each(?2)))
+               AND (d.decided_at > ?3 OR (d.decided_at = ?3 AND d.rowid > ?4))
+             ORDER BY d.decided_at ASC, d.rowid ASC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                protocols,
+                decisions,
+                cursor.decided_at,
+                cursor.rowid,
+                limit as i64
+            ],
+            decision_from_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -1283,6 +1316,42 @@ fn protocol_label(event: &SecurityEvent) -> &'static str {
     }
 }
 
+fn decision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecentDecision> {
+    let detection_id: String = row.get(0)?;
+    let event_id: String = row.get(1)?;
+    let decided_at: i64 = row.get(2)?;
+    let decision: String = row.get(3)?;
+    let risk_score: f64 = row.get(4)?;
+    let analysis_status: String = row.get(5)?;
+    let analysis_source: String = row.get(6)?;
+    let reason: String = row.get(7)?;
+    let raw_json: String = row.get(8)?;
+    let rowid: i64 = row.get(9)?;
+    let decision = parse_decision(&decision).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let analysis_status = parse_status(&analysis_status).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let event: SecurityEvent = serde_json::from_str(&raw_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(RecentDecision {
+        detection_id,
+        event_id,
+        decided_at,
+        decision,
+        risk_score: risk_score as f32,
+        analysis_status,
+        analysis_source,
+        reason,
+        event_type: event.event_type.as_str().to_string(),
+        protocol: protocol_label(&event).to_string(),
+        summary: event.summary(),
+        cursor: format!("{decided_at}:{rowid}"),
+    })
+}
+
 struct RawDetection {
     detection_id: String,
     event_id: String,
@@ -1510,6 +1579,117 @@ mod tests {
             .iter()
             .any(|row| row.protocol == "SMB" && row.event_type == "network_connection"));
         assert!(recent.iter().any(|row| row.protocol == "HTTP"));
+    }
+
+    #[test]
+    fn tail_cursor_continues_through_a_burst_without_skipping() {
+        let storage = Storage::open_in_memory().unwrap();
+        for time in [1000, 2000, 3000] {
+            let event = http_event();
+            let mut detection = detection(event.event_id);
+            detection.decided_at = time;
+            storage.record_evaluation(&event, &detection).unwrap();
+        }
+        let latest = storage
+            .latest_decisions(2, &DecisionFilter::default())
+            .unwrap();
+        assert_eq!(latest.len(), 2);
+        let cursor: DecisionCursor = latest[0].cursor.parse().unwrap();
+        assert_eq!(cursor.decided_at, 3000);
+
+        for time in [4000, 5000, 6000, 7000, 8000] {
+            let event = network_event("tcp");
+            let mut detection = detection(event.event_id);
+            detection.decided_at = time;
+            storage.record_evaluation(&event, &detection).unwrap();
+        }
+
+        let mut cursor = cursor;
+        let mut seen = Vec::new();
+        loop {
+            let rows = storage
+                .decisions_after(cursor, 2, &DecisionFilter::default())
+                .unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                seen.push(row.decided_at);
+            }
+            cursor = rows.last().unwrap().cursor.parse().unwrap();
+        }
+        assert_eq!(seen, vec![4000, 5000, 6000, 7000, 8000]);
+    }
+
+    #[test]
+    fn tail_filters_by_protocol_and_decision() {
+        let storage = Storage::open_in_memory().unwrap();
+        let cases = [
+            (http_event(), PolicyDecision::Block),
+            (network_event("tcp"), PolicyDecision::Hold),
+            (network_event("smb"), PolicyDecision::Block),
+            (dns_event(), PolicyDecision::Allow),
+            (http_event(), PolicyDecision::AllowAndLog),
+            (http_event(), PolicyDecision::Allow),
+        ];
+        for (event, decision) in cases {
+            let mut detection = detection(event.event_id);
+            detection.decision = decision;
+            storage.record_evaluation(&event, &detection).unwrap();
+        }
+
+        let smb_blocks = storage
+            .latest_decisions(
+                10,
+                &DecisionFilter {
+                    protocols: vec!["SMB".to_string()],
+                    decisions: vec!["block".to_string()],
+                },
+            )
+            .unwrap();
+        assert_eq!(smb_blocks.len(), 1);
+        assert_eq!(smb_blocks[0].protocol, "SMB");
+
+        let http_allows = storage
+            .latest_decisions(
+                10,
+                &DecisionFilter {
+                    protocols: vec!["HTTP".to_string()],
+                    decisions: vec!["allow".to_string(), "allow_and_log".to_string()],
+                },
+            )
+            .unwrap();
+        assert_eq!(http_allows.len(), 2);
+        assert!(http_allows.iter().all(|row| row.protocol == "HTTP"));
+    }
+
+    #[test]
+    fn tail_cursor_is_strictly_after_the_decided_at_and_rowid_pair() {
+        let storage = Storage::open_in_memory().unwrap();
+        for _ in 0..2 {
+            let event = dns_event();
+            let mut detection = detection(event.event_id);
+            detection.decided_at = 1000;
+            storage.record_evaluation(&event, &detection).unwrap();
+        }
+        let latest = storage
+            .latest_decisions(1, &DecisionFilter::default())
+            .unwrap();
+        let cursor: DecisionCursor = latest[0].cursor.parse().unwrap();
+        assert!(storage
+            .decisions_after(cursor, 10, &DecisionFilter::default())
+            .unwrap()
+            .is_empty());
+
+        let event = dns_event();
+        let mut detection = detection(event.event_id);
+        detection.decided_at = 1000;
+        storage.record_evaluation(&event, &detection).unwrap();
+        let after = storage
+            .decisions_after(cursor, 10, &DecisionFilter::default())
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].event_type, "dns_query");
     }
 
     #[test]
