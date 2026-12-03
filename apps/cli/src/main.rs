@@ -20,8 +20,8 @@ use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
 use securitai_rules::{load_rules, Rule};
 use securitai_runtime::{SecurityEngine, StatusSnapshot};
 use securitai_storage::{
-    DecisionCursor, DecisionFilter, LicenseCacheEntry, QuarantinedFileRecord, RecentDecision,
-    TransactionFilter, TransactionRecord,
+    DecisionCursor, DecisionExplanation, DecisionFilter, LicenseCacheEntry, QuarantinedFileRecord,
+    RecentDecision, TransactionFilter, TransactionRecord,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -188,6 +188,18 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
 
 fn open_engine(db: Option<&Path>) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
     open_engine_with(db, None, false)
+}
+
+/// Read-only storage access for explain/doctor: opening the engine would append
+/// an `engine.start` audit entry just to inspect the database.
+fn open_storage(
+    db: Option<&Path>,
+) -> Result<securitai_storage::Storage, Box<dyn std::error::Error>> {
+    let mut config = EngineConfig::resolve_default();
+    if let Some(path) = db {
+        config.database_path = path.to_path_buf();
+    }
+    Ok(securitai_storage::Storage::open(config.database_path)?)
 }
 
 /// Opens the engine, optionally with an explicitly granted tier. The override
@@ -458,6 +470,118 @@ struct TailCheckpoint {
     protocols: Vec<String>,
     #[serde(default)]
     decisions: Vec<String>,
+    /// Cursor this checkpoint replaced, used for monotonicity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_cursor: Option<DecisionCursor>,
+    /// HMAC of this checkpoint, set by version 2 writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac: Option<String>,
+    /// MAC of the checkpoint this one replaced, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<String>,
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+fn write_private_file(path: &Path, contents: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(format!(".tmp-{}", std::process::id()));
+    let temp = std::path::PathBuf::from(temp_name);
+    std::fs::write(&temp, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&temp, path)?;
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut key_block = [0u8; 64];
+    if key.len() > key_block.len() {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    for byte in key_block {
+        inner.update([byte ^ 0x36]);
+    }
+    inner.update(message);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    for byte in key_block {
+        outer.update([byte ^ 0x5c]);
+    }
+    outer.update(inner);
+    hex_encode(&outer.finalize())
+}
+
+fn load_checkpoint_key(path: &Path, create: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let key_path = sidecar_path(path, ".key");
+    if key_path.exists() {
+        let key = std::fs::read_to_string(&key_path)?;
+        let key = key.trim();
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(boxed_error(format!(
+                "checkpoint key {} must contain 64 hex characters",
+                key_path.display()
+            )));
+        }
+        return Ok(key.to_string());
+    }
+    if !create {
+        return Err(boxed_error(format!(
+            "checkpoint {} is signed but its key {} is missing; restore the key or use a new checkpoint",
+            path.display(),
+            key_path.display()
+        )));
+    }
+    let key = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    write_private_file(&key_path, &format!("{key}\n"))?;
+    Ok(key)
+}
+
+fn checkpoint_mac(checkpoint: &TailCheckpoint, key: &str) -> String {
+    let message = format!(
+        "2|{}|{}|{}|{}|{}|{}",
+        checkpoint.cursor.decided_at,
+        checkpoint.cursor.rowid,
+        checkpoint.protocols.join(","),
+        checkpoint.decisions.join(","),
+        checkpoint
+            .previous_cursor
+            .map(|cursor| cursor.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        checkpoint.previous.as_deref().unwrap_or("-")
+    );
+    hmac_sha256(key.as_bytes(), message.as_bytes())
 }
 
 fn read_checkpoint(path: &Path) -> Result<Option<TailCheckpoint>, Box<dyn std::error::Error>> {
@@ -473,16 +597,34 @@ fn read_checkpoint(path: &Path) -> Result<Option<TailCheckpoint>, Box<dyn std::e
         )));
     }
     match serde_json::from_str::<TailCheckpoint>(raw) {
-        Ok(checkpoint) => {
-            if checkpoint.version != 1 {
-                return Err(boxed_error(format!(
-                    "checkpoint {} has unsupported version {}",
-                    path.display(),
-                    checkpoint.version
-                )));
+        Ok(checkpoint) => match checkpoint.version {
+            // Version 1 added filter metadata but had no keyed integrity.
+            1 => Ok(Some(checkpoint)),
+            2 => {
+                let key = load_checkpoint_key(path, false)?;
+                let expected = checkpoint_mac(&checkpoint, &key);
+                if checkpoint.mac.as_deref() != Some(expected.as_str()) {
+                    return Err(boxed_error(format!(
+                        "checkpoint {} failed its HMAC; the cursor or filter was edited",
+                        path.display()
+                    )));
+                }
+                if let Some(previous) = checkpoint.previous_cursor {
+                    let cursor = checkpoint.cursor;
+                    if (cursor.decided_at, cursor.rowid) < (previous.decided_at, previous.rowid) {
+                        return Err(boxed_error(format!(
+                            "checkpoint {} moved backwards from {previous} to {cursor}",
+                            path.display()
+                        )));
+                    }
+                }
+                Ok(Some(checkpoint))
             }
-            Ok(Some(checkpoint))
-        }
+            other => Err(boxed_error(format!(
+                "checkpoint {} has unsupported version {other}",
+                path.display()
+            ))),
+        },
         Err(json_error) => match raw.parse::<DecisionCursor>() {
             // Checkpoints written before filter metadata existed. They are safe
             // only when the current filter is also unfiltered.
@@ -491,6 +633,9 @@ fn read_checkpoint(path: &Path) -> Result<Option<TailCheckpoint>, Box<dyn std::e
                 cursor,
                 protocols: Vec::new(),
                 decisions: Vec::new(),
+                previous_cursor: None,
+                mac: None,
+                previous: None,
             })),
             Err(cursor_error) => Err(boxed_error(format!(
                 "invalid checkpoint {}: not JSON ({json_error}) and not a cursor ({cursor_error})",
@@ -503,23 +648,15 @@ fn read_checkpoint(path: &Path) -> Result<Option<TailCheckpoint>, Box<dyn std::e
 fn write_checkpoint(
     path: &Path,
     checkpoint: &TailCheckpoint,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let mut temp_name = path.as_os_str().to_os_string();
-    temp_name.push(format!(".tmp-{}", std::process::id()));
-    let temp = std::path::PathBuf::from(temp_name);
-    std::fs::write(&temp, format!("{}\n", serde_json::to_string(checkpoint)?))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&temp, path)?;
-    Ok(())
+) -> Result<TailCheckpoint, Box<dyn std::error::Error>> {
+    let key = load_checkpoint_key(path, true)?;
+    let mut signed = checkpoint.clone();
+    signed.version = 2;
+    signed.mac = None;
+    let mac = checkpoint_mac(&signed, &key);
+    signed.mac = Some(mac);
+    write_private_file(path, &format!("{}\n", serde_json::to_string(&signed)?))?;
+    Ok(signed)
 }
 
 /// An empty scope means every protocol or decision. A checkpoint may keep a
@@ -533,9 +670,7 @@ fn filter_scope_covers(scope: &[String], requested: &[String]) -> bool {
 fn lock_checkpoint(path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
     use fs2::FileExt;
 
-    let mut lock_name = path.as_os_str().to_os_string();
-    lock_name.push(".lock");
-    let lock_path = std::path::PathBuf::from(lock_name);
+    let lock_path = sidecar_path(path, ".lock");
     if let Some(parent) = lock_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -2161,6 +2296,10 @@ async fn handle_dashboard(
                 .map(|state| state.cursor)
                 .or(explicit_after);
             let mut last_written_cursor = checkpoint_state.as_ref().map(|state| state.cursor);
+            let mut previous_mac = checkpoint_state
+                .as_ref()
+                .and_then(|state| state.mac.clone());
+            let mut previous_cursor = checkpoint_state.as_ref().map(|state| state.cursor);
             if !json {
                 println!(
                     "SECURITAI TAIL — polling every {}ms; new decisions are appended",
@@ -2234,15 +2373,20 @@ async fn handle_dashboard(
                 cursor = batch_cursor;
                 if let (Some(path), Some(cursor)) = (checkpoint.as_deref(), cursor) {
                     if last_written_cursor != Some(cursor) {
-                        write_checkpoint(
+                        let written = write_checkpoint(
                             path,
                             &TailCheckpoint {
-                                version: 1,
+                                version: 2,
                                 cursor,
                                 protocols: checkpoint_coverage.0.clone(),
                                 decisions: checkpoint_coverage.1.clone(),
+                                previous_cursor,
+                                mac: None,
+                                previous: previous_mac.clone(),
                             },
                         )?;
+                        previous_mac = written.mac;
+                        previous_cursor = Some(cursor);
                         last_written_cursor = Some(cursor);
                     }
                 }
@@ -2282,6 +2426,8 @@ async fn handle_dashboard(
             }
             Ok(EXIT_OK)
         }
+        DashboardCommand::Explain { detection_id } => handle_explain(db, &detection_id, json),
+        DashboardCommand::Doctor { checkpoint } => handle_doctor(db, checkpoint.as_deref(), json),
         DashboardCommand::Snapshot { limit } => {
             let engine = open_engine(db)?;
             let status = engine.status()?;
@@ -2518,6 +2664,186 @@ fn protocol_total(overview: &serde_json::Value, field: &str) -> u64 {
         .sum()
 }
 
+fn handle_explain(
+    db: Option<&Path>,
+    detection_id: &str,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let storage = open_storage(db)?;
+    let explanation: DecisionExplanation = storage.explain_decision(detection_id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&explanation)?);
+        return Ok(EXIT_OK);
+    }
+    let detection = &explanation.detection;
+    println!("detection     {}", detection.detection_id);
+    println!(
+        "event         {} ({})",
+        explanation.event.summary(),
+        explanation.event.event_id
+    );
+    println!("type          {}", explanation.event.event_type.as_str());
+    println!(
+        "decided       {}",
+        time::format_rfc3339_millis(detection.decided_at)
+    );
+    println!("decision      {}", detection.decision.as_str());
+    println!("risk          {:.1}", detection.risk_score);
+    println!(
+        "confidence    {:.2}  uncertainty {:.2}",
+        detection.confidence, detection.uncertainty
+    );
+    println!(
+        "analysis      {} via {}@{}",
+        detection.analysis_status.as_str(),
+        detection.analysis_source,
+        if detection.analysis_failure {
+            "failed"
+        } else {
+            "ok"
+        }
+    );
+    println!(
+        "rules         {}",
+        if detection.matched_rule_ids.is_empty() {
+            "none".to_string()
+        } else {
+            detection.matched_rule_ids.join(",")
+        }
+    );
+    println!("reason        {}", detection.reason);
+    if detection.evidence.is_empty() {
+        println!("evidence      none");
+    } else {
+        println!("evidence      {} item(s)", detection.evidence.len());
+        for evidence in &detection.evidence {
+            println!(
+                "  {:<24} {:.2}  {}",
+                evidence.origin, evidence.weight, evidence.detail
+            );
+        }
+    }
+    if explanation.audit.is_empty() {
+        println!("audit         none (only restrictive decisions are audited)");
+    } else {
+        println!("audit         {} entr(ies)", explanation.audit.len());
+        for entry in &explanation.audit {
+            println!(
+                "  {}  {:<24} {:<9} {}",
+                time::format_rfc3339_millis(entry.timestamp),
+                entry.action,
+                entry.outcome,
+                entry.detail.as_deref().unwrap_or("")
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn handle_doctor(
+    db: Option<&Path>,
+    checkpoint: Option<&Path>,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let storage = open_storage(db)?;
+    let integrity = storage.integrity_check()?;
+    let audit = storage.verify_audit_chain()?;
+    let schema_version = storage.schema_version()?;
+    let stats = storage.stats()?;
+    let latest = storage.latest_decisions(1, &DecisionFilter::default())?;
+    let last = latest.first();
+    let checkpoint_health = if let Some(path) = checkpoint {
+        let age = file_age_ms(path);
+        let lock = if lock_checkpoint(path).is_ok() {
+            "free"
+        } else {
+            "in use"
+        };
+        match read_checkpoint(path) {
+            Ok(Some(state)) => serde_json::json!({
+                "path": path.display().to_string(),
+                "present": true,
+                "version": state.version,
+                "cursor": state.cursor.to_string(),
+                "protocols": state.protocols,
+                "decisions": state.decisions,
+                "signed": state.mac.is_some(),
+                "age_ms": age,
+                "lock": lock,
+            }),
+            Ok(None) => serde_json::json!({
+                "path": path.display().to_string(),
+                "present": false,
+                "age_ms": serde_json::Value::Null,
+                "lock": lock,
+            }),
+            Err(error) => serde_json::json!({
+                "path": path.display().to_string(),
+                "present": true,
+                "error": error.to_string(),
+                "age_ms": age,
+                "lock": lock,
+            }),
+        }
+    } else {
+        serde_json::Value::Null
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "integrity": integrity,
+                "schema_version": schema_version,
+                "audit": audit,
+                "mode": "read-only storage; engine queue is not opened",
+                "checkpoint": checkpoint_health,
+                "last_decision": last,
+                "stats": stats,
+            }))?
+        );
+        return Ok(EXIT_OK);
+    }
+
+    println!("integrity        {integrity}");
+    println!("schema version   {schema_version}");
+    println!(
+        "audit chain      {} entries, {}",
+        audit.entries,
+        if audit.valid { "verified" } else { "BROKEN" }
+    );
+    println!("audit head pin   {}", audit.pin.summary());
+    println!(
+        "stats            events {}, detections {}, analysis failures {}, quarantined {}",
+        stats.events, stats.detections, stats.analysis_failures, stats.quarantined
+    );
+    if let Some(last) = last {
+        println!(
+            "last decision    {}  {:<12} {:<6} {}",
+            time::format_rfc3339_millis(last.decided_at),
+            last.decision.as_str(),
+            last.protocol,
+            last.summary
+        );
+        println!(
+            "last age         {}ms",
+            time::now_millis().saturating_sub(last.decided_at)
+        );
+    } else {
+        println!("last decision    none recorded");
+    }
+    match checkpoint_health {
+        serde_json::Value::Null => println!("checkpoint       not requested"),
+        value => {
+            println!(
+                "checkpoint       {}",
+                serde_json::to_string(&value).unwrap_or_else(|_| "invalid".to_string())
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 fn print_tail_row(row: &RecentDecision) {
     println!(
         "{:<19}  {:<6}  {:<12}  {:>5.1}  {:<8}  {}",
@@ -2580,10 +2906,128 @@ mod filter_tests {
             },
             protocols: vec!["SMB".to_string()],
             decisions: vec!["block".to_string()],
+            previous_cursor: None,
+            mac: None,
+            previous: None,
+        };
+        let written = write_checkpoint(&path, &checkpoint).unwrap();
+        assert_eq!(written.version, 2);
+        assert!(written.mac.is_some());
+        assert_eq!(read_checkpoint(&path).unwrap(), Some(written));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(sidecar_path(&path, ".key")).ok();
+    }
+
+    #[test]
+    fn checkpoint_hmac_rejects_an_edited_cursor() {
+        let path = std::env::temp_dir().join(format!(
+            "securitai-tail-tamper-{}-{}.cursor",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let checkpoint = TailCheckpoint {
+            version: 2,
+            cursor: DecisionCursor {
+                decided_at: 233,
+                rowid: 7,
+            },
+            protocols: Vec::new(),
+            decisions: Vec::new(),
+            previous_cursor: None,
+            mac: None,
+            previous: None,
         };
         write_checkpoint(&path, &checkpoint).unwrap();
-        assert_eq!(read_checkpoint(&path).unwrap(), Some(checkpoint));
-        std::fs::remove_file(path).ok();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut edited: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        edited["cursor"]["rowid"] = serde_json::json!(999);
+        std::fs::write(&path, serde_json::to_string(&edited).unwrap()).unwrap();
+        assert!(read_checkpoint(&path).is_err());
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(sidecar_path(&path, ".key")).ok();
+    }
+
+    #[test]
+    fn checkpoint_chains_the_previous_cursor_and_mac() {
+        let path = std::env::temp_dir().join(format!(
+            "securitai-tail-chain-{}-{}.cursor",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = write_checkpoint(
+            &path,
+            &TailCheckpoint {
+                version: 2,
+                cursor: DecisionCursor {
+                    decided_at: 100,
+                    rowid: 1,
+                },
+                protocols: Vec::new(),
+                decisions: Vec::new(),
+                previous_cursor: None,
+                mac: None,
+                previous: None,
+            },
+        )
+        .unwrap();
+        let second = write_checkpoint(
+            &path,
+            &TailCheckpoint {
+                version: 2,
+                cursor: DecisionCursor {
+                    decided_at: 200,
+                    rowid: 2,
+                },
+                protocols: Vec::new(),
+                decisions: Vec::new(),
+                previous_cursor: Some(first.cursor),
+                mac: None,
+                previous: first.mac.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(second.previous_cursor, Some(first.cursor));
+        assert_eq!(second.previous, first.mac);
+        assert_eq!(read_checkpoint(&path).unwrap(), Some(second));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(sidecar_path(&path, ".key")).ok();
+    }
+
+    #[test]
+    fn checkpoint_rejects_a_backwards_cursor() {
+        let path = std::env::temp_dir().join(format!(
+            "securitai-tail-backwards-{}-{}.cursor",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let checkpoint = TailCheckpoint {
+            version: 2,
+            cursor: DecisionCursor {
+                decided_at: 100,
+                rowid: 1,
+            },
+            protocols: Vec::new(),
+            decisions: Vec::new(),
+            previous_cursor: Some(DecisionCursor {
+                decided_at: 200,
+                rowid: 2,
+            }),
+            mac: None,
+            previous: None,
+        };
+        write_checkpoint(&path, &checkpoint).unwrap();
+        assert!(read_checkpoint(&path).is_err());
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(sidecar_path(&path, ".key")).ok();
     }
 
     #[test]

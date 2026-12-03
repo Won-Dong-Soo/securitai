@@ -1,5 +1,6 @@
 //! Row types returned by the storage layer.
 
+use crate::audit::AuditEntry;
 use securitai_core::{EventId, Evidence, SecurityEvent};
 use securitai_policy::PolicyDecision;
 use securitai_risk::{AnalysisStatus, RiskAssessment};
@@ -41,6 +42,15 @@ pub struct StoredDetection {
     pub evidence: Vec<Evidence>,
     pub reason: String,
     pub analysis_failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DecisionExplanation {
+    pub detection: StoredDetection,
+    pub event: SecurityEvent,
+    pub ingested_at: i64,
+    /// Audit entries whose target is this decision's event id.
+    pub audit: Vec<AuditEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

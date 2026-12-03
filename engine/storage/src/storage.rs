@@ -3,9 +3,9 @@
 use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
 use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
-    DecisionCursor, DecisionFilter, DetectionRecord, DeviceInfo, IncidentRecord, LicenseCacheEntry,
-    ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, StorageStats, StoredDetection,
-    StoredEvent,
+    DecisionCursor, DecisionExplanation, DecisionFilter, DetectionRecord, DeviceInfo,
+    IncidentRecord, LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision,
+    StorageStats, StoredDetection, StoredEvent,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -290,6 +290,59 @@ impl Storage {
             detections.push(row?.into_stored()?);
         }
         Ok(detections)
+    }
+
+    /// One stored decision, its event, and audit entries tied to that event.
+    pub fn explain_decision(
+        &self,
+        detection_id: &str,
+    ) -> Result<DecisionExplanation, StorageError> {
+        let (detection, event, ingested_at) = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT d.detection_id, d.event_id, d.decided_at, d.decision, d.risk_score,
+                        d.confidence, d.uncertainty, d.analysis_source, d.analysis_status,
+                        d.matched_rules_json, d.evidence_json, d.reason, d.analysis_failure,
+                        e.raw_json, e.ingested_at
+                 FROM detections d JOIN events e ON e.event_id = d.event_id
+                 WHERE d.detection_id = ?1",
+            )?;
+            let (raw, raw_json, ingested_at) = stmt
+                .query_row(params![detection_id], |row| {
+                    Ok((
+                        RawDetection {
+                            detection_id: row.get(0)?,
+                            event_id: row.get(1)?,
+                            decided_at: row.get(2)?,
+                            decision: row.get(3)?,
+                            risk_score: row.get(4)?,
+                            confidence: row.get(5)?,
+                            uncertainty: row.get(6)?,
+                            analysis_source: row.get(7)?,
+                            analysis_status: row.get(8)?,
+                            matched_rules_json: row.get(9)?,
+                            evidence_json: row.get(10)?,
+                            reason: row.get(11)?,
+                            analysis_failure: row.get::<_, i64>(12)? != 0,
+                        },
+                        row.get::<_, String>(13)?,
+                        row.get::<_, i64>(14)?,
+                    ))
+                })
+                .optional()?
+                .ok_or_else(|| {
+                    StorageError::Decode(format!("unknown detection '{detection_id}'"))
+                })?;
+            let event: SecurityEvent = serde_json::from_str(&raw_json)?;
+            (raw.into_stored()?, event, ingested_at)
+        };
+        let audit = self.audit_for_target(&event.event_id.as_string(), 20)?;
+        Ok(DecisionExplanation {
+            detection,
+            event,
+            ingested_at,
+            audit,
+        })
     }
 
     /// Event decisions by protocol. `uninspected` means the event has no
@@ -1058,6 +1111,36 @@ impl Storage {
         Ok(entries)
     }
 
+    pub fn audit_for_target(
+        &self,
+        target: &str,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT audit_id, timestamp, actor, action, target, outcome, detail, prev_hash, entry_hash
+             FROM audit_logs WHERE target = ?1 ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![target, limit as i64], |row| {
+            Ok(AuditEntry {
+                audit_id: row.get(0)?,
+                timestamp: row.get(1)?,
+                actor: row.get(2)?,
+                action: row.get(3)?,
+                target: row.get(4)?,
+                outcome: row.get(5)?,
+                detail: row.get(6)?,
+                prev_hash: row.get(7)?,
+                entry_hash: row.get(8)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
     /// Recomputes the whole chain.
     pub fn verify_audit_chain(&self) -> Result<AuditChainStatus, StorageError> {
         let conn = self.lock();
@@ -1690,6 +1773,33 @@ mod tests {
             .unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].event_type, "dns_query");
+    }
+
+    #[test]
+    fn explain_decision_joins_the_event_and_audit_entries() {
+        let storage = Storage::open_in_memory().unwrap();
+        let event = network_event("smb");
+        let mut detection = detection(event.event_id);
+        detection.decision = PolicyDecision::Block;
+        detection.reason = "executable written to ADMIN$ share".to_string();
+        storage.record_evaluation(&event, &detection).unwrap();
+        let audit = storage
+            .append_audit(
+                "engine",
+                "detection.restrictive",
+                Some(&event.event_id.as_string()),
+                "block",
+                Some("event_type=network_connection; risk=42.0"),
+            )
+            .unwrap();
+
+        let explanation = storage.explain_decision(&detection.detection_id).unwrap();
+        assert_eq!(explanation.detection.detection_id, detection.detection_id);
+        assert_eq!(explanation.event.event_id, event.event_id);
+        assert_eq!(explanation.detection.decision, PolicyDecision::Block);
+        assert_eq!(explanation.audit.len(), 1);
+        assert_eq!(explanation.audit[0].audit_id, audit.audit_id);
+        assert!(storage.explain_decision("missing").is_err());
     }
 
     #[test]

@@ -431,6 +431,14 @@ pub enum DashboardCommand {
         #[arg(long, default_value_t = 0)]
         duration: u64,
     },
+    /// Explain one stored decision, its reasons and its audit entries.
+    Explain { detection_id: String },
+    /// Check DB, audit, checkpoint and observation health.
+    Doctor {
+        /// Inspect this tail checkpoint without taking its writer lock.
+        #[arg(long, value_name = "PATH")]
+        checkpoint: Option<PathBuf>,
+    },
     /// One-shot read-only traffic summary for terminals without a browser.
     Snapshot {
         /// Number of recent transactions to show.
