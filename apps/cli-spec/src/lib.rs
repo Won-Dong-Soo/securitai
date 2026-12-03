@@ -460,5 +460,8 @@ pub enum DashboardCommand {
         /// Read and atomically update this cursor checkpoint file.
         #[arg(long, value_name = "PATH")]
         checkpoint: Option<PathBuf>,
+        /// Write one JSON tail-health line to stderr on every poll.
+        #[arg(long, alias = "stats")]
+        health: bool,
     },
 }

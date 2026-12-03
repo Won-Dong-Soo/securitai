@@ -449,7 +449,18 @@ fn normalize_decisions(values: &[String]) -> Result<Vec<String>, Box<dyn std::er
     Ok(out)
 }
 
-fn read_checkpoint(path: &Path) -> Result<Option<DecisionCursor>, Box<dyn std::error::Error>> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailCheckpoint {
+    version: u32,
+    cursor: DecisionCursor,
+    #[serde(default)]
+    protocols: Vec<String>,
+    #[serde(default)]
+    decisions: Vec<String>,
+}
+
+fn read_checkpoint(path: &Path) -> Result<Option<TailCheckpoint>, Box<dyn std::error::Error>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -461,20 +472,47 @@ fn read_checkpoint(path: &Path) -> Result<Option<DecisionCursor>, Box<dyn std::e
             path.display()
         )));
     }
-    let cursor = raw
-        .parse::<DecisionCursor>()
-        .map_err(|error| boxed_error(format!("invalid checkpoint {}: {error}", path.display())))?;
-    Ok(Some(cursor))
+    match serde_json::from_str::<TailCheckpoint>(raw) {
+        Ok(checkpoint) => {
+            if checkpoint.version != 1 {
+                return Err(boxed_error(format!(
+                    "checkpoint {} has unsupported version {}",
+                    path.display(),
+                    checkpoint.version
+                )));
+            }
+            Ok(Some(checkpoint))
+        }
+        Err(json_error) => match raw.parse::<DecisionCursor>() {
+            // Checkpoints written before filter metadata existed. They are safe
+            // only when the current filter is also unfiltered.
+            Ok(cursor) => Ok(Some(TailCheckpoint {
+                version: 0,
+                cursor,
+                protocols: Vec::new(),
+                decisions: Vec::new(),
+            })),
+            Err(cursor_error) => Err(boxed_error(format!(
+                "invalid checkpoint {}: not JSON ({json_error}) and not a cursor ({cursor_error})",
+                path.display()
+            ))),
+        },
+    }
 }
 
-fn write_checkpoint(path: &Path, cursor: DecisionCursor) -> Result<(), Box<dyn std::error::Error>> {
+fn write_checkpoint(
+    path: &Path,
+    checkpoint: &TailCheckpoint,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temp, format!("{cursor}\n"))?;
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(format!(".tmp-{}", std::process::id()));
+    let temp = std::path::PathBuf::from(temp_name);
+    std::fs::write(&temp, format!("{}\n", serde_json::to_string(checkpoint)?))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -482,6 +520,50 @@ fn write_checkpoint(path: &Path, cursor: DecisionCursor) -> Result<(), Box<dyn s
     }
     std::fs::rename(&temp, path)?;
     Ok(())
+}
+
+/// An empty scope means every protocol or decision. A checkpoint may keep a
+/// broader scope than the current filter, but must not miss values the current
+/// filter asks for.
+fn filter_scope_covers(scope: &[String], requested: &[String]) -> bool {
+    scope.is_empty()
+        || (!requested.is_empty() && requested.iter().all(|value| scope.contains(value)))
+}
+
+fn lock_checkpoint(path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    use fs2::FileExt;
+
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_name);
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        lock.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    lock.try_lock_exclusive().map_err(|error| {
+        boxed_error(format!(
+            "checkpoint {} is already in use: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(lock)
+}
+
+fn file_age_ms(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified.elapsed().ok().map(|age| age.as_millis() as u64)
 }
 
 fn handle_quarantine(
@@ -2009,6 +2091,7 @@ async fn handle_dashboard(
             decisions,
             after,
             checkpoint,
+            health,
         } => {
             let engine = open_engine(db)?;
             let storage = engine.storage();
@@ -2019,7 +2102,11 @@ async fn handle_dashboard(
                 protocols: normalize_protocols(&protocols)?,
                 decisions: normalize_decisions(&decisions)?,
             };
-            let checkpoint_cursor = match checkpoint.as_deref() {
+            let _checkpoint_lock = match checkpoint.as_deref() {
+                Some(path) => Some(lock_checkpoint(path)?),
+                None => None,
+            };
+            let checkpoint_state = match checkpoint.as_deref() {
                 Some(path) => read_checkpoint(path)?,
                 None => None,
             };
@@ -2030,12 +2117,50 @@ async fn handle_dashboard(
                 ),
                 None => None,
             };
-            if checkpoint_cursor.is_some() && explicit_after.is_some() {
+            if checkpoint_state.is_some() && explicit_after.is_some() {
                 return Err(boxed_error(
                     "use --after or an existing --checkpoint, not both",
                 ));
             }
-            let mut cursor = checkpoint_cursor.or(explicit_after);
+            if let Some(state) = &checkpoint_state {
+                if state.version == 0
+                    && (!filter.protocols.is_empty() || !filter.decisions.is_empty())
+                {
+                    return Err(boxed_error(format!(
+                        "checkpoint {} predates filter metadata; remove it or use a new --checkpoint for protocol={:?} decision={:?}",
+                        checkpoint
+                            .as_deref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                        filter.protocols,
+                        filter.decisions
+                    )));
+                }
+                if !filter_scope_covers(&state.protocols, &filter.protocols)
+                    || !filter_scope_covers(&state.decisions, &filter.decisions)
+                {
+                    return Err(boxed_error(format!(
+                        "checkpoint {} covers protocol={:?} decision={:?}, but this tail asks for protocol={:?} decision={:?}; use a new checkpoint or --after",
+                        checkpoint
+                            .as_deref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                        state.protocols,
+                        state.decisions,
+                        filter.protocols,
+                        filter.decisions
+                    )));
+                }
+            }
+            let checkpoint_coverage = checkpoint_state
+                .as_ref()
+                .map(|state| (state.protocols.clone(), state.decisions.clone()))
+                .unwrap_or_else(|| (filter.protocols.clone(), filter.decisions.clone()));
+            let mut cursor = checkpoint_state
+                .as_ref()
+                .map(|state| state.cursor)
+                .or(explicit_after);
+            let mut last_written_cursor = checkpoint_state.as_ref().map(|state| state.cursor);
             if !json {
                 println!(
                     "SECURITAI TAIL — polling every {}ms; new decisions are appended",
@@ -2063,6 +2188,19 @@ async fn handle_dashboard(
                             .map(|cursor| format!(" (resume at {cursor})"))
                             .unwrap_or_default()
                     );
+                    println!(
+                        "checkpoint scope protocol={} decision={}",
+                        if checkpoint_coverage.0.is_empty() {
+                            "all".to_string()
+                        } else {
+                            checkpoint_coverage.0.join(",")
+                        },
+                        if checkpoint_coverage.1.is_empty() {
+                            "all".to_string()
+                        } else {
+                            checkpoint_coverage.1.join(",")
+                        }
+                    );
                 }
                 println!(
                     "{:<19}  {:<6}  {:<12}  {:>5}  {:<8}  SUMMARY",
@@ -2079,6 +2217,7 @@ async fn handle_dashboard(
                         rows
                     }
                 };
+                let batch_rows = rows.len();
                 let mut batch_cursor = cursor;
                 for row in rows {
                     if let Ok(next) = row.cursor.parse::<DecisionCursor>() {
@@ -2094,7 +2233,47 @@ async fn handle_dashboard(
                 }
                 cursor = batch_cursor;
                 if let (Some(path), Some(cursor)) = (checkpoint.as_deref(), cursor) {
-                    write_checkpoint(path, cursor)?;
+                    if last_written_cursor != Some(cursor) {
+                        write_checkpoint(
+                            path,
+                            &TailCheckpoint {
+                                version: 1,
+                                cursor,
+                                protocols: checkpoint_coverage.0.clone(),
+                                decisions: checkpoint_coverage.1.clone(),
+                            },
+                        )?;
+                        last_written_cursor = Some(cursor);
+                    }
+                }
+                if health {
+                    let checkpoint_age_ms = checkpoint.as_deref().and_then(file_age_ms);
+                    let db_bytes = storage
+                        .path()
+                        .metadata()
+                        .ok()
+                        .map(|metadata| metadata.len());
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "tail_health",
+                            "checked_at": time::now_millis(),
+                            "cursor": cursor.map(|cursor| cursor.to_string()),
+                            "last_decision_at": cursor.map(|cursor| cursor.decided_at),
+                            "cursor_age_ms": cursor
+                                .map(|cursor| time::now_millis().saturating_sub(cursor.decided_at) as u64),
+                            "batch_rows": batch_rows,
+                            "db_bytes": db_bytes,
+                            "checkpoint_age_ms": checkpoint_age_ms,
+                            "checkpoint": checkpoint
+                                .as_deref()
+                                .map(|path| path.display().to_string()),
+                            "filter": {
+                                "protocols": filter.protocols.clone(),
+                                "decisions": filter.decisions.clone(),
+                            },
+                        })
+                    );
                 }
                 if duration > 0 && started.elapsed() >= Duration::from_secs(duration) {
                     break;
@@ -2384,7 +2563,7 @@ mod filter_tests {
     }
 
     #[test]
-    fn checkpoint_round_trips_cursor() {
+    fn checkpoint_round_trips_cursor_and_filter_scope() {
         let path = std::env::temp_dir().join(format!(
             "securitai-tail-{}-{}.cursor",
             std::process::id(),
@@ -2393,13 +2572,51 @@ mod filter_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let cursor = DecisionCursor {
-            decided_at: 233,
-            rowid: 7,
+        let checkpoint = TailCheckpoint {
+            version: 1,
+            cursor: DecisionCursor {
+                decided_at: 233,
+                rowid: 7,
+            },
+            protocols: vec!["SMB".to_string()],
+            decisions: vec!["block".to_string()],
         };
-        write_checkpoint(&path, cursor).unwrap();
-        assert_eq!(read_checkpoint(&path).unwrap(), Some(cursor));
+        write_checkpoint(&path, &checkpoint).unwrap();
+        assert_eq!(read_checkpoint(&path).unwrap(), Some(checkpoint));
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn legacy_checkpoint_without_filter_metadata_still_reads() {
+        let path = std::env::temp_dir().join(format!(
+            "securitai-tail-legacy-{}-{}.cursor",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "233:7\n").unwrap();
+        let checkpoint = read_checkpoint(&path).unwrap().unwrap();
+        assert_eq!(checkpoint.version, 0);
+        assert_eq!(checkpoint.cursor.decided_at, 233);
+        assert_eq!(checkpoint.cursor.rowid, 7);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn checkpoint_scope_allows_equal_or_narrower_filters() {
+        assert!(filter_scope_covers(&[], &[]));
+        assert!(filter_scope_covers(&[], &["SMB".to_string()]));
+        assert!(filter_scope_covers(
+            &["SMB".to_string()],
+            &["SMB".to_string()]
+        ));
+        assert!(!filter_scope_covers(
+            &["SMB".to_string()],
+            &["HTTP".to_string()]
+        ));
+        assert!(!filter_scope_covers(&["SMB".to_string()], &[]));
     }
 }
 

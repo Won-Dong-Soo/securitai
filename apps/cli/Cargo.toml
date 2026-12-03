@@ -29,5 +29,7 @@ securitai-licensing.workspace = true
 securitai-dashboard.workspace = true
 securitai-cli-spec.workspace = true
 clap.workspace = true
+fs2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
