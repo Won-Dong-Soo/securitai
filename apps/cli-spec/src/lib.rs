@@ -431,4 +431,10 @@ pub enum DashboardCommand {
         #[arg(long, default_value_t = 0)]
         duration: u64,
     },
+    /// One-shot read-only traffic summary for terminals without a browser.
+    Snapshot {
+        /// Number of recent transactions to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }

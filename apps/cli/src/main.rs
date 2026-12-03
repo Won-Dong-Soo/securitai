@@ -15,10 +15,13 @@ use securitai_cli_spec::{
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
 use securitai_enforcement::{platform_capabilities, QuarantineItem, QuarantineStore};
+use securitai_policy::PolicyDecision;
 use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
 use securitai_rules::{load_rules, Rule};
 use securitai_runtime::{SecurityEngine, StatusSnapshot};
-use securitai_storage::{LicenseCacheEntry, QuarantinedFileRecord};
+use securitai_storage::{
+    LicenseCacheEntry, QuarantinedFileRecord, TransactionFilter, TransactionRecord,
+};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -1922,6 +1925,163 @@ async fn handle_dashboard(
             }
             Ok(EXIT_OK)
         }
+        DashboardCommand::Snapshot { limit } => {
+            let engine = open_engine(db)?;
+            let status = engine.status()?;
+            let storage = engine.storage();
+            let overview = storage.transaction_overview()?;
+            let rows =
+                storage.list_transactions(limit.clamp(1, 200), &TransactionFilter::default())?;
+
+            let total = overview["transactions"].as_u64().unwrap_or(0);
+            let blocked = overview["blocked"].as_u64().unwrap_or(0);
+            let held = overview["held"].as_u64().unwrap_or(0);
+            let uninspected = overview["tunneled"].as_u64().unwrap_or(0);
+            let not_blocked = total.saturating_sub(blocked);
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": status,
+                        "traffic": overview,
+                        "not_blocked": not_blocked,
+                        "not_blocked_note": "includes held and uninspected flows; it is not proof of allow",
+                        "recent": rows,
+                    }))?
+                );
+            } else {
+                let mut allowed = 0usize;
+                let mut recent_held = 0usize;
+                let mut recent_blocked = 0usize;
+                let mut recent_uninspected = 0usize;
+                let mut failed = 0usize;
+                let mut open = 0usize;
+                for row in &rows {
+                    match traffic_state(row) {
+                        TrafficState::Allowed => allowed += 1,
+                        TrafficState::Held => recent_held += 1,
+                        TrafficState::Blocked => recent_blocked += 1,
+                        TrafficState::Uninspected => recent_uninspected += 1,
+                        TrafficState::Failed => failed += 1,
+                        TrafficState::Open => open += 1,
+                    }
+                }
+
+                println!("SECURITAI SNAPSHOT");
+                println!(
+                    "{:<12}{} ({})",
+                    "enforcement", status.enforcement, status.enforcement_note
+                );
+                println!("{:<12}{}", "tier", status.tier);
+                println!("{:<12}{}", "analysis", status.analysis_sources.join("+"));
+                println!(
+                    "{:<12}evaluated {}  blocked {}  held {}  allowed {}",
+                    "events", status.evaluated, status.blocked, status.held, status.allowed
+                );
+                println!(
+                    "{:<12}total {}  blocked {}  held {}  not blocked {}",
+                    "flows", total, blocked, held, not_blocked
+                );
+                println!(
+                    "{:<12}uninspected (tunneled) {}  stored bodies {}",
+                    "",
+                    uninspected,
+                    overview["stored_bodies"].as_u64().unwrap_or(0)
+                );
+                println!(
+                    "{:<12}not-blocked includes held and uninspected; it does not mean allowed",
+                    ""
+                );
+                println!();
+                if rows.is_empty() {
+                    println!("recent       no transactions recorded yet");
+                } else {
+                    println!(
+                        "recent       {} row(s): allowed {}  held {}  blocked {}  uninspected {}  failed {}  open {}",
+                        rows.len(),
+                        allowed,
+                        recent_held,
+                        recent_blocked,
+                        recent_uninspected,
+                        failed,
+                        open
+                    );
+                    println!(
+                        "{:<19}  {:<11}  {:<14}  {:<14}  {:>6}  {}",
+                        "STARTED", "STATE", "REQUEST", "RESPONSE", "RISK", "DESTINATION"
+                    );
+                    for row in &rows {
+                        println!(
+                            "{:<19}  {:<11}  {:<14}  {:<14}  {:>6.1}  {}:{} [{}]",
+                            chrono_like(row.started_at),
+                            traffic_state(row).label(),
+                            row.request_decision
+                                .as_ref()
+                                .map(|decision| decision.as_str())
+                                .unwrap_or("-"),
+                            row.response_decision
+                                .as_ref()
+                                .map(|decision| decision.as_str())
+                                .unwrap_or("-"),
+                            row.request_risk.unwrap_or(0.0),
+                            row.host,
+                            row.port,
+                            row.status
+                        );
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrafficState {
+    Allowed,
+    Held,
+    Blocked,
+    Uninspected,
+    Failed,
+    Open,
+}
+
+impl TrafficState {
+    fn label(self) -> &'static str {
+        match self {
+            TrafficState::Allowed => "ALLOW",
+            TrafficState::Held => "HOLD",
+            TrafficState::Blocked => "BLOCK",
+            TrafficState::Uninspected => "UNINSPECTED",
+            TrafficState::Failed => "FAILED",
+            TrafficState::Open => "OPEN",
+        }
+    }
+}
+
+/// The effective state of one transaction. A block always wins, but a hold and
+/// a tunnel are not blocks: both are forwarded or unobserved, and neither is
+/// proof that the traffic was safe.
+fn traffic_state(row: &TransactionRecord) -> TrafficState {
+    let request = row.request_decision;
+    let response = row.response_decision;
+    if matches!(request, Some(PolicyDecision::Block))
+        || matches!(response, Some(PolicyDecision::Block))
+    {
+        TrafficState::Blocked
+    } else if matches!(request, Some(PolicyDecision::Hold))
+        || matches!(response, Some(PolicyDecision::Hold))
+    {
+        TrafficState::Held
+    } else if row.status == "error" || row.error.is_some() {
+        TrafficState::Failed
+    } else if row.tls_mode == "tunnel" || row.status == "tunneled" {
+        TrafficState::Uninspected
+    } else if row.status == "open" {
+        TrafficState::Open
+    } else {
+        TrafficState::Allowed
     }
 }
 
@@ -2096,6 +2256,55 @@ fn print_evaluation(
     }
     println!("note         observe mode — decision recorded, nothing blocked");
     Ok(())
+}
+
+#[cfg(test)]
+mod traffic_state_tests {
+    use super::*;
+
+    fn record() -> TransactionRecord {
+        TransactionRecord::new(
+            "tx-test",
+            "127.0.0.1",
+            "forward",
+            "plain",
+            "example.test",
+            443,
+        )
+    }
+
+    #[test]
+    fn hold_is_visible_but_not_a_block() {
+        let mut row = record();
+        row.request_decision = Some(PolicyDecision::Hold);
+        assert_eq!(traffic_state(&row), TrafficState::Held);
+        assert_ne!(traffic_state(&row), TrafficState::Blocked);
+    }
+
+    #[test]
+    fn tunnel_is_uninspected_not_allowed() {
+        let mut row = record();
+        row.tls_mode = "tunnel".to_string();
+        assert_eq!(traffic_state(&row), TrafficState::Uninspected);
+        assert_ne!(traffic_state(&row), TrafficState::Allowed);
+    }
+
+    #[test]
+    fn a_block_wins_over_a_hold_or_tunnel() {
+        let mut row = record();
+        row.request_decision = Some(PolicyDecision::Block);
+        row.response_decision = Some(PolicyDecision::Hold);
+        row.tls_mode = "tunnel".to_string();
+        assert_eq!(traffic_state(&row), TrafficState::Blocked);
+    }
+
+    #[test]
+    fn a_completed_plain_transaction_is_allowed() {
+        let mut row = record();
+        row.status = "completed".to_string();
+        row.request_decision = Some(PolicyDecision::Allow);
+        assert_eq!(traffic_state(&row), TrafficState::Allowed);
+    }
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
