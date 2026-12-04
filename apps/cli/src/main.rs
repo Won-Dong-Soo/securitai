@@ -3105,7 +3105,7 @@ fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
     if !reason.is_empty() {
         println!(
             "  why  {}",
-            truncate_chars(&reason, render.width.saturating_sub(7).max(1))
+            truncate_summary(&reason, render.width.saturating_sub(7).max(1))
         );
     }
     println!("  id {}", short_id(&row.detection_id));
@@ -3159,7 +3159,7 @@ fn print_tail_compact(group: &[RecentDecision], render: &TailRender) {
         "{}{}  {}",
         paint_decision(row.decision, &decision, render.color),
         rest,
-        truncate_chars(&summary, room)
+        truncate_summary(&summary, room)
     );
 }
 
@@ -3578,6 +3578,37 @@ fn short_id(id: &str) -> String {
     }
 }
 
+fn truncate_summary(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let next = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next + 1 > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        truncate_chars(text, max)
+    } else {
+        out.push('…');
+        out
+    }
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -3699,6 +3730,16 @@ mod tail_render_tests {
     fn wrapping_respects_words_and_long_tokens() {
         assert_eq!(wrap_text("one two three", 7), vec!["one two", "three"]);
         assert_eq!(wrap_text("abcdefghij", 8), vec!["abcdefgh", "ij"]);
+    }
+
+    #[test]
+    fn summary_truncation_keeps_whole_words() {
+        assert_eq!(
+            truncate_summary("file creation blocked", 15),
+            "file creation…"
+        );
+        assert_eq!(truncate_summary("short", 15), "short");
+        assert_eq!(truncate_summary("abcdefghij", 8), "abcdefg…");
     }
 
     #[test]
