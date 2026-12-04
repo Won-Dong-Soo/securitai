@@ -3435,12 +3435,13 @@ fn print_tail_status(session: &mut TailSession, cursor: Option<DecisionCursor>, 
 }
 
 fn decision_token(decision: PolicyDecision) -> String {
-    let symbol = match decision {
-        PolicyDecision::Block => "■",
-        PolicyDecision::Hold => "▲",
-        PolicyDecision::Allow | PolicyDecision::AllowAndLog => "·",
+    let (symbol, label) = match decision {
+        PolicyDecision::Block => ("■", "BLOCK"),
+        PolicyDecision::Hold => ("▲", "HOLD"),
+        PolicyDecision::Allow => ("·", "ALLOW"),
+        PolicyDecision::AllowAndLog => ("·", "ALLOW+LOG"),
     };
-    format!("{symbol} {}", decision.as_str().to_ascii_uppercase())
+    format!("{symbol} {label}")
 }
 
 fn decision_color(decision: PolicyDecision) -> &'static str {
@@ -3634,6 +3635,7 @@ mod tail_render_tests {
     #[test]
     fn colours_are_opt_in_per_decision() {
         assert_eq!(decision_token(PolicyDecision::Block), "■ BLOCK");
+        assert_eq!(decision_token(PolicyDecision::AllowAndLog), "· ALLOW+LOG");
         assert!(paint_decision(PolicyDecision::Block, "■ BLOCK", true).contains("\x1b[1;31m"));
         assert_eq!(
             paint_decision(PolicyDecision::Block, "■ BLOCK", false),
