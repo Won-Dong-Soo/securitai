@@ -2991,10 +2991,51 @@ fn print_tail_group(group: &[RecentDecision], render: &TailRender) {
         return;
     }
     match render.format {
+        ResolvedTailFormat::Compact if render.tty && render.width < 60 => {
+            print_tail_narrow(group, render)
+        }
         ResolvedTailFormat::Compact => print_tail_compact(group, render),
         ResolvedTailFormat::Card => print_tail_card(group, render, false),
         ResolvedTailFormat::Full => print_tail_card(group, render, true),
     }
+}
+
+fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
+    let Some(row) = group.first() else {
+        return;
+    };
+    let count = group.len();
+    let last_at = group
+        .last()
+        .map(|row| row.decided_at)
+        .unwrap_or(row.decided_at);
+    let decision = decision_token(row.decision);
+    let decision = if count > 1 {
+        format!("{decision} ×{count}")
+    } else {
+        decision
+    };
+    let (band, _) = risk_band(row.risk_score);
+    let risk = paint_risk(row.risk_score, band, render.color);
+    let first_line = format!(
+        "{}  {}  {:>3.0}  {}",
+        paint_decision(row.decision, &decision, render.color),
+        risk,
+        row.risk_score,
+        clock_range(row.decided_at, last_at)
+    );
+    println!("{first_line}");
+    let summary = format!("{}{}", narrative(row), group_extra(count));
+    for line in wrap_text(&summary, render.width.saturating_sub(2)) {
+        println!("  {line}");
+    }
+    if !row.reason.is_empty() {
+        println!(
+            "  why  {}",
+            truncate_chars(&row.reason, render.width.saturating_sub(7).max(1))
+        );
+    }
+    println!("  id {}", short_id(&row.detection_id));
 }
 
 fn group_extra(count: usize) -> String {
