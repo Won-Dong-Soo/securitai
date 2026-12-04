@@ -2975,6 +2975,19 @@ fn print_wrapped(text: &str, width: usize) {
     }
 }
 
+fn print_tail_field(label: &str, value: &str, width: usize) {
+    let prefix = format!("  {label:<9}");
+    let indent = " ".repeat(prefix.chars().count());
+    let available = width.saturating_sub(prefix.chars().count()).max(8);
+    for (index, line) in wrap_text(value, available).iter().enumerate() {
+        if index == 0 {
+            println!("{prefix}{line}");
+        } else {
+            println!("{indent}{line}");
+        }
+    }
+}
+
 fn terminal_width() -> usize {
     std::env::var("COLUMNS")
         .ok()
@@ -3143,19 +3156,28 @@ fn print_tail_card(group: &[RecentDecision], render: &TailRender, full: bool) {
         if count > 1 {
             print_group_examples(group, detail_width);
         }
-        println!(
-            "  analysis {} via {}",
-            row.analysis_status.as_str(),
-            row.analysis_source
+        print_tail_field(
+            "analysis",
+            &format!(
+                "{} via {}",
+                row.analysis_status.as_str(),
+                row.analysis_source
+            ),
+            render.width,
         );
-        println!("  id       {}", row.detection_id);
-        println!("  cursor   {}", row.cursor);
+        print_tail_field("id", &row.detection_id, render.width);
+        print_tail_field("cursor", &row.cursor, render.width);
         if count > 1 {
-            println!("  grouped  {count} decisions in this window");
+            print_tail_field(
+                "grouped",
+                &format!("{count} decisions in this window"),
+                render.width,
+            );
         }
-        println!(
-            "  explain  securitai dashboard explain {}",
-            row.detection_id
+        print_tail_field(
+            "explain",
+            &format!("securitai dashboard explain {}", row.detection_id),
+            render.width,
         );
     } else {
         println!(
