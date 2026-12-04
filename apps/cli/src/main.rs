@@ -3473,7 +3473,7 @@ fn risk_band(score: f32) -> (&'static str, usize) {
 }
 
 fn risk_bar(filled: usize) -> String {
-    format!("{}{}", "#".repeat(filled), "·".repeat(10 - filled))
+    format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
 }
 
 fn risk_color(score: f32) -> &'static str {
@@ -3612,7 +3612,7 @@ mod tail_render_tests {
         assert_eq!(risk_band(55.0), ("GUARD", 6));
         assert_eq!(risk_band(92.0), ("HIGH", 9));
         assert_eq!(risk_bar(9).chars().count(), 10);
-        assert_eq!(risk_bar(9), "#########·");
+        assert_eq!(risk_bar(9), "█████████░");
     }
 
     #[test]
