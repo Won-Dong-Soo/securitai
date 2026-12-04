@@ -3328,7 +3328,8 @@ fn narrative_parts(event_type: &str, decision: PolicyDecision, summary: &str) ->
 }
 
 fn shorten_home(text: &str) -> String {
-    match std::env::var_os("HOME") {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match home {
         Some(home) => shorten_with_home(text, &home.to_string_lossy()),
         None => text.to_string(),
     }
@@ -3339,6 +3340,7 @@ fn shorten_with_home(text: &str, home: &str) -> String {
         return text.to_string();
     }
     text.replace(&format!("{home}/"), "~/")
+        .replace(&format!("{home}\\"), "~\\")
 }
 
 fn event_glyph(event_type: &str) -> &'static str {
@@ -3734,6 +3736,10 @@ mod tail_render_tests {
         assert_eq!(
             shorten_with_home("/Users/me2/work/a.ransom", "/Users/me"),
             "/Users/me2/work/a.ransom"
+        );
+        assert_eq!(
+            shorten_with_home("C:\\Users\\me\\work\\a.ransom", "C:\\Users\\me"),
+            "~\\work\\a.ransom"
         );
     }
 
