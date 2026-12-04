@@ -2992,14 +2992,23 @@ fn print_tail_compact(row: &RecentDecision, count: usize, last_at: i64, render: 
         decision
     };
     let (band, _) = risk_band(row.risk_score);
-    let rest = format!(
-        "  {:<5}  {:<5} {:>3.0}  {}",
-        row.protocol,
-        band,
-        row.risk_score,
-        clock_range(row.decided_at, last_at)
+    let time = clock_range(row.decided_at, last_at);
+    let rest_plain = format!(
+        "  {:<5}  {:<5} {:>3.0}  {:<8}",
+        row.protocol, band, row.risk_score, time
     );
-    let prefix_len = decision.chars().count() + rest.chars().count();
+    let rest = if render.color {
+        format!(
+            "  {:<5}  {} {:>3.0}  {:<8}",
+            row.protocol,
+            paint_risk(row.risk_score, band, true),
+            row.risk_score,
+            time
+        )
+    } else {
+        rest_plain.clone()
+    };
+    let prefix_len = decision.chars().count() + rest_plain.chars().count();
     let room = render.width.saturating_sub(prefix_len + 2).max(20);
     println!(
         "{}{}  {}",
@@ -3028,12 +3037,11 @@ fn print_tail_card(
     } else {
         clock_range(row.decided_at, last_at)
     };
+    let risk = format!("{} {:>3.0} [{}]", band, row.risk_score, risk_bar(filled));
     let rest = format!(
-        "  {:<5}  {} {:>3.0} [{}]  {}",
+        "  {:<5}  {}  {}",
         row.protocol,
-        band,
-        row.risk_score,
-        risk_bar(filled),
+        paint_risk(row.risk_score, &risk, render.color),
         time
     );
     println!(
@@ -3118,14 +3126,25 @@ fn narrative(row: &RecentDecision) -> String {
 fn narrative_parts(event_type: &str, decision: PolicyDecision, summary: &str) -> String {
     let noun = event_noun(event_type);
     let verb = decision_verb(decision);
+    let glyph = event_glyph(event_type);
     let detail = summary
         .strip_prefix(event_type)
         .unwrap_or(summary)
         .trim_start_matches([' ', ':']);
     if detail.is_empty() {
-        format!("{noun} {verb}")
+        format!("{glyph} {noun} {verb}")
     } else {
-        format!("{noun} {verb}  ·  {detail}")
+        format!("{glyph} {noun} {verb}  ·  {detail}")
+    }
+}
+
+fn event_glyph(event_type: &str) -> &'static str {
+    match event_type {
+        "file_created" | "file_modified" => "▤",
+        "process_execution" => "▶",
+        "dns_query" => "◎",
+        "http_request" | "http_response" | "api_request" | "network_connection" => "⇄",
+        _ => "•",
     }
 }
 
@@ -3249,6 +3268,22 @@ fn risk_band(score: f32) -> (&'static str, usize) {
 
 fn risk_bar(filled: usize) -> String {
     format!("{}{}", "#".repeat(filled), "·".repeat(10 - filled))
+}
+
+fn risk_color(score: f32) -> &'static str {
+    match risk_band(score).0 {
+        "HIGH" => "\x1b[1;31m",
+        "GUARD" => "\x1b[1;33m",
+        _ => "\x1b[2;37m",
+    }
+}
+
+fn paint_risk(score: f32, text: &str, enabled: bool) -> String {
+    if enabled {
+        format!("{}{text}\x1b[0m", risk_color(score))
+    } else {
+        text.to_string()
+    }
 }
 
 fn short_id(id: &str) -> String {
@@ -3408,12 +3443,21 @@ mod tail_render_tests {
                 PolicyDecision::Block,
                 "file_created path=/tmp/invoice.ransom"
             ),
-            "file creation blocked  ·  path=/tmp/invoice.ransom"
+            "▤ file creation blocked  ·  path=/tmp/invoice.ransom"
         );
         assert_eq!(
             narrative_parts("dns_query", PolicyDecision::Allow, "dns_query"),
-            "DNS query allowed"
+            "◎ DNS query allowed"
         );
+    }
+
+    #[test]
+    fn risk_paint_is_opt_in_and_keeps_the_plain_text_width() {
+        assert_eq!(event_glyph("file_created"), "▤");
+        assert_eq!(event_glyph("http_request"), "⇄");
+        assert!(paint_risk(92.0, "HIGH", true).contains("\x1b[1;31m"));
+        assert_eq!(paint_risk(92.0, "HIGH", false), "HIGH");
+        assert_eq!(paint_risk(8.0, "LOW", true), "\x1b[2;37mLOW\x1b[0m");
     }
 
     #[test]
