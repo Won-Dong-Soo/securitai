@@ -3236,6 +3236,15 @@ fn print_tail_card(group: &[RecentDecision], render: &TailRender, full: bool) {
                 &format!("{count} decisions in this window"),
                 render.width,
             );
+            print_tail_field(
+                "window",
+                &format!(
+                    "{} .. {}",
+                    chrono_like(row.decided_at),
+                    chrono_like(last_at)
+                ),
+                render.width,
+            );
         }
         print_tail_field(
             "explain",
