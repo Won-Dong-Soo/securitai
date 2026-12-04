@@ -2343,10 +2343,14 @@ async fn handle_dashboard(
                 };
                 print_wrapped(&header, render.width);
                 if visibility != TailVisibility::All || group_window_ms != 5000 {
-                    print_wrapped(
-                        &format!("mode {}  group {}ms", visibility.label(), group_window_ms),
-                        render.width,
-                    );
+                    let mut parts = Vec::new();
+                    if visibility != TailVisibility::All {
+                        parts.push(format!("mode {}", visibility.label()));
+                    }
+                    if group_window_ms != 5000 {
+                        parts.push(format!("group {group_window_ms}ms"));
+                    }
+                    print_wrapped(&parts.join("  "), render.width);
                 }
                 if render.tty {
                     println!("Ctrl-C to stop");
@@ -3046,9 +3050,10 @@ fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
     let (band, _) = risk_band(row.risk_score);
     let risk = paint_risk(row.risk_score, band, render.color);
     let first_line = format!(
-        "{}  {}  {:>3.0}  {}",
+        "{}  {}  {:<5}  {:>3.0}  {}",
         paint_decision(row.decision, &decision, render.color),
         risk,
+        row.protocol,
         row.risk_score,
         clock_range(row.decided_at, last_at)
     );
