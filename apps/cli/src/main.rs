@@ -3093,13 +3093,12 @@ fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
         decision
     };
     let (band, _) = risk_band(row.risk_score);
-    let risk = paint_risk(row.risk_score, band, render.color);
+    let risk = format!("{band:<5} {:>3.0}", row.risk_score);
     let first_line = format!(
-        "{}  {}  {:<5}  {:>3.0}  {}",
+        "{}  {}  {:<5}  {}",
         paint_decision(row.decision, &decision, render.color),
-        risk,
+        paint_risk(row.risk_score, &risk, render.color),
         row.protocol,
-        row.risk_score,
         clock_range(row.decided_at, last_at)
     );
     println!("{first_line}");
@@ -3147,11 +3146,11 @@ fn print_tail_compact(group: &[RecentDecision], render: &TailRender) {
         row.protocol, band, row.risk_score, time
     );
     let rest = if render.color {
+        let risk = format!("{band:<5} {:>3.0}", row.risk_score);
         format!(
-            "  {:<5}  {} {:>3.0}  {:<8}",
+            "  {:<5}  {}  {:<8}",
             row.protocol,
-            paint_risk(row.risk_score, band, true),
-            row.risk_score,
+            paint_risk(row.risk_score, &risk, true),
             time
         )
     } else {
