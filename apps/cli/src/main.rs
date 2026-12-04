@@ -2981,6 +2981,15 @@ fn print_wrapped(text: &str, width: usize) {
     }
 }
 
+fn short_reason(reason: &str) -> String {
+    reason
+        .replace(" is above the block threshold ", " > block ")
+        .replace(" above the block threshold ", " > block ")
+        .replace(" at or below the allow threshold ", " ≤ allow ")
+        .replace(" with sufficient confidence ", " · confidence ")
+        .replace(" is below ", " < ")
+}
+
 fn print_tail_field(label: &str, value: &str, width: usize) {
     let prefix = format!("  {label:<9}");
     let indent = " ".repeat(prefix.chars().count());
@@ -3048,10 +3057,11 @@ fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
     for line in wrap_text(&summary, render.width.saturating_sub(2)) {
         println!("  {line}");
     }
-    if !row.reason.is_empty() {
+    let reason = short_reason(&row.reason);
+    if !reason.is_empty() {
         println!(
             "  why  {}",
-            truncate_chars(&row.reason, render.width.saturating_sub(7).max(1))
+            truncate_chars(&reason, render.width.saturating_sub(7).max(1))
         );
     }
     println!("  id {}", short_id(&row.detection_id));
@@ -3147,9 +3157,10 @@ fn print_tail_card(group: &[RecentDecision], render: &TailRender, full: bool) {
     for line in wrap_text(&summary, detail_width) {
         println!("  {line}");
     }
-    if !row.reason.is_empty() {
+    let reason = short_reason(&row.reason);
+    if !reason.is_empty() {
         let reason_width = detail_width.saturating_sub(5);
-        for (index, line) in wrap_text(&row.reason, reason_width).iter().enumerate() {
+        for (index, line) in wrap_text(&reason, reason_width).iter().enumerate() {
             if index == 0 {
                 println!("  why  {line}");
             } else {
@@ -3643,6 +3654,26 @@ mod tail_render_tests {
         assert_eq!(
             narrative_parts("dns_query", PolicyDecision::Allow, "dns_query"),
             "◎ DNS query allowed"
+        );
+    }
+
+    #[test]
+    fn reasons_use_compact_comparisons() {
+        assert_eq!(
+            short_reason(
+                "risk 92.0 above the block threshold 80.0 with sufficient confidence 0.97"
+            ),
+            "risk 92.0 > block 80.0 · confidence 0.97"
+        );
+        assert_eq!(
+            short_reason("risk 0.0 at or below the allow threshold 15.0"),
+            "risk 0.0 ≤ allow 15.0"
+        );
+        assert_eq!(
+            short_reason(
+                "risk 92.0 is above the block threshold 80.0 but confidence 0.90 is below 0.95"
+            ),
+            "risk 92.0 > block 80.0 but confidence 0.90 < 0.95"
         );
     }
 
