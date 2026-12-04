@@ -3019,7 +3019,7 @@ fn print_tail_group(group: &[RecentDecision], render: &TailRender) {
         return;
     }
     match render.format {
-        ResolvedTailFormat::Compact if render.tty && render.width < 60 => {
+        ResolvedTailFormat::Compact if render.tty && render.width < 80 => {
             print_tail_narrow(group, render)
         }
         ResolvedTailFormat::Compact => print_tail_compact(group, render),
