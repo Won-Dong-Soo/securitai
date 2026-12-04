@@ -2342,6 +2342,12 @@ async fn handle_dashboard(
                     format!("SECURITAI TAIL  {}ms  {filter_label}", interval.as_millis())
                 };
                 print_wrapped(&header, render.width);
+                if visibility != TailVisibility::All || group_window_ms != 5000 {
+                    print_wrapped(
+                        &format!("mode {}  group {}ms", visibility.label(), group_window_ms),
+                        render.width,
+                    );
+                }
                 if render.tty {
                     println!("Ctrl-C to stop");
                 }
@@ -3323,6 +3329,16 @@ struct TailSession {
     last_alert_at: Option<i64>,
 }
 
+impl TailVisibility {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Quiet => "quiet",
+            Self::AlertsOnly => "alerts-only",
+        }
+    }
+}
+
 impl TailSession {
     fn record(&mut self, row: &RecentDecision) {
         self.observed += 1;
@@ -3349,13 +3365,18 @@ impl TailSession {
     }
 
     fn summary(&self, elapsed: Duration) -> String {
+        let last_block = self
+            .last_alert_at
+            .map(tail_clock)
+            .unwrap_or_else(|| "-".to_string());
         format!(
-            "session {}  observed {}  block {}  hold {}  allow {}",
+            "session {}  observed {}  block {}  hold {}  allow {}  last block {}",
             format_elapsed(elapsed),
             self.observed,
             self.block,
             self.hold,
-            self.allow
+            self.allow,
+            last_block
         )
     }
 }
