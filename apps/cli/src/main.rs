@@ -2318,6 +2318,7 @@ async fn handle_dashboard(
             let render = TailRender::resolve(format, color, visibility);
             let mut session = TailSession::default();
             let mut last_status = tokio::time::Instant::now();
+            let mut announced_waiting = false;
             if !json {
                 let filter_label = format!(
                     "protocol={} decision={}",
@@ -2411,8 +2412,13 @@ async fn handle_dashboard(
                     }
                 }
                 if !json {
+                    let mut printed = false;
                     for group in group_tail_rows(batch, group_window_ms) {
-                        print_tail_group(&group, &render);
+                        printed |= print_tail_group(&group, &render);
+                    }
+                    if !printed && !announced_waiting {
+                        print_wrapped("waiting for decisions...", render.width);
+                        announced_waiting = true;
                     }
                 }
                 cursor = batch_cursor;
@@ -3015,12 +3021,12 @@ fn terminal_width() -> usize {
         .unwrap_or(100)
 }
 
-fn print_tail_group(group: &[RecentDecision], render: &TailRender) {
+fn print_tail_group(group: &[RecentDecision], render: &TailRender) -> bool {
     let Some(first) = group.first() else {
-        return;
+        return false;
     };
     if !render.visible(first.decision) {
-        return;
+        return false;
     }
     match render.format {
         ResolvedTailFormat::Compact if render.tty && render.width < 80 => {
@@ -3029,7 +3035,8 @@ fn print_tail_group(group: &[RecentDecision], render: &TailRender) {
         ResolvedTailFormat::Compact => print_tail_compact(group, render),
         ResolvedTailFormat::Card => print_tail_card(group, render, false),
         ResolvedTailFormat::Full => print_tail_card(group, render, true),
-    }
+    };
+    true
 }
 
 fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
