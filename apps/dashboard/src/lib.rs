@@ -35,8 +35,9 @@ mod actions;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -45,6 +46,12 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const HEAD_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
+/// Diagnostics walk the whole database and audit chain; the dashboard polls
+/// every five seconds, so never repeat that work more often than this.
+const DIAGNOSTICS_TTL: Duration = Duration::from_secs(30);
+/// `models_report` loads and probes the NEXUS bundle. Reuse that result while
+/// the operator is on the models tab instead of reloading it every poll.
+const MODELS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct DashboardConfig {
@@ -76,6 +83,8 @@ pub struct Dashboard {
     config: DashboardConfig,
     requests: Arc<AtomicU64>,
     actions: actions::ActionRunner,
+    diagnostics_cache: Mutex<Option<(Instant, serde_json::Value)>>,
+    models_cache: Mutex<Option<(Instant, serde_json::Value)>>,
 }
 
 impl Dashboard {
@@ -89,6 +98,8 @@ impl Dashboard {
             config,
             requests: Arc::new(AtomicU64::new(0)),
             actions,
+            diagnostics_cache: Mutex::new(None),
+            models_cache: Mutex::new(None),
         }
     }
 
@@ -377,9 +388,7 @@ impl Dashboard {
 
         match path {
             "/api/status" => serde_json::to_value(self.engine.status().map_err(err)?).map_err(err),
-            "/api/diagnostics" => {
-                serde_json::to_value(self.engine.diagnostics().map_err(err)?).map_err(err)
-            }
+            "/api/diagnostics" => self.cached_diagnostics(),
             "/api/events" => {
                 let detections = storage.list_detections(limit).map_err(err)?;
                 let events = storage.list_events(limit).map_err(err)?;
@@ -414,7 +423,7 @@ impl Dashboard {
                     "transactions": storage.list_transactions(limit, &filter).map_err(err)?,
                 }))
             }
-            "/api/models" => Ok(models_report(self.engine.as_ref())),
+            "/api/models" => Ok(self.cached_models()),
             other if other.starts_with("/api/transactions/") => {
                 let id = &other["/api/transactions/".len()..];
                 let transaction = storage
@@ -429,6 +438,36 @@ impl Dashboard {
             }
             other => Err(format!("unknown endpoint '{other}'")),
         }
+    }
+
+    fn cached_diagnostics(&self) -> Result<serde_json::Value, String> {
+        let mut cache = self
+            .diagnostics_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, value)) = cache.as_ref() {
+            if at.elapsed() < DIAGNOSTICS_TTL {
+                return Ok(value.clone());
+            }
+        }
+        let value = serde_json::to_value(self.engine.diagnostics().map_err(err)?).map_err(err)?;
+        *cache = Some((Instant::now(), value.clone()));
+        Ok(value)
+    }
+
+    fn cached_models(&self) -> serde_json::Value {
+        let mut cache = self
+            .models_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((at, value)) = cache.as_ref() {
+            if at.elapsed() < MODELS_TTL {
+                return value.clone();
+            }
+        }
+        let value = models_report(self.engine.as_ref());
+        *cache = Some((Instant::now(), value.clone()));
+        value
     }
 }
 

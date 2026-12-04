@@ -18,10 +18,11 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
 /// Schema version this build understands.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_2: &str = include_str!("../migrations/002_transactions.sql");
+const MIGRATION_3: &str = include_str!("../migrations/003_query_indexes.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -104,7 +105,18 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         if !self.in_memory {
             // WAL keeps readers (dashboard, CLI) from blocking the engine.
-            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+            // The 8 MiB page cache and 64 MiB mapping cap keep a 7.5 GiB
+            // low-spec host bounded; SQLite's defaults are tuned for much
+            // larger databases. The WAL cap stops a long-running poll from
+            // accumulating checkpoints without bound.
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA cache_size = -8192;
+                 PRAGMA mmap_size = 67108864;
+                 PRAGMA wal_autocheckpoint = 512;
+                 PRAGMA journal_size_limit = 33554432;",
+            )?;
         }
         Ok(())
     }
@@ -154,6 +166,17 @@ impl Storage {
                 params![time::now_millis()],
             )?;
             tx.execute_batch("PRAGMA user_version = 2;")?;
+            tx.commit()?;
+        }
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current < 3 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(MIGRATION_3)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+                params![time::now_millis()],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 3;")?;
             tx.commit()?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;

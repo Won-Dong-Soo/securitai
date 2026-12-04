@@ -2237,8 +2237,10 @@ async fn handle_dashboard(
             alerts_only,
             no_summary,
         } => {
-            let engine = open_engine(db)?;
-            let storage = engine.storage();
+            // Tail only reads decisions. Opening the engine would load the AI,
+            // NEXUS and policy state and append an `engine.start` audit row,
+            // none of which a read-only follower needs.
+            let storage = open_storage(db)?;
             let limit = limit.clamp(1, 200);
             let interval = Duration::from_millis(interval_ms.max(200));
             let started = tokio::time::Instant::now();
