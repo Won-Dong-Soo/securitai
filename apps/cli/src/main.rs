@@ -3234,11 +3234,26 @@ fn narrative_parts(event_type: &str, decision: PolicyDecision, summary: &str) ->
         .strip_prefix(event_type)
         .unwrap_or(summary)
         .trim_start_matches([' ', ':']);
+    let detail = shorten_home(detail);
     if detail.is_empty() {
         format!("{glyph} {noun} {verb}")
     } else {
         format!("{glyph} {noun} {verb}  ·  {detail}")
     }
+}
+
+fn shorten_home(text: &str) -> String {
+    match std::env::var_os("HOME") {
+        Some(home) => shorten_with_home(text, &home.to_string_lossy()),
+        None => text.to_string(),
+    }
+}
+
+fn shorten_with_home(text: &str, home: &str) -> String {
+    if home.len() <= 1 {
+        return text.to_string();
+    }
+    text.replace(&format!("{home}/"), "~/")
 }
 
 fn event_glyph(event_type: &str) -> &'static str {
@@ -3585,6 +3600,18 @@ mod tail_render_tests {
         assert_eq!(
             narrative_parts("dns_query", PolicyDecision::Allow, "dns_query"),
             "◎ DNS query allowed"
+        );
+    }
+
+    #[test]
+    fn home_paths_are_shortened_without_partial_matches() {
+        assert_eq!(
+            shorten_with_home("/Users/me/work/a.ransom", "/Users/me"),
+            "~/work/a.ransom"
+        );
+        assert_eq!(
+            shorten_with_home("/Users/me2/work/a.ransom", "/Users/me"),
+            "/Users/me2/work/a.ransom"
         );
     }
 
