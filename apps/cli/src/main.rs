@@ -8,9 +8,9 @@
 use clap::Parser;
 use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
 use securitai_cli_spec::{
-    AgentCommand, AgentServiceCommand, Cli, Command, DashboardCommand, EventsCommand,
+    AgentCommand, AgentServiceCommand, Cli, ColorMode, Command, DashboardCommand, EventsCommand,
     LicenseCommand, ModelCommand, NetCommand, NexusCommand, PolicyCommand, ProxyCommand,
-    QuarantineCommand, RulesCommand, TcpCommand, TransactionsCommand, UpdateCommand,
+    QuarantineCommand, RulesCommand, TailFormat, TcpCommand, TransactionsCommand, UpdateCommand,
 };
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
@@ -23,6 +23,7 @@ use securitai_storage::{
     DecisionCursor, DecisionExplanation, DecisionFilter, LicenseCacheEntry, QuarantinedFileRecord,
     RecentDecision, TransactionFilter, TransactionRecord,
 };
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -2227,6 +2228,8 @@ async fn handle_dashboard(
             after,
             checkpoint,
             health,
+            format,
+            color,
         } => {
             let engine = open_engine(db)?;
             let storage = engine.storage();
@@ -2300,14 +2303,10 @@ async fn handle_dashboard(
                 .as_ref()
                 .and_then(|state| state.mac.clone());
             let mut previous_cursor = checkpoint_state.as_ref().map(|state| state.cursor);
+            let render = TailRender::resolve(format, color);
             if !json {
-                println!(
-                    "SECURITAI TAIL — polling every {}ms; new decisions are appended",
-                    interval.as_millis()
-                );
-                println!("Ctrl-C to stop");
-                println!(
-                    "filter protocol={} decision={}",
+                let filter_label = format!(
+                    "protocol={} decision={}",
                     if filter.protocols.is_empty() {
                         "all".to_string()
                     } else {
@@ -2319,6 +2318,16 @@ async fn handle_dashboard(
                         filter.decisions.join(",")
                     }
                 );
+                if render.width >= 80 {
+                    println!(
+                        "SECURITAI TAIL  poll {}ms  filter {filter_label}  format={}",
+                        interval.as_millis(),
+                        render.format.label()
+                    );
+                } else {
+                    println!("SECURITAI TAIL  {}ms  {filter_label}", interval.as_millis());
+                }
+                println!("Ctrl-C to stop");
                 if let Some(path) = checkpoint.as_deref() {
                     println!(
                         "checkpoint {}{}",
@@ -2341,10 +2350,6 @@ async fn handle_dashboard(
                         }
                     );
                 }
-                println!(
-                    "{:<19}  {:<6}  {:<12}  {:>5}  {:<8}  SUMMARY",
-                    "DECIDED", "PROTO", "DECISION", "RISK", "ANALYSIS"
-                );
             }
             let mut seen = std::collections::HashSet::new();
             loop {
@@ -2366,7 +2371,7 @@ async fn handle_dashboard(
                         if json {
                             println!("{}", serde_json::to_string(&row)?);
                         } else {
-                            print_tail_row(&row);
+                            print_tail_row(&row, &render);
                         }
                     }
                 }
@@ -2844,18 +2849,309 @@ fn handle_doctor(
     Ok(EXIT_OK)
 }
 
-fn print_tail_row(row: &RecentDecision) {
-    println!(
-        "{:<19}  {:<6}  {:<12}  {:>5.1}  {:<8}  {}",
-        chrono_like(row.decided_at),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedTailFormat {
+    Compact,
+    Card,
+    Full,
+}
+
+impl ResolvedTailFormat {
+    fn for_requested(requested: TailFormat, tty: bool, width: usize) -> Self {
+        match requested {
+            TailFormat::Auto if tty && width >= 80 => Self::Card,
+            TailFormat::Auto => Self::Compact,
+            TailFormat::Compact => Self::Compact,
+            TailFormat::Card => Self::Card,
+            TailFormat::Full => Self::Full,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Card => "card",
+            Self::Full => "full",
+        }
+    }
+}
+
+struct TailRender {
+    format: ResolvedTailFormat,
+    color: bool,
+    width: usize,
+}
+
+impl TailRender {
+    fn resolve(requested: TailFormat, color_mode: ColorMode) -> Self {
+        let tty = std::io::stdout().is_terminal();
+        let width = terminal_width();
+        let color = match color_mode {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => tty && std::env::var_os("NO_COLOR").is_none(),
+        };
+        Self {
+            format: ResolvedTailFormat::for_requested(requested, tty, width),
+            color,
+            width,
+        }
+    }
+}
+
+fn terminal_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|width| *width >= 40)
+        .unwrap_or(100)
+}
+
+fn print_tail_row(row: &RecentDecision, render: &TailRender) {
+    match render.format {
+        ResolvedTailFormat::Compact => print_tail_compact(row, render),
+        ResolvedTailFormat::Card => print_tail_card(row, render, false),
+        ResolvedTailFormat::Full => print_tail_card(row, render, true),
+    }
+}
+
+fn print_tail_compact(row: &RecentDecision, render: &TailRender) {
+    let decision = decision_token(row.decision);
+    let (band, _) = risk_band(row.risk_score);
+    let rest = format!(
+        "  {:<5}  {:<5} {:>3.0}  {}",
         row.protocol,
-        row.decision.as_str(),
+        band,
         row.risk_score,
-        row.analysis_status.as_str(),
-        row.summary
+        tail_clock(row.decided_at)
     );
+    let prefix_len = decision.chars().count() + rest.chars().count();
+    let room = render.width.saturating_sub(prefix_len + 2).max(20);
+    println!(
+        "{}{}  {}",
+        paint_decision(row.decision, &decision, render.color),
+        rest,
+        truncate_chars(&row.summary, room)
+    );
+}
+
+fn print_tail_card(row: &RecentDecision, render: &TailRender, full: bool) {
+    let decision = decision_token(row.decision);
+    let (band, filled) = risk_band(row.risk_score);
+    let rest = format!(
+        "  {:<5}  {} {:>3.0} [{}]  {}",
+        row.protocol,
+        band,
+        row.risk_score,
+        risk_bar(filled),
+        tail_clock(row.decided_at)
+    );
+    println!(
+        "{}{}",
+        paint_decision(row.decision, &decision, render.color),
+        rest
+    );
+
+    let detail_width = render.width.saturating_sub(4).max(20);
+    for line in wrap_text(&row.summary, detail_width) {
+        println!("  {line}");
+    }
     if !row.reason.is_empty() {
-        println!("    {}", row.reason);
+        let reason_width = detail_width.saturating_sub(5);
+        for (index, line) in wrap_text(&row.reason, reason_width).iter().enumerate() {
+            if index == 0 {
+                println!("  why  {line}");
+            } else {
+                println!("       {line}");
+            }
+        }
+    }
+
+    if full {
+        println!(
+            "  analysis {} via {}",
+            row.analysis_status.as_str(),
+            row.analysis_source
+        );
+        println!("  id       {}", row.detection_id);
+        println!("  cursor   {}", row.cursor);
+        println!(
+            "  explain  securitai dashboard explain {}",
+            row.detection_id
+        );
+    } else {
+        println!(
+            "  id {}  ·  use --format full for the full id and explain command",
+            short_id(&row.detection_id)
+        );
+    }
+}
+
+fn decision_token(decision: PolicyDecision) -> String {
+    let symbol = match decision {
+        PolicyDecision::Block => "■",
+        PolicyDecision::Hold => "▲",
+        PolicyDecision::Allow | PolicyDecision::AllowAndLog => "·",
+    };
+    format!("{symbol} {}", decision.as_str().to_ascii_uppercase())
+}
+
+fn decision_color(decision: PolicyDecision) -> &'static str {
+    match decision {
+        PolicyDecision::Block => "\x1b[1;31m",
+        PolicyDecision::Hold => "\x1b[1;33m",
+        PolicyDecision::AllowAndLog => "\x1b[2;36m",
+        PolicyDecision::Allow => "\x1b[2;37m",
+    }
+}
+
+fn paint_decision(decision: PolicyDecision, text: &str, enabled: bool) -> String {
+    if enabled {
+        format!("{}{text}\x1b[0m", decision_color(decision))
+    } else {
+        text.to_string()
+    }
+}
+
+fn risk_band(score: f32) -> (&'static str, usize) {
+    let score = score.clamp(0.0, 100.0);
+    let band = if score >= 70.0 {
+        "HIGH"
+    } else if score >= 40.0 {
+        "GUARD"
+    } else {
+        "LOW"
+    };
+    (band, (score / 10.0).round() as usize)
+}
+
+fn risk_bar(filled: usize) -> String {
+    format!("{}{}", "#".repeat(filled), "·".repeat(10 - filled))
+}
+
+fn short_id(id: &str) -> String {
+    let mut chars = id.chars();
+    let short: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if word_len > width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            let chars: Vec<char> = word.chars().collect();
+            for chunk in chars.chunks(width) {
+                lines.push(chunk.iter().collect());
+            }
+            continue;
+        }
+        let current_len = current.chars().count();
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current_len + 1 + word_len <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn tail_clock(millis: i64) -> String {
+    let stamp = chrono_like(millis);
+    let age = time::now_millis().saturating_sub(millis);
+    let (start, end) = if age > 86_400_000 { (5, 16) } else { (11, 19) };
+    stamp.get(start..end).unwrap_or(stamp.as_str()).to_string()
+}
+
+#[cfg(test)]
+mod tail_render_tests {
+    use super::*;
+
+    #[test]
+    fn auto_format_uses_terminal_and_width() {
+        assert_eq!(
+            ResolvedTailFormat::for_requested(TailFormat::Auto, true, 120),
+            ResolvedTailFormat::Card
+        );
+        assert_eq!(
+            ResolvedTailFormat::for_requested(TailFormat::Auto, true, 60),
+            ResolvedTailFormat::Compact
+        );
+        assert_eq!(
+            ResolvedTailFormat::for_requested(TailFormat::Auto, false, 120),
+            ResolvedTailFormat::Compact
+        );
+        assert_eq!(
+            ResolvedTailFormat::for_requested(TailFormat::Full, false, 60),
+            ResolvedTailFormat::Full
+        );
+    }
+
+    #[test]
+    fn risk_bands_and_bars_are_stable() {
+        assert_eq!(risk_band(0.0), ("LOW", 0));
+        assert_eq!(risk_band(55.0), ("GUARD", 6));
+        assert_eq!(risk_band(92.0), ("HIGH", 9));
+        assert_eq!(risk_bar(9).chars().count(), 10);
+        assert_eq!(risk_bar(9), "#########·");
+    }
+
+    #[test]
+    fn wrapping_respects_words_and_long_tokens() {
+        assert_eq!(wrap_text("one two three", 7), vec!["one two", "three"]);
+        assert_eq!(wrap_text("abcdefghij", 8), vec!["abcdefgh", "ij"]);
+    }
+
+    #[test]
+    fn truncation_and_short_ids_keep_width() {
+        assert_eq!(truncate_chars("abcdef", 4), "abc…");
+        assert_eq!(
+            short_id("8f2a91c4-1111-4111-8111-111111111111"),
+            "8f2a91c4…"
+        );
+        assert_eq!(short_id("short"), "short");
+    }
+
+    #[test]
+    fn colours_are_opt_in_per_decision() {
+        assert_eq!(decision_token(PolicyDecision::Block), "■ BLOCK");
+        assert!(paint_decision(PolicyDecision::Block, "■ BLOCK", true).contains("\x1b[1;31m"));
+        assert_eq!(
+            paint_decision(PolicyDecision::Block, "■ BLOCK", false),
+            "■ BLOCK"
+        );
     }
 }
 

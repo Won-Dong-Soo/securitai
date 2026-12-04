@@ -4,8 +4,28 @@
 //! the same binary, so a new subcommand, argument or possible value appears in
 //! the GUI without a second implementation.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TailFormat {
+    /// Pick card or compact from the terminal and its width.
+    Auto,
+    /// One decision per line.
+    Compact,
+    /// Decision-first two-to-four-line card.
+    Card,
+    /// Card plus analysis, full id and cursor.
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorMode {
+    /// Colour only on a terminal and when NO_COLOR is absent.
+    Auto,
+    Always,
+    Never,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -471,5 +491,11 @@ pub enum DashboardCommand {
         /// Write one JSON tail-health line to stderr on every poll.
         #[arg(long, alias = "stats")]
         health: bool,
+        /// Human-readable Tail layout.
+        #[arg(long, value_enum, default_value_t = TailFormat::Auto)]
+        format: TailFormat,
+        /// ANSI colour policy for human-readable Tail output.
+        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        color: ColorMode,
     },
 }
