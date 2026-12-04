@@ -70,26 +70,22 @@
 - 설치 시 digest가 없으면 엔진이 계산해 DB에 저장합니다. DB의 모든 규칙 행은 자체 검증 가능합니다.
 - `metadata.source`와 `metadata.license`는 감사·조사 목적의 기록입니다. 라이선스 문구를 검증하지는 않습니다.
 
-## 5. 내장 규칙 (28종: 비-HTTP 10 + HTTP 18)
+## 5. 내장 규칙 (47종: 비-HTTP 10 + HTTP 31 + SMB 6)
 
-| ID | 대상 | 위험도 | 동작 |
-|---|---|---|---|
-| `sec.test.known-bad-sha256` | 실행/파일 | 95 | block — EICAR 테스트 해시(실제 악성 피드 아님) |
-| `sec.exec.tmp-directory` | 실행 | 65 | review — `/tmp`, `/private/tmp`, `/var/folders` 실행 |
-| `sec.exec.osascript-shell` | 실행 | 48 | monitor — `osascript -e` |
-| `sec.file.double-extension` | 파일 | 82 | block — `.pdf.sh`, `.jpg.sh`, `.txt.command` 등 |
-| `sec.file.launch-agent-persistence` | 파일 | 55 | review — `/Library/LaunchAgents/*.plist` |
-| `sec.file.ssh-key-material` | 파일 | 72 | review — `/.ssh/id_*`, `authorized_keys` |
-| `sec.file.protected-user-data` | 파일 | 74 | review — Messages/Safari/Keychains/Mail |
-| `sec.http.sqli` | HTTP/API | 84 | block — `union select`, `' or '1'='1`, `sleep(` 등 |
-| `sec.http.xss` | HTTP/API | 82 | block — `<script`, `javascript:`, `onerror=`, `<svg onload` |
-| `sec.http.command-injection` | HTTP/API | 82 | block — `;curl `, `|sh`, `$(`, `` `id` ``, `/bin/bash -c` |
-| `sec.http.sensitive-path` | HTTP/API | 58 | review — `/.env`, `/wp-admin`, `/etc/passwd`, `/.git/` |
-| `sec.net.suspicious-dns` | DNS | 60 | review — `.onion`, `.top`, `.click`, 60자 이상 쿼리 |
-| `sec.net.suspicious-port` | 연결 | 68 | review — 1337/4444/6667/31337 + established |
-| `sec.behavior.process-spawn-burst` | 행동 | 62 | review — `process_spawn_burst` ≥ 20 |
+`engine/rules/assets/default-rules.json`에는 **47개 규칙과 640개 조건**이 들어 있습니다. 모든 규칙은 `enabled: true`로 로드되며, `securitai rules conflicts`가 같은 우선순위의 상반된 동작을 보고합니다.
 
-HTTP 가드레일 18종은 `scripts/expand_guardrails.py`가 `engine/rules/assets/default-rules.json`에 생성합니다. SQLi/XSS/CMDi/path traversal/SSRF/XXE/SSTI/LDAP/NoSQL/CRLF·null-byte/log4shell/shellshock/deserialization/webshell/scanner/sensitive-path/open-redirect를 포함하며 총 374 conditions입니다. 모든 HTTP 규칙은 요청 이벤트(`http_request`/`api_request`)에만 적용되고, 응답 본문의 정상적인 SQL 문서·localhost 링크를 공격으로 오판하지 않습니다.
+| 그룹 | 수 | ID |
+|---|---:|---|
+| 실행/파일/네트워크/행동 | 10 | `sec.test.known-bad-sha256`, `sec.exec.tmp-directory`, `sec.exec.osascript-shell`, `sec.file.double-extension`, `sec.file.launch-agent-persistence`, `sec.file.ssh-key-material`, `sec.file.protected-user-data`, `sec.net.suspicious-dns`, `sec.net.suspicious-port`, `sec.behavior.process-spawn-burst` |
+| HTTP 주입 | 19 | `sec.http.sqli`, `sec.http.sqli-disguised`, `sec.http.response.sqli`, `sec.http.sqli-cookie`, `sec.http.xss`, `sec.http.command-injection`, `sec.http.command-injection-disguised`, `sec.http.command-injection-obfuscated`, `sec.http.path-traversal`, `sec.http.ssrf`, `sec.http.xxe`, `sec.http.ssti`, `sec.http.ldap-injection`, `sec.http.nosql-injection`, `sec.http.crlf-injection`, `sec.http.log4shell`, `sec.http.shellshock`, `sec.http.deserialization`, `sec.http.webshell` |
+| HTTP 경로/세션/API | 12 | `sec.http.scanner`, `sec.http.sensitive-path`, `sec.http.open-redirect`, `sec.http.jwt-alg-none`, `sec.http.jwt-kid-traversal`, `sec.http.prototype-pollution`, `sec.http.jwt-forged-claims`, `sec.http.json-duplicate-key`, `sec.http.hpp-duplicate-query`, `sec.http.forwarded-host-address`, `sec.http.forwarded-url-admin`, `sec.http.graphql-abuse` |
+| SMB | 6 | `sec.smb.admin-share-executable`, `sec.smb.shadow-copy-enumeration`, `sec.smb.fsrvp-shadow-copy`, `sec.smb.pass-the-hash`, `sec.smb.service-pipe`, `sec.smb.smb1-legacy` |
+
+- **BLOCK**: SQLi/XSS/CMDi/traversal/SSRF/XXE/SSTI/LDAP/NoSQL/CRLF, Log4Shell, Shellshock, 역직렬화, webshell, 이중 확장자, EICAR 테스트 해시, 관리 공유 실행 파일 등.
+- **REVIEW**: 임시 디렉터리 실행, `osascript -e`, LaunchAgent 지속성, SSH 키 접근, 보호된 사용자 데이터, 의심 DNS/포트, 프로세스 폭주, SMB 섀도 복사본·서비스 파이프·pass-the-hash·SMB1.
+- **MONITOR**: `sec.exec.osascript-shell`처럼 기본 정책이 차단까지 가지 않는 낮은 위험 신호.
+
+HTTP 규칙 31종은 `http_request`/`api_request`에 적용됩니다. 응답 본문의 정상적인 SQL 문서나 localhost 링크를 공격으로 오판하지 않도록, 요청/응답 방향과 정규화된 페이로드를 구분합니다. JSON 본문과 인증 제출은 semantic 모델에서 제외하고 결정적 규칙이 담당합니다. 쿠키는 세션 ID 과적합을 막기 위해 semantic 문서에서 제외하며, 쿠키 페이로드는 `sec.http.sqli-cookie` 같은 명시적 규칙이 검사합니다.
 
 규칙 라이브러리는 `engine/rules/assets/default-rules.json`에 있고 바이너리에 포함됩니다. 첫 부트스트랩 시 DB에 설치되며, 이후에는 DB가 기준입니다.
 
@@ -101,6 +97,8 @@ HTTP 가드레일 18종은 `scripts/expand_guardrails.py`가 `engine/rules/asset
 
 ```bash
 cargo run -p securitai-cli -- --db /tmp/demo.db rules test examples/events/malicious-sqli.json
+cargo run -p securitai-cli -- --db /tmp/demo.db rules conflicts
+cargo run -p securitai-cli -- --db /tmp/demo.db rules list
 ```
 
 출력은 검사한 규칙 수, 매칭된 규칙, 각 조건의 판단 근거(`field=value op literal -> match`)입니다.

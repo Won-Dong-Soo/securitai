@@ -132,7 +132,7 @@ securitai --json --db /tmp/demo.db scan ./README.md
 ```json
 {
   "event": { "event_id": "…", "event_type": "file_modified", "features": { "path": "…", "sha256": "…" } },
-  "evaluation": { "inspected_rules": 14, "matches": [ { "rule_id": "…", "risk_score": 82, "action": "block" } ] },
+  "evaluation": { "inspected_rules": 31, "matches": [ { "rule_id": "…", "risk_score": 82, "action": "block" } ] },
   "assessment": {
     "risk_score": 84.0, "confidence": 0.72, "uncertainty": 0.28,
     "evidence": [ { "origin": "rule:sec.http.sqli", "detail": "…", "weight": 0.84 } ],
@@ -149,15 +149,26 @@ securitai --json --db /tmp/demo.db scan ./README.md
 
 | 명령 | 목적 |
 |---|---|
+| `events list/ingest/export/prune` | 이벤트 조회, JSON 인제스트, DB 전체 JSON 내보내기, 보존 기간 적용 |
+| `rules list/test/conflicts/install/enable/disable` | 내장·사용자 규칙 47종 조회, 이벤트 평가, 충돌 검사, 설치·활성화 |
 | `agent run --watch <dir> [--duration N]` | FSEvents + `ps` 관찰 에이전트(관찰 모드). `--json`은 `AgentSummary` |
+| `agent service install/status/uninstall` | macOS LaunchAgent plist 생성·확인·제거. 자동 로드하지 않음 |
 | `quarantine add/list/restore/delete` | 수동 격리(복사 + 해시 검증), 복원, 폐기 |
 | `incidents [--limit N]` | 사건 그룹 목록(`IncidentRecord`) |
-| `proxy run --listen --upstream [--duration N]` | HTTP 역프록시. block→403, hold→통과·기록 |
+| `proxy run --listen --mode forward\|reverse --upstream` | HTTP 프록시. block→403, hold→통과·기록, 엔진 실패→503 |
+| `proxy run --observe` | 차단하지 않고 기록(BLOCK→HOLD) |
+| `proxy run --mitm-host <host> --ca-dir <dir>` | 지정 호스트만 opt-in HTTPS TLS 종단 |
+| `proxy ca --ca-dir <dir>` | 검사 CA 인증서 경로 확인(자동 설치 없음) |
+| `tcp run --listen --upstream [--observe] [--smb]` | 평문 TCP 게이트웨이. 기본 enforce, BLOCK 시 연결 종료 |
 | `net dns --listen --upstream [--duration N]` | 로컬 DNS 포워더. block→NXDOMAIN |
 | `net connections [--scan]` | TCP 연결 수집(+엔진 평가) |
+| `transactions list/show` | 양방향 결정이 포함된 트랜잭션 조회 |
+| `nexus status/verify` | A–F ONNX 번들 로드·해시·1회 추론 확인 |
 | `license status/activate/deactivate/issue` | 라이선스 상태·설치·해제·개발 키 발급 |
 | `update check/apply/rollback/sign-dev` | 서명 매니페스트 검증, 적용, 롤백 |
 | `dashboard run --listen [--duration N]` | loopback 대시보드(조회 + 모든 CLI 명령 제어) |
+| `dashboard tail [--limit N] [--alerts-only]` | 저장소 폴링으로 최근 결정 추적. `--after`/`--checkpoint`로 이어읽기 |
+| `dashboard explain <id>`, `doctor`, `snapshot` | 결정 근거·감사, DB/체크포인트/관찰 상태, 브라우저 없는 요약 |
 
 종료 코드: `0` 성공, `1` 오류, `3` 이 단계에서 미구현된 명령(현재 CLI 명령 중 해당 없음; 비-macOS `agent service`만 3).
 
@@ -165,15 +176,17 @@ securitai --json --db /tmp/demo.db scan ./README.md
 
 | 명령 | 설명 |
 |---|---|
-| `model status [--models DIR]` | 번들 버전·특징 수·클래스·아티팩트별 서빙 상태·게이트 안내 |
-| `model score <event.json>` | HTTP 이벤트 1건을 모델로 채점 (라벨, 위험도, 확률 14개) |
-| `model verify [--models DIR]` | 저장된 sklearn 기준 출력으로 패리티 재생, 실패 시 종료 코드 1 |
+| `model status [--models DIR]` | 현재 번들 버전·특징 수·클래스·아티팩트별 서빙 상태·게이트 안내 |
+| `model score <event.json>` | HTTP 이벤트 1건을 `ai-http-semantic`으로 채점 (라벨, 위험도, 확률) |
+| `model verify [--models DIR]` | 레거시 `models/export`의 sklearn 기준 출력으로 패리티 재생, 실패 시 종료 코드 1 |
+| `nexus status [--bundle DIR]` | NEXUS A–F 모델별 로드 여부·적용 범위·한계 |
+| `nexus verify [--bundle DIR]` | 번들 해시와 실행 가능한 모든 모델의 1회 추론 지연 |
 
-`model status/score/verify`는 진단 명령이라 라이선스 없이도 동작합니다. 엔진 파이프라인에 모델이 실제로 참여하려면 번들 설정 **그리고** AI를 허용하는 라이선스가 필요합니다.
+`model status/score/verify`와 `nexus status/verify`는 진단 명령이라 라이선스 없이도 동작합니다. 엔진 파이프라인에 모델이 실제로 참여하려면 번들 설정 **그리고** AI를 허용하는 라이선스가 필요합니다. 현재 HTTP semantic 모델은 `http-logistic-3.0`(53,737 weights, threshold 0.9422, AI-only block 0.999814)이고, TCP/SMB 모델은 각각 `tcp-logistic-20261206`(24,844 weights, 0.76), `smb-structural-20261207`(58 weights, 0.5)입니다.
 
 ## 3. 로컬 HTTP API — 대시보드 (구현)
 
-`securitai dashboard run`은 loopback에만 바인딩하는 HTTP/1.1 서버입니다. 조회 화면과 더불어, CLI 명령 트리 전체를 `POST /api/actions`로 실행합니다. 카탈로그는 `securitai-cli-spec`의 clap 정의에서 생성되므로 **새 명령·인자는 재구현 없이 자동으로 UI에 노출**됩니다.
+`securitai dashboard run`은 loopback에만 바인딩하는 HTTP/1.1 서버입니다. 조회 화면과 더불어, CLI 명령 트리 전체를 `POST /api/actions`로 실행합니다. 카탈로그는 `securitai-cli-spec`의 clap 정의에서 생성되므로 **새 명령·인자는 재구현 없이 자동으로 UI에 노출**됩니다. `/api/diagnostics`와 `/api/models`는 30초 TTL 캐시를 사용해 대시보드의 5초 폴링이 매번 전체 무결성 검사와 NEXUS probe를 실행하지 않게 합니다.
 
 | 메서드 | 경로 | 인증 | 목적 |
 |---|---|---|---|

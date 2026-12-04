@@ -212,7 +212,7 @@ securitai --ai-only proxy run   # HTTP 판단을 AI만으로 (규칙 미사용)
 
 ## 모델과 판정 경로
 
-- **HTTP semantic**: 페이로드 전용 L2 로지스틱 모델(2–5 character n-gram). 헤더·쿠키는 semantic 문서에서 제외해 세션 ID 과적합을 막고, 쿼리·본문이 없는 path-only 요청은 판단하지 않습니다.
+- **HTTP semantic**: 페이로드 전용 L2 로지스틱 모델(`http-logistic-3.0`, 2–5 character n-gram, 53,737 weights, threshold 0.9422, AI-only block 0.999814). 헤더·쿠키·JSON 본문·인증 제출은 semantic 문서에서 제외해 세션 ID 과적합을 막고, 쿼리·본문이 없는 path-only 요청은 판단하지 않습니다.
 - **HTTP 규칙**: 31종 HTTP 규칙이 SQLi, XSS, traversal, command injection, SSRF, XXE, SSTI, LDAP/NoSQL, CRLF, Log4Shell, Shellshock, 역직렬화, webshell, JWT, HPP, prototype pollution, GraphQL abuse 등을 담당합니다.
 - **TCP semantic**: client → server 평문 payload만 채점하는 임베디드 로지스틱 모델. 실제 운영 프로토콜 분포로 재검증하기 전에는 `--observe`를 권장합니다.
 - **SMB structural**: SMB 파서가 만든 구조화 feature만 사용합니다. 원시 바이너리나 파일 본문은 보지 않으며, 명령·share 종류·경로/확장자·access mask·create disposition·IOCTL·NTLMSSP 형태와 연결 단위 sequence를 사용합니다.
@@ -233,6 +233,10 @@ securitai --ai-only proxy run   # HTTP 판단을 AI만으로 (규칙 미사용)
 - 최종 측정 전 회차에서 미탐 7건이 있었고, 원인은 탐지기가 아니라 벤치마크 생성기의 폼 필드 덮어쓰기 버그였습니다. 수정 후 해당 7건과 나머지 10건을 개별 재전송해 모두 403을 확인했습니다.
 - 정상 3,000건에는 로그인 폼, OAuth 동의, refresh 토큰, API 키, 서명된 JWT, 파일 업로드/다운로드, 견적·세관·CSV·GraphQL 정상 쿼리를 포함했습니다.
 - 대기시간은 mac → NAS LAN 왕복과 프록시 검사를 포함합니다. 동시성 24에서 약 37초였습니다.
+
+### 모델 단독 held-out (`metrics.json`)
+
+HTTP semantic 단독 기준으로 공격 **1,660/1,665 = 99.70%**, 정상 오탐 **0/3,178 = 0.00%**입니다. AI-only block 임계값 0.999814는 정상 2,482건에서 오탐 0으로 보정했습니다(518건 스코어 불가 제외). 아래 위장 공격 수치는 규칙을 결합한 별도 코퍼스입니다.
 
 ### 위장 공격 held-out
 

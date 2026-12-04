@@ -79,6 +79,8 @@
 - DNS: `query`, `query_len`, `query_type`, `response_code`
 - 행동: `behavior`, `count`, `window_ms`, `related_event_ids`
 
+게이트웨이 전용 키(`semantic`, `transaction_id`, `protocol`, `body_length`, `smb_direction`, `smb_command`, `smb_opaque`, `smb_share`, `smb_path`, `smb_access`)는 `features`의 열린 집합으로 전달되며 core 검증이 필수로 요구하지 않습니다. `semantic`은 쿼리·폼·본문 페이로드의 디코딩/base64 뷰이며, 경로·헤더·쿠키는 포함하지 않습니다.
+
 민감 키(`authorization`, `cookie`, `password`, `token`, `secret`, `api_key`, `private_key`, `session_id`, `card_number`, `cvv`, `ssn` 등)는 **저장 직전** `[redacted]`로 치환됩니다. 규칙 분석은 원본 값으로 수행됩니다.
 
 ## 5. 직렬화 규칙

@@ -3,12 +3,15 @@
 ## 1. 모듈 의존성
 
 ```
-apps/cli ──► engine/runtime ──► engine/storage ──► engine/policy ──► engine/risk ──► engine/rules ──► engine/core
-                    │                                                                                      ▲
-                    ├──► engine/event ─────────────────────────────────────────────────────────────────────┘
-                    ├──► engine/rules
-                    ├──► engine/risk
-                    └──► engine/policy
+apps/cli / apps/dashboard / apps/desktop
+  ├─► apps/cli-spec
+  └─► engine/runtime
+        ├─► engine/rules / risk / policy / storage / context / nexus
+        └─► engine/core
+
+web-module/proxy ─► engine/runtime / web-module/middleware
+adapters/* ─► engine/core
+agents/* ─► engine/runtime
 ```
 
 - 의존 방향은 한쪽(위 → 아래)뿐이며 순환은 없습니다.
@@ -43,7 +46,7 @@ producer(adapter / CLI / 파일 스캔)
               events + detections (트랜잭션), 제한적 결정은 해시 체인 감사 로그에도 기록
 ```
 
-⑨ 단계(OS 적용)는 존재하지 않습니다. **관찰 모드**이며 `EnforcementMode::Enforce`는 부트스트랩에서 거부됩니다. 결정을 실제로 소비하는 곳은 두 프록시(HTTP 403, DNS NXDOMAIN)와 명시적 사용자 명령(`quarantine add`)뿐입니다.
+⑨ OS 실행 전 차단은 존재하지 않습니다. **관찰 모드**이며 `EnforcementMode::Enforce`는 부트스트랩에서 거부됩니다. 결정을 실제로 소비하는 곳은 HTTP 프록시(403), TCP 게이트웨이(연결 종료), DNS 프록시(NXDOMAIN), 명시적 사용자 명령(`quarantine add`)입니다.
 
 ## 3. 위험도 집계 (평균이 아님)
 
@@ -80,9 +83,12 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 - `RuleAction::Block`은 근거(위험도)를 제공하고, 최종 결정은 정책 엔진이 내립니다. 규칙의 `risk_score`는 정책 임계값과 정합해야 합니다(내장 규칙의 block 규칙은 모두 82 이상).
 - Premium 전용 `advanced` 정책은 entitlement가 허용할 때만 적용되고, 무시된 경우 `advanced_ignored: true`로 응답과 로그에 남습니다.
 
-## 5. 저장소 스키마 (schema v1)
+## 5. 저장소 스키마 (schema v3)
 
 `events`, `detections`, `rules`, `policies`, `incidents`, `quarantined_files`, `device_info`, `license_cache`, `model_registry`, `audit_logs`, `application_settings` + `schema_migrations`.
+
+- v3 마이그레이션은 tail 필터용 인덱스 `idx_detections_decision_decided_at`, `idx_detections_event`, `idx_events_type_timestamp`를 추가합니다.
+- SQLite 연결은 저사양 호스트에 맞춰 `cache_size=-8192`(8MiB), `mmap_size=64MiB`, `wal_autocheckpoint=512`, `journal_size_limit=32MiB`로 제한합니다.
 
 - 마이그레이션은 `PRAGMA user_version`과 `schema_migrations` 테이블을 함께 사용합니다. 이 빌드보다 최신 스키마를 만나면 조용히 열지 않고 오류를 냅니다.
 - `detections.event_id`는 `ON DELETE CASCADE`이므로 보존 기간 정리가 이벤트와 탐지를 함께 삭제합니다.
@@ -97,10 +103,10 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 |---|---|---|
 | Endpoint Security (`com.apple.developer.endpoint-security.client`) | Apple에 **승인 요청**해야 하는 entitlement. 승인 없으면 `es_new_client`가 `ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED`로 실패. 시스템 확장(sysext) 패키징, notarization, root 실행 필요 | **미보유**. 실제 실행 전 차단은 구현하지 않았고, 코드에도 가정하지 않았음 |
 | FSEvents / `libproc` | 별도 entitlement 없음. 파일 변경 관찰·프로세스 목록 조회만 가능(차단 불가) | Phase 2에서 **구현**(관찰 에이전트) |
-| Network Extension (`com.apple.developer.networking.networkextension`) | 유료 개발자 계정으로 사용 가능(현재 별도 승인 절차 없음). macOS에서 app extension은 App Store 전용, system extension은 Developer ID 공증 필요. `content-filter-provider`, `app-proxy-provider` 등 용도별 값 지정 | **미구현**(Phase 4) |
+| Network Extension (`com.apple.developer.networking.networkextension`) | 유료 개발자 계정으로 사용 가능(현재 별도 승인 절차 없음). macOS에서 app extension은 App Store 전용, system extension은 Developer ID 공증 필요. `content-filter-provider`, `app-proxy-provider` 등 용도별 값 지정 | **미구현**(Phase 4: 시스템 전역 필터) |
 | Full Disk Access | 사용자가 시스템 설정에서 부여. 프로그래밍 방식으로 얻을 수 없음 | 미요청 |
 
-개인용 macOS 에이전트가 모든 HTTPS 내용을 자동으로 볼 수 있다고 가정하지 않습니다. 웹 보호는 역프록시(`web-module/proxy`)와 애플리케이션 미들웨어 진입점(검사 지점이 명확한 곳)에서 담당하며, 평문 HTTP만 검사합니다. TLS 종단은 운영자 배포 결정으로 남겼습니다.
+개인용 macOS 에이전트가 모든 HTTPS 내용을 자동으로 볼 수 있다고 가정하지 않습니다. 웹 보호는 프록시(`web-module/proxy`)와 애플리케이션 미들웨어 진입점(검사 지점이 명확한 곳)에서 담당합니다. 평문 HTTP는 기본 검사하고, HTTPS는 `proxy run --mitm-host`로 지정한 호스트만 로컬 CA로 TLS 종단해 검사합니다. CA 인증서는 자동 설치·신뢰 등록하지 않으며, MITM을 쓰지 않는 HTTPS는 검사 범위 밖입니다.
 
 ## 7. 확장성 (Windows / Linux)
 
@@ -117,7 +123,7 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | `apps/desktop` | Tauri v2 데스크톱 콘솔. macOS `cargo check` 검증, Windows NSIS/MSI 설정(`tauri.windows.conf.json`), CLI sidecar 포함. Windows 번들은 Windows 호스트에서 빌드 |
 | `engine/core`, `event`, `rules`, `policy`, `risk`, `storage` | 구현 |
 | `engine/context` | 구현 (상한/TTL 문맥, 폭주 탐지, 사건 그룹화) |
-| `engine/inference` | `engine/ai`로 구현 (TF-IDF·수치·원-핫·OvR 추론, 번들 SHA-256 검증) |
+| `engine/inference` | `engine/ai`로 구현 (HTTP semantic + TCP + SMB + NEXUS A–F, 번들 SHA-256 검증) |
 | `engine/enforcement` | 구현 (capability 정직 보고 + 복사 기반 격리. 실행 전 차단 훅은 없음) |
 | `engine/runtime` | 계획서에 없음 — 조합 루트로 추가 |
 | `adapters/file` | 구현 (FSEvents 감시, 필터, 이벤트 매핑) |
@@ -127,10 +133,10 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 | `agents/macos`, `linux` | 구현 (관찰 전용) |
 | `agents/windows` | 관찰 구현(`notify` + `tasklist /fo csv`). Windows 빌드에서만 capability를 주장하며 실제 하드웨어 미검증 |
 | `web-module/middleware` | 구현 (HTTP 파서/정규화, WAF 코어) |
-| `web-module/proxy` | 구현 (역프록시. 평문 HTTP만, TLS 종단 없음) |
+| `web-module/proxy` | 구현 (HTTP forward/reverse, opt-in TLS MITM, block→403, 평문 TCP 게이트웨이) |
 | `licensing` | 구현 (Ed25519 라이선스, 기기 바인딩, 오프라인 유예) |
 | `update` | 구현 (서명 검증, 스테이징 검증, 원자적 교체/롤백. 다운로드 없음) |
-| `model-runtime` | **부분 구현** (임시 sklearn 모델만. `extra_trees`, network anomaly, behaviour extractor 미서빙) |
+| `model-runtime` | **부분 구현** (`ai-http-semantic`, `ai-tcp-semantic`, `ai-smb-structural`, NEXUS A–F 서빙. network anomaly·behavior extractor 미서빙) |
 | `scripts/install.sh`, `scripts/uninstall.sh` | 구현 (사용자 prefix 설치, sudo 불필요) |
 | `agents/macos/src/service.rs` | 구현 (LaunchAgent plist 생성 + `plutil -lint`. 자동 로드 없음) |
 | `tests` | 구현 (integration / security / performance) |
@@ -138,21 +144,20 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 
 ### 로컬 AI 추론 (`engine/ai`)
 
-joblib은 런타임에 읽지 않습니다. `scripts/export_models.py`가 sklearn 모델을 한 번 읽어 다음을 `models/export/`에 기록합니다: 어휘 20,000개, IDF, 원-핫 카테고리 184,130개, OvR 계수 14×204,140(f64), 매니페스트(SHA-256). Rust는 이 번들만 읽습니다.
+현재 HTTP 판단은 `models/ai-http-semantic/model.json`을 `include_str!`로 포함한 **`http-logistic-3.0`**입니다. 2–5 character n-gram, **53,737 weights**, threshold 0.9422, AI-only block threshold 0.999814입니다. 입력은 `features.semantic`(쿼리·폼·본문의 디코딩/base64 뷰)만이며 method·path·헤더·쿠키·JSON 본문·인증 제출은 보지 않습니다. path-only 요청은 abstain합니다.
 
 ```
-SecurityEvent ─► EventRow(24컬럼) ─┬─ 텍스트 13열 조합 ─► TF-IDF 20,000
-                                  ├─ 수치 5열 ─► median + indicator + scale (10)
-                                  └─ 범주 6열 ─► most_frequent + one-hot (184,130)
-                                                    └─► OvR LR 14 ─► P(class)
+SecurityEvent ─► features.semantic ─► 2–5 char n-gram ─► L2 logistic ─► P(attack)
 ```
 
-- 위험도 = `100 × (1 − P(normal))`, 신뢰도 = 최대 클래스 확률. 모델 신뢰도 0.65 → 모델 단독 최대 65점, **block(80) 불가**.
-- HTTP 요청 이벤트 외에는 0점·신뢰도 0을 반환해 집계에 영향을 주지 않습니다.
-- Premium은 `EngineConfig.models_dir`/`nexus_bundle`이 비어 있으면 기본 경로의 정적 AI와 NEXUS 번들을 자동으로 로드합니다. 규칙 전용 실행은 `--no-ai`(=`SECURITAI_NO_AI`)를 명시한 경우뿐입니다. 상태는 `AiState::{Active, Locked, Disabled, Failed}`로 `status.ai`·`diagnostics.notes`·`engine.model` 감사 항목에 남고, NEXUS는 `status.nexus`에 별도로 남습니다.
+- 위험도 = `100 × P(attack)`, 신뢰도 = `positive_confidence`(0.90). 0.999814 이상이면 AI-only block이 가능하고, 그 미만은 hold/allow 경로로 내려갑니다. block 임계값은 정상 2,482건에서 오탐 0으로 보정했습니다(518건 스코어 불가 제외).
+- HTTP 요청/API 이벤트 외에는 0점·신뢰도 0을 반환해 집계에 영향을 주지 않습니다.
+- TCP는 `ai-tcp-semantic`(24,844 weights, threshold 0.76), SMB는 `ai-smb-structural`(58 weights, 76 features, threshold 0.5)을 각각 `include_str!`로 포함합니다. 게이트웨이는 규칙 + 모델을 함께 사용하고, 해석할 수 없는 chunk에서는 모델이 abstain합니다.
+- NEXUS A–F는 `models/nexus/nexus_bundle.json`을 ONNX Runtime으로 실행합니다. `nexus status`는 로드·적용 범위·한계를, `nexus verify`는 해시와 1회 추론을 확인합니다.
+- 레거시 `models/export`는 14-class static bundle이며 `model verify` 패리티용입니다. 현재 HTTP semantic 경로와 별개이고, `static_classifier.joblib`은 런타임에서 읽지 않습니다.
+- Premium은 `EngineConfig.models_dir`/`nexus_bundle`이 비어 있으면 기본 경로의 번들을 자동으로 로드합니다. 규칙 전용 실행은 `--no-ai`(=`SECURITAI_NO_AI`)를 명시한 경우뿐입니다. 상태는 `AiState::{Active, Locked, Disabled, Failed}`로 `status.ai`·`diagnostics.notes`·`engine.model` 감사 항목에 남고, NEXUS는 `status.nexus`에 별도로 남습니다.
 - 패리티: `model verify`가 sklearn 1.9.1 기준 5행을 재생해 확률(≤1e-6)과 첫 행 희소 벡터(≤1e-9)를 비교합니다. 현재 최대 편차는 각각 2.2e-16 / 4.4e-16입니다.
-- 확률 정규화 차이: sklearn의 OvR은 **single-label multiclass**일 때만 시그모이드를 행 합으로 나누고, multilabel(서빙 모델)은 원값을 돌려줍니다. 번들의 `classifier.probability_normalization`(`row`/`none`)을 읽어 두 경우를 모두 재현합니다. 이 차이는 커밋된 픽스처 테스트가 처음 잡아냈습니다.
-- 테스트는 저장소에 커밋된 28KB 픽스처(`engine/ai/tests/fixtures/http-bundle`, `scripts/make_test_fixture.py`로 생성)로 상시 수행하고, 4.4GB joblib 기반 프로덕션 번들 패리티는 `cargo test -p securitai-ai --lib -- --ignored`로 명시 실행합니다.
+- 테스트는 저장소에 커밋된 28KB 픽스처(`engine/ai/tests/fixtures/http-bundle`, `scripts/make_test_fixture.py`로 생성)로 상시 수행하고, 4.4GB joblib 기반 레거시 번들 패리티는 `cargo test -p securitai-ai --lib -- --ignored`로 명시 실행합니다.
 
 ### 감사 로그 헤드 고정
 
@@ -176,5 +181,5 @@ web proxy     ─┼──► SecurityEvent ──► validate → dedup → que
 DNS proxy     ─┤                                                   │
 netstat 수집  ─┘                                                   ├─► storage (events/detections/audit)
                                                                    ├─► engine/context (문맥·폭주·사건)
-                                                                   └─► 웹 프록시 / DNS 프록시가 그 결정을 소비
+                                                                   └─► 웹/TCP/DNS 게이트웨이가 그 결정을 소비
 ```
