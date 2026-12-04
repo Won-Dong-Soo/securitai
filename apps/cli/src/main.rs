@@ -2335,15 +2335,11 @@ async fn handle_dashboard(
                         filter.decisions.join(",")
                     }
                 );
-                let header = if render.width >= 80 {
-                    format!(
-                        "SECURITAI TAIL  poll {}ms  filter {filter_label}  format={}",
-                        interval.as_millis(),
-                        render.format.label()
-                    )
-                } else {
-                    format!("SECURITAI TAIL  {}ms  {filter_label}", interval.as_millis())
-                };
+                let header = format!(
+                    "SECURITAI TAIL  poll {}ms  filter {filter_label}  format={}",
+                    interval.as_millis(),
+                    render.format.label()
+                );
                 print_wrapped(&header, render.width);
                 if visibility != TailVisibility::All
                     || group_window_ms != 5000
@@ -2954,6 +2950,7 @@ impl ResolvedTailFormat {
     fn for_requested(requested: TailFormat, tty: bool, width: usize) -> Self {
         match requested {
             TailFormat::Auto if tty && width >= 80 => Self::Card,
+            TailFormat::Auto if tty => Self::Narrow,
             TailFormat::Auto => Self::Compact,
             TailFormat::Compact => Self::Compact,
             TailFormat::Narrow => Self::Narrow,
@@ -3066,9 +3063,6 @@ fn print_tail_group(group: &[RecentDecision], render: &TailRender) -> bool {
         return false;
     }
     match render.format {
-        ResolvedTailFormat::Compact if render.tty && render.width < 80 => {
-            print_tail_narrow(group, render)
-        }
         ResolvedTailFormat::Compact => print_tail_compact(group, render),
         ResolvedTailFormat::Narrow => print_tail_narrow(group, render),
         ResolvedTailFormat::Card => print_tail_card(group, render, false),
@@ -3094,11 +3088,12 @@ fn print_tail_narrow(group: &[RecentDecision], render: &TailRender) {
     };
     let (band, _) = risk_band(row.risk_score);
     let risk = format!("{band:<5} {:>3.0}", row.risk_score);
+    let protocol = format!("{:<5}", row.protocol);
     let first_line = format!(
-        "{}  {}  {:<5}  {}",
+        "{}  {}  {}  {}",
         paint_decision(row.decision, &decision, render.color),
         paint_risk(row.risk_score, &risk, render.color),
-        row.protocol,
+        paint_protocol(&row.protocol, &protocol, render.color),
         clock_range(row.decided_at, last_at)
     );
     println!("{first_line}");
@@ -3147,9 +3142,10 @@ fn print_tail_compact(group: &[RecentDecision], render: &TailRender) {
     );
     let rest = if render.color {
         let risk = format!("{band:<5} {:>3.0}", row.risk_score);
+        let protocol = format!("{:<5}", row.protocol);
         format!(
-            "  {:<5}  {}  {:<8}",
-            row.protocol,
+            "  {}  {}  {:<8}",
+            paint_protocol(&row.protocol, &protocol, true),
             paint_risk(row.risk_score, &risk, true),
             time
         )
@@ -3189,9 +3185,10 @@ fn print_tail_card(group: &[RecentDecision], render: &TailRender, full: bool) {
         clock_range(row.decided_at, last_at)
     };
     let risk = format!("{} {:>3.0} [{}]", band, row.risk_score, risk_bar(filled));
+    let protocol = format!("{:<5}", row.protocol);
     let rest = format!(
-        "  {:<5}  {}  {}",
-        row.protocol,
+        "  {}  {}  {}",
+        paint_protocol(&row.protocol, &protocol, render.color),
         paint_risk(row.risk_score, &risk, render.color),
         time
     );
@@ -3537,6 +3534,24 @@ fn risk_bar(filled: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
 }
 
+fn protocol_color(protocol: &str) -> &'static str {
+    match protocol {
+        "HTTP" => "\x1b[36m",
+        "TCP" => "\x1b[34m",
+        "DNS" => "\x1b[35m",
+        "SMB" => "\x1b[33m",
+        _ => "\x1b[2;37m",
+    }
+}
+
+fn paint_protocol(protocol: &str, text: &str, enabled: bool) -> String {
+    if enabled {
+        format!("{}{text}\x1b[0m", protocol_color(protocol))
+    } else {
+        text.to_string()
+    }
+}
+
 fn risk_color(score: f32) -> &'static str {
     match risk_band(score).0 {
         "HIGH" => "\x1b[1;31m",
@@ -3655,7 +3670,7 @@ mod tail_render_tests {
         );
         assert_eq!(
             ResolvedTailFormat::for_requested(TailFormat::Auto, true, 60),
-            ResolvedTailFormat::Compact
+            ResolvedTailFormat::Narrow
         );
         assert_eq!(
             ResolvedTailFormat::for_requested(TailFormat::Auto, false, 120),
@@ -3778,6 +3793,15 @@ mod tail_render_tests {
         session.observed = 7;
         session.block = 3;
         assert_eq!(session.status_delta(), (2, 1));
+    }
+
+    #[test]
+    fn protocol_paint_is_opt_in_and_keeps_the_plain_text_width() {
+        assert_eq!(paint_protocol("HTTP", "HTTP ", false), "HTTP ");
+        let painted = paint_protocol("HTTP", "HTTP ", true);
+        assert!(painted.contains("\x1b[36m"));
+        assert!(painted.contains("HTTP "));
+        assert!(painted.ends_with("\x1b[0m"));
     }
 
     #[test]
