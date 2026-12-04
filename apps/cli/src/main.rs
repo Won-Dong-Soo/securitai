@@ -2972,19 +2972,30 @@ fn print_tail_group(group: &[RecentDecision], render: &TailRender) {
     if !render.visible(first.decision) {
         return;
     }
+    match render.format {
+        ResolvedTailFormat::Compact => print_tail_compact(group, render),
+        ResolvedTailFormat::Card => print_tail_card(group, render, false),
+        ResolvedTailFormat::Full => print_tail_card(group, render, true),
+    }
+}
+
+fn group_extra(count: usize) -> String {
+    if count > 1 {
+        format!("  (+{} similar)", count - 1)
+    } else {
+        String::new()
+    }
+}
+
+fn print_tail_compact(group: &[RecentDecision], render: &TailRender) {
+    let Some(row) = group.first() else {
+        return;
+    };
     let count = group.len();
     let last_at = group
         .last()
         .map(|row| row.decided_at)
-        .unwrap_or(first.decided_at);
-    match render.format {
-        ResolvedTailFormat::Compact => print_tail_compact(first, count, last_at, render),
-        ResolvedTailFormat::Card => print_tail_card(first, count, last_at, render, false),
-        ResolvedTailFormat::Full => print_tail_card(first, count, last_at, render, true),
-    }
-}
-
-fn print_tail_compact(row: &RecentDecision, count: usize, last_at: i64, render: &TailRender) {
+        .unwrap_or(row.decided_at);
     let decision = decision_token(row.decision);
     let decision = if count > 1 {
         format!("{decision} ×{count}")
@@ -3010,21 +3021,24 @@ fn print_tail_compact(row: &RecentDecision, count: usize, last_at: i64, render: 
     };
     let prefix_len = decision.chars().count() + rest_plain.chars().count();
     let room = render.width.saturating_sub(prefix_len + 2).max(20);
+    let summary = format!("{}{}", narrative(row), group_extra(count));
     println!(
         "{}{}  {}",
         paint_decision(row.decision, &decision, render.color),
         rest,
-        truncate_chars(&narrative(row), room)
+        truncate_chars(&summary, room)
     );
 }
 
-fn print_tail_card(
-    row: &RecentDecision,
-    count: usize,
-    last_at: i64,
-    render: &TailRender,
-    full: bool,
-) {
+fn print_tail_card(group: &[RecentDecision], render: &TailRender, full: bool) {
+    let Some(row) = group.first() else {
+        return;
+    };
+    let count = group.len();
+    let last_at = group
+        .last()
+        .map(|row| row.decided_at)
+        .unwrap_or(row.decided_at);
     let decision = decision_token(row.decision);
     let decision = if count > 1 {
         format!("{decision} ×{count}")
@@ -3051,7 +3065,8 @@ fn print_tail_card(
     );
 
     let detail_width = render.width.saturating_sub(4).max(20);
-    for line in wrap_text(&narrative(row), detail_width) {
+    let summary = format!("{}{}", narrative(row), group_extra(count));
+    for line in wrap_text(&summary, detail_width) {
         println!("  {line}");
     }
     if !row.reason.is_empty() {
@@ -3066,6 +3081,9 @@ fn print_tail_card(
     }
 
     if full {
+        if count > 1 {
+            print_group_examples(group, detail_width);
+        }
         println!(
             "  analysis {} via {}",
             row.analysis_status.as_str(),
@@ -3085,6 +3103,32 @@ fn print_tail_card(
             "  id {}  ·  use --format full for the full id and explain command",
             short_id(&row.detection_id)
         );
+    }
+}
+
+fn print_group_examples(group: &[RecentDecision], width: usize) {
+    let Some(first) = group.first() else {
+        return;
+    };
+    let mut shown: Vec<&str> = Vec::new();
+    for row in group.iter().skip(1) {
+        if row.summary == first.summary || shown.iter().any(|summary| *summary == row.summary) {
+            continue;
+        }
+        shown.push(row.summary.as_str());
+        for (index, line) in wrap_text(&narrative(row), width.saturating_sub(9))
+            .iter()
+            .enumerate()
+        {
+            if index == 0 {
+                println!("  also     {line}");
+            } else {
+                println!("           {line}");
+            }
+        }
+        if shown.len() == 3 {
+            break;
+        }
     }
 }
 
@@ -3449,6 +3493,12 @@ mod tail_render_tests {
             narrative_parts("dns_query", PolicyDecision::Allow, "dns_query"),
             "◎ DNS query allowed"
         );
+    }
+
+    #[test]
+    fn collapsed_groups_name_the_hidden_count() {
+        assert_eq!(group_extra(1), "");
+        assert_eq!(group_extra(3), "  (+2 similar)");
     }
 
     #[test]
