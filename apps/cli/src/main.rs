@@ -2945,6 +2945,7 @@ fn handle_doctor(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedTailFormat {
     Compact,
+    Narrow,
     Card,
     Full,
 }
@@ -2955,6 +2956,7 @@ impl ResolvedTailFormat {
             TailFormat::Auto if tty && width >= 80 => Self::Card,
             TailFormat::Auto => Self::Compact,
             TailFormat::Compact => Self::Compact,
+            TailFormat::Narrow => Self::Narrow,
             TailFormat::Card => Self::Card,
             TailFormat::Full => Self::Full,
         }
@@ -2963,6 +2965,7 @@ impl ResolvedTailFormat {
     fn label(self) -> &'static str {
         match self {
             Self::Compact => "compact",
+            Self::Narrow => "narrow",
             Self::Card => "card",
             Self::Full => "full",
         }
@@ -3067,6 +3070,7 @@ fn print_tail_group(group: &[RecentDecision], render: &TailRender) -> bool {
             print_tail_narrow(group, render)
         }
         ResolvedTailFormat::Compact => print_tail_compact(group, render),
+        ResolvedTailFormat::Narrow => print_tail_narrow(group, render),
         ResolvedTailFormat::Card => print_tail_card(group, render, false),
         ResolvedTailFormat::Full => print_tail_card(group, render, true),
     };
@@ -3661,6 +3665,10 @@ mod tail_render_tests {
         assert_eq!(
             ResolvedTailFormat::for_requested(TailFormat::Full, false, 60),
             ResolvedTailFormat::Full
+        );
+        assert_eq!(
+            ResolvedTailFormat::for_requested(TailFormat::Narrow, true, 120),
+            ResolvedTailFormat::Narrow
         );
     }
 

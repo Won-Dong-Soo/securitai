@@ -13,6 +13,8 @@ pub enum TailFormat {
     Auto,
     /// One decision per line.
     Compact,
+    /// Four-line compact card for narrow terminals.
+    Narrow,
     /// Decision-first two-to-four-line card.
     Card,
     /// Card plus analysis, full id and cursor.
