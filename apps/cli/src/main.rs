@@ -2332,36 +2332,45 @@ async fn handle_dashboard(
                         filter.decisions.join(",")
                     }
                 );
-                if render.width >= 80 {
-                    println!(
+                let header = if render.width >= 80 {
+                    format!(
                         "SECURITAI TAIL  poll {}ms  filter {filter_label}  format={}",
                         interval.as_millis(),
                         render.format.label()
-                    );
+                    )
                 } else {
-                    println!("SECURITAI TAIL  {}ms  {filter_label}", interval.as_millis());
+                    format!("SECURITAI TAIL  {}ms  {filter_label}", interval.as_millis())
+                };
+                print_wrapped(&header, render.width);
+                if render.tty {
+                    println!("Ctrl-C to stop");
                 }
-                println!("Ctrl-C to stop");
                 if let Some(path) = checkpoint.as_deref() {
-                    println!(
-                        "checkpoint {}{}",
-                        path.display(),
-                        cursor
-                            .map(|cursor| format!(" (resume at {cursor})"))
-                            .unwrap_or_default()
+                    print_wrapped(
+                        &format!(
+                            "checkpoint {}{}",
+                            path.display(),
+                            cursor
+                                .map(|cursor| format!(" (resume at {cursor})"))
+                                .unwrap_or_default()
+                        ),
+                        render.width,
                     );
-                    println!(
-                        "checkpoint scope protocol={} decision={}",
-                        if checkpoint_coverage.0.is_empty() {
-                            "all".to_string()
-                        } else {
-                            checkpoint_coverage.0.join(",")
-                        },
-                        if checkpoint_coverage.1.is_empty() {
-                            "all".to_string()
-                        } else {
-                            checkpoint_coverage.1.join(",")
-                        }
+                    print_wrapped(
+                        &format!(
+                            "checkpoint scope protocol={} decision={}",
+                            if checkpoint_coverage.0.is_empty() {
+                                "all".to_string()
+                            } else {
+                                checkpoint_coverage.0.join(",")
+                            },
+                            if checkpoint_coverage.1.is_empty() {
+                                "all".to_string()
+                            } else {
+                                checkpoint_coverage.1.join(",")
+                            }
+                        ),
+                        render.width,
                     );
                 }
             }
@@ -2450,7 +2459,7 @@ async fn handle_dashboard(
                     && status_every_ms > 0
                     && last_status.elapsed() >= Duration::from_millis(status_every_ms)
                 {
-                    print_tail_status(&mut session, cursor);
+                    print_tail_status(&mut session, cursor, render.width);
                     last_status = tokio::time::Instant::now();
                 }
                 if duration > 0 && started.elapsed() >= Duration::from_secs(duration) {
@@ -2462,7 +2471,10 @@ async fn handle_dashboard(
                 }
             }
             if !json && !no_summary {
-                println!("-- {}", session.summary(started.elapsed()));
+                print_wrapped(
+                    &format!("-- {}", session.summary(started.elapsed())),
+                    render.width,
+                );
             }
             Ok(EXIT_OK)
         }
@@ -2957,6 +2969,12 @@ impl TailRender {
     }
 }
 
+fn print_wrapped(text: &str, width: usize) {
+    for line in wrap_text(text, width) {
+        println!("{line}");
+    }
+}
+
 fn terminal_width() -> usize {
     std::env::var("COLUMNS")
         .ok()
@@ -3020,7 +3038,7 @@ fn print_tail_compact(group: &[RecentDecision], render: &TailRender) {
         rest_plain.clone()
     };
     let prefix_len = decision.chars().count() + rest_plain.chars().count();
-    let room = render.width.saturating_sub(prefix_len + 2).max(20);
+    let room = render.width.saturating_sub(prefix_len + 2).max(1);
     let summary = format!("{}{}", narrative(row), group_extra(count));
     println!(
         "{}{}  {}",
@@ -3274,7 +3292,7 @@ fn format_elapsed(elapsed: Duration) -> String {
     )
 }
 
-fn print_tail_status(session: &mut TailSession, cursor: Option<DecisionCursor>) {
+fn print_tail_status(session: &mut TailSession, cursor: Option<DecisionCursor>, width: usize) {
     let now = time::now_millis();
     let (new, new_blocks) = session.status_delta();
     let block_delta = if new_blocks > 0 {
@@ -3289,16 +3307,19 @@ fn print_tail_status(session: &mut TailSession, cursor: Option<DecisionCursor>) 
     let lag = cursor
         .map(|cursor| format!("{}ms", now.saturating_sub(cursor.decided_at)))
         .unwrap_or_else(|| "-".to_string());
-    println!(
-        "-- {}  +{}  block {}{}  hold {}  allow {}  last alert {}  lag {}",
-        wall_clock(now),
-        new,
-        session.block,
-        block_delta,
-        session.hold,
-        session.allow,
-        last_alert,
-        lag
+    print_wrapped(
+        &format!(
+            "-- {}  +{}  block {}{}  hold {}  allow {}  last alert {}  lag {}",
+            wall_clock(now),
+            new,
+            session.block,
+            block_delta,
+            session.hold,
+            session.allow,
+            last_alert,
+            lag
+        ),
+        width,
     );
     session.mark_status();
 }
