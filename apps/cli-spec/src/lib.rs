@@ -503,6 +503,9 @@ pub enum DashboardCommand {
         /// Print a session status band at this interval; 0 disables it.
         #[arg(long, default_value_t = 5000)]
         status_every_ms: u64,
+        /// Insert a timeline divider when decisions are farther apart than this; 0 disables it.
+        #[arg(long, default_value_t = 60000)]
+        timeline_gap_ms: u64,
         /// Suppress ALLOW cards; show BLOCK and HOLD only.
         #[arg(long, conflicts_with = "alerts_only")]
         quiet: bool,

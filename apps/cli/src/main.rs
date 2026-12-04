@@ -2232,6 +2232,7 @@ async fn handle_dashboard(
             color,
             group_window_ms,
             status_every_ms,
+            timeline_gap_ms,
             quiet,
             alerts_only,
             no_summary,
@@ -2319,6 +2320,7 @@ async fn handle_dashboard(
             let mut session = TailSession::default();
             let mut last_status = tokio::time::Instant::now();
             let mut announced_waiting = false;
+            let mut last_visible_at: Option<i64> = None;
             if !json {
                 let filter_label = format!(
                     "protocol={} decision={}",
@@ -2343,13 +2345,19 @@ async fn handle_dashboard(
                     format!("SECURITAI TAIL  {}ms  {filter_label}", interval.as_millis())
                 };
                 print_wrapped(&header, render.width);
-                if visibility != TailVisibility::All || group_window_ms != 5000 {
+                if visibility != TailVisibility::All
+                    || group_window_ms != 5000
+                    || timeline_gap_ms != 60000
+                {
                     let mut parts = Vec::new();
                     if visibility != TailVisibility::All {
                         parts.push(format!("mode {}", visibility.label()));
                     }
                     if group_window_ms != 5000 {
                         parts.push(format!("group {group_window_ms}ms"));
+                    }
+                    if timeline_gap_ms != 60000 {
+                        parts.push(format!("timeline {timeline_gap_ms}ms"));
                     }
                     print_wrapped(&parts.join("  "), render.width);
                 }
@@ -2414,9 +2422,31 @@ async fn handle_dashboard(
                 if !json {
                     let mut printed = false;
                     for group in group_tail_rows(batch, group_window_ms) {
-                        printed |= print_tail_group(&group, &render);
+                        let first_at = group.first().map(|row| row.decided_at);
+                        let visible = group
+                            .first()
+                            .map(|row| render.visible(row.decision))
+                            .unwrap_or(false);
+                        if visible
+                            && render.tty
+                            && timeline_gap_ms > 0
+                            && last_visible_at.is_some_and(|previous| {
+                                first_at.is_some_and(|first_at| {
+                                    first_at.saturating_sub(previous)
+                                        > timeline_gap_ms.min(i64::MAX as u64) as i64
+                                })
+                            })
+                        {
+                            print_tail_divider(first_at.unwrap_or_default(), render.width);
+                        }
+                        if print_tail_group(&group, &render) {
+                            printed = true;
+                            last_visible_at = group.last().map(|row| row.decided_at);
+                        }
                     }
-                    if !printed && !announced_waiting {
+                    if printed {
+                        announced_waiting = true;
+                    } else if !announced_waiting {
                         print_wrapped("waiting for decisions...", render.width);
                         announced_waiting = true;
                     }
@@ -3019,6 +3049,10 @@ fn terminal_width() -> usize {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|width| *width >= 40)
         .unwrap_or(100)
+}
+
+fn print_tail_divider(millis: i64, width: usize) {
+    print_wrapped(&format!("── {} ──", tail_clock(millis)), width);
 }
 
 fn print_tail_group(group: &[RecentDecision], render: &TailRender) -> bool {
