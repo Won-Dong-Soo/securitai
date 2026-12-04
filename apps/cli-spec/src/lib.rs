@@ -497,5 +497,20 @@ pub enum DashboardCommand {
         /// ANSI colour policy for human-readable Tail output.
         #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
         color: ColorMode,
+        /// Collapse consecutive equivalent decisions within this window; 0 disables grouping.
+        #[arg(long, default_value_t = 5000)]
+        group_window_ms: u64,
+        /// Print a session status band at this interval; 0 disables it.
+        #[arg(long, default_value_t = 5000)]
+        status_every_ms: u64,
+        /// Suppress ALLOW cards; show BLOCK and HOLD only.
+        #[arg(long, conflicts_with = "alerts_only")]
+        quiet: bool,
+        /// Suppress everything except BLOCK cards.
+        #[arg(long, conflicts_with = "quiet")]
+        alerts_only: bool,
+        /// Do not print the final session summary.
+        #[arg(long)]
+        no_summary: bool,
     },
 }

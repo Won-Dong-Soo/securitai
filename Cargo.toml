@@ -66,7 +66,7 @@ thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "signal"] }
 clap = { version = "4", features = ["derive", "env"] }
 fs2 = "0.4"
 notify = "6"

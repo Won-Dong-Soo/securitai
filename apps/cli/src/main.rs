@@ -2230,6 +2230,11 @@ async fn handle_dashboard(
             health,
             format,
             color,
+            group_window_ms,
+            status_every_ms,
+            quiet,
+            alerts_only,
+            no_summary,
         } => {
             let engine = open_engine(db)?;
             let storage = engine.storage();
@@ -2303,7 +2308,16 @@ async fn handle_dashboard(
                 .as_ref()
                 .and_then(|state| state.mac.clone());
             let mut previous_cursor = checkpoint_state.as_ref().map(|state| state.cursor);
-            let render = TailRender::resolve(format, color);
+            let visibility = if alerts_only {
+                TailVisibility::AlertsOnly
+            } else if quiet {
+                TailVisibility::Quiet
+            } else {
+                TailVisibility::All
+            };
+            let render = TailRender::resolve(format, color, visibility);
+            let mut session = TailSession::default();
+            let mut last_status = tokio::time::Instant::now();
             if !json {
                 let filter_label = format!(
                     "protocol={} decision={}",
@@ -2363,16 +2377,23 @@ async fn handle_dashboard(
                 };
                 let batch_rows = rows.len();
                 let mut batch_cursor = cursor;
+                let mut batch = Vec::new();
                 for row in rows {
                     if let Ok(next) = row.cursor.parse::<DecisionCursor>() {
                         batch_cursor = Some(next);
                     }
                     if seen.insert(row.detection_id.clone()) {
+                        session.record(&row);
                         if json {
                             println!("{}", serde_json::to_string(&row)?);
                         } else {
-                            print_tail_row(&row, &render);
+                            batch.push(row);
                         }
+                    }
+                }
+                if !json {
+                    for group in group_tail_rows(batch, group_window_ms) {
+                        print_tail_group(&group, &render);
                     }
                 }
                 cursor = batch_cursor;
@@ -2424,10 +2445,24 @@ async fn handle_dashboard(
                         })
                     );
                 }
+                if !json
+                    && render.show_status()
+                    && status_every_ms > 0
+                    && last_status.elapsed() >= Duration::from_millis(status_every_ms)
+                {
+                    print_tail_status(&session, cursor);
+                    last_status = tokio::time::Instant::now();
+                }
                 if duration > 0 && started.elapsed() >= Duration::from_secs(duration) {
                     break;
                 }
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            }
+            if !json && !no_summary {
+                println!("-- {}", session.summary(started.elapsed()));
             }
             Ok(EXIT_OK)
         }
@@ -2876,14 +2911,23 @@ impl ResolvedTailFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailVisibility {
+    All,
+    Quiet,
+    AlertsOnly,
+}
+
 struct TailRender {
     format: ResolvedTailFormat,
     color: bool,
     width: usize,
+    tty: bool,
+    visibility: TailVisibility,
 }
 
 impl TailRender {
-    fn resolve(requested: TailFormat, color_mode: ColorMode) -> Self {
+    fn resolve(requested: TailFormat, color_mode: ColorMode, visibility: TailVisibility) -> Self {
         let tty = std::io::stdout().is_terminal();
         let width = terminal_width();
         let color = match color_mode {
@@ -2895,7 +2939,21 @@ impl TailRender {
             format: ResolvedTailFormat::for_requested(requested, tty, width),
             color,
             width,
+            tty,
+            visibility,
         }
+    }
+
+    fn visible(&self, decision: PolicyDecision) -> bool {
+        match self.visibility {
+            TailVisibility::All => true,
+            TailVisibility::Quiet => decision != PolicyDecision::Allow,
+            TailVisibility::AlertsOnly => decision == PolicyDecision::Block,
+        }
+    }
+
+    fn show_status(&self) -> bool {
+        self.tty && self.format != ResolvedTailFormat::Compact
     }
 }
 
@@ -2907,23 +2965,39 @@ fn terminal_width() -> usize {
         .unwrap_or(100)
 }
 
-fn print_tail_row(row: &RecentDecision, render: &TailRender) {
+fn print_tail_group(group: &[RecentDecision], render: &TailRender) {
+    let Some(first) = group.first() else {
+        return;
+    };
+    if !render.visible(first.decision) {
+        return;
+    }
+    let count = group.len();
+    let last_at = group
+        .last()
+        .map(|row| row.decided_at)
+        .unwrap_or(first.decided_at);
     match render.format {
-        ResolvedTailFormat::Compact => print_tail_compact(row, render),
-        ResolvedTailFormat::Card => print_tail_card(row, render, false),
-        ResolvedTailFormat::Full => print_tail_card(row, render, true),
+        ResolvedTailFormat::Compact => print_tail_compact(first, count, last_at, render),
+        ResolvedTailFormat::Card => print_tail_card(first, count, last_at, render, false),
+        ResolvedTailFormat::Full => print_tail_card(first, count, last_at, render, true),
     }
 }
 
-fn print_tail_compact(row: &RecentDecision, render: &TailRender) {
+fn print_tail_compact(row: &RecentDecision, count: usize, last_at: i64, render: &TailRender) {
     let decision = decision_token(row.decision);
+    let decision = if count > 1 {
+        format!("{decision} ×{count}")
+    } else {
+        decision
+    };
     let (band, _) = risk_band(row.risk_score);
     let rest = format!(
         "  {:<5}  {:<5} {:>3.0}  {}",
         row.protocol,
         band,
         row.risk_score,
-        tail_clock(row.decided_at)
+        clock_range(row.decided_at, last_at)
     );
     let prefix_len = decision.chars().count() + rest.chars().count();
     let room = render.width.saturating_sub(prefix_len + 2).max(20);
@@ -2931,20 +3005,36 @@ fn print_tail_compact(row: &RecentDecision, render: &TailRender) {
         "{}{}  {}",
         paint_decision(row.decision, &decision, render.color),
         rest,
-        truncate_chars(&row.summary, room)
+        truncate_chars(&narrative(row), room)
     );
 }
 
-fn print_tail_card(row: &RecentDecision, render: &TailRender, full: bool) {
+fn print_tail_card(
+    row: &RecentDecision,
+    count: usize,
+    last_at: i64,
+    render: &TailRender,
+    full: bool,
+) {
     let decision = decision_token(row.decision);
+    let decision = if count > 1 {
+        format!("{decision} ×{count}")
+    } else {
+        decision
+    };
     let (band, filled) = risk_band(row.risk_score);
+    let time = if full {
+        chrono_like(row.decided_at)
+    } else {
+        clock_range(row.decided_at, last_at)
+    };
     let rest = format!(
         "  {:<5}  {} {:>3.0} [{}]  {}",
         row.protocol,
         band,
         row.risk_score,
         risk_bar(filled),
-        tail_clock(row.decided_at)
+        time
     );
     println!(
         "{}{}",
@@ -2953,7 +3043,7 @@ fn print_tail_card(row: &RecentDecision, render: &TailRender, full: bool) {
     );
 
     let detail_width = render.width.saturating_sub(4).max(20);
-    for line in wrap_text(&row.summary, detail_width) {
+    for line in wrap_text(&narrative(row), detail_width) {
         println!("  {line}");
     }
     if !row.reason.is_empty() {
@@ -2975,6 +3065,9 @@ fn print_tail_card(row: &RecentDecision, render: &TailRender, full: bool) {
         );
         println!("  id       {}", row.detection_id);
         println!("  cursor   {}", row.cursor);
+        if count > 1 {
+            println!("  grouped  {count} decisions in this window");
+        }
         println!(
             "  explain  securitai dashboard explain {}",
             row.detection_id
@@ -2985,6 +3078,135 @@ fn print_tail_card(row: &RecentDecision, render: &TailRender, full: bool) {
             short_id(&row.detection_id)
         );
     }
+}
+
+fn group_tail_rows(rows: Vec<RecentDecision>, window_ms: u64) -> Vec<Vec<RecentDecision>> {
+    let mut groups: Vec<Vec<RecentDecision>> = Vec::new();
+    for row in rows {
+        let same = if window_ms == 0 {
+            false
+        } else {
+            groups
+                .last()
+                .and_then(|group| group.first())
+                .is_some_and(|first| {
+                    group_key(first) == group_key(&row)
+                        && row.decided_at.saturating_sub(first.decided_at)
+                            <= window_ms.min(i64::MAX as u64) as i64
+                })
+        };
+        if same {
+            groups.last_mut().unwrap().push(row);
+        } else {
+            groups.push(vec![row]);
+        }
+    }
+    groups
+}
+
+fn group_key(row: &RecentDecision) -> String {
+    format!(
+        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        row.decision, row.protocol, row.event_type, row.analysis_source, row.reason
+    )
+}
+
+fn narrative(row: &RecentDecision) -> String {
+    narrative_parts(&row.event_type, row.decision, &row.summary)
+}
+
+fn narrative_parts(event_type: &str, decision: PolicyDecision, summary: &str) -> String {
+    let noun = event_noun(event_type);
+    let verb = decision_verb(decision);
+    let detail = summary
+        .strip_prefix(event_type)
+        .unwrap_or(summary)
+        .trim_start_matches([' ', ':']);
+    if detail.is_empty() {
+        format!("{noun} {verb}")
+    } else {
+        format!("{noun} {verb}  ·  {detail}")
+    }
+}
+
+fn event_noun(event_type: &str) -> String {
+    match event_type {
+        "http_request" => "HTTP request",
+        "http_response" => "HTTP response",
+        "api_request" => "API request",
+        "dns_query" => "DNS query",
+        "network_connection" => "network connection",
+        "file_created" => "file creation",
+        "file_modified" => "file change",
+        "process_execution" => "process execution",
+        other => other,
+    }
+    .to_string()
+}
+
+fn decision_verb(decision: PolicyDecision) -> &'static str {
+    match decision {
+        PolicyDecision::Block => "blocked",
+        PolicyDecision::Hold => "held for review",
+        PolicyDecision::Allow => "allowed",
+        PolicyDecision::AllowAndLog => "allowed and logged",
+    }
+}
+
+#[derive(Default)]
+struct TailSession {
+    observed: u64,
+    block: u64,
+    hold: u64,
+    allow: u64,
+}
+
+impl TailSession {
+    fn record(&mut self, row: &RecentDecision) {
+        self.observed += 1;
+        match row.decision {
+            PolicyDecision::Block => self.block += 1,
+            PolicyDecision::Hold => self.hold += 1,
+            PolicyDecision::Allow | PolicyDecision::AllowAndLog => self.allow += 1,
+        }
+    }
+
+    fn summary(&self, elapsed: Duration) -> String {
+        format!(
+            "session {}  observed {}  block {}  hold {}  allow {}",
+            format_elapsed(elapsed),
+            self.observed,
+            self.block,
+            self.hold,
+            self.allow
+        )
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60
+    )
+}
+
+fn print_tail_status(session: &TailSession, cursor: Option<DecisionCursor>) {
+    let now = time::now_millis();
+    let lag = cursor
+        .map(|cursor| format!("{}ms", now.saturating_sub(cursor.decided_at)))
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "-- {}  observed {}  block {}  hold {}  allow {}  lag {}",
+        wall_clock(now),
+        session.observed,
+        session.block,
+        session.hold,
+        session.allow,
+        lag
+    );
 }
 
 fn decision_token(decision: PolicyDecision) -> String {
@@ -3091,8 +3313,32 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 fn tail_clock(millis: i64) -> String {
     let stamp = chrono_like(millis);
     let age = time::now_millis().saturating_sub(millis);
-    let (start, end) = if age > 86_400_000 { (5, 16) } else { (11, 19) };
-    stamp.get(start..end).unwrap_or(stamp.as_str()).to_string()
+    if age < 1_000 {
+        "now".to_string()
+    } else if age < 60_000 {
+        format!("-{}s", age / 1_000)
+    } else if age < 3_600_000 {
+        format!("-{}m", age / 60_000)
+    } else if age <= 86_400_000 {
+        stamp.get(11..19).unwrap_or(stamp.as_str()).to_string()
+    } else {
+        stamp.get(5..16).unwrap_or(stamp.as_str()).to_string()
+    }
+}
+
+fn clock_range(first: i64, last: i64) -> String {
+    let first = tail_clock(first);
+    let last = tail_clock(last);
+    if first == last {
+        first
+    } else {
+        format!("{first}..{last}")
+    }
+}
+
+fn wall_clock(millis: i64) -> String {
+    let stamp = chrono_like(millis);
+    stamp.get(11..19).unwrap_or(stamp.as_str()).to_string()
 }
 
 #[cfg(test)]
@@ -3152,6 +3398,31 @@ mod tail_render_tests {
             paint_decision(PolicyDecision::Block, "■ BLOCK", false),
             "■ BLOCK"
         );
+    }
+
+    #[test]
+    fn narrative_puts_the_action_before_the_detail() {
+        assert_eq!(
+            narrative_parts(
+                "file_created",
+                PolicyDecision::Block,
+                "file_created path=/tmp/invoice.ransom"
+            ),
+            "file creation blocked  ·  path=/tmp/invoice.ransom"
+        );
+        assert_eq!(
+            narrative_parts("dns_query", PolicyDecision::Allow, "dns_query"),
+            "DNS query allowed"
+        );
+    }
+
+    #[test]
+    fn relative_clocks_and_session_durations_are_compact() {
+        let now = time::now_millis();
+        assert_eq!(tail_clock(now), "now");
+        assert_eq!(tail_clock(now - 5_000), "-5s");
+        assert_eq!(clock_range(now, now), "now");
+        assert_eq!(format_elapsed(Duration::from_secs(3_723)), "01:02:03");
     }
 }
 
