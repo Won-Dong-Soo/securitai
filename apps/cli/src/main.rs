@@ -2450,7 +2450,7 @@ async fn handle_dashboard(
                     && status_every_ms > 0
                     && last_status.elapsed() >= Duration::from_millis(status_every_ms)
                 {
-                    print_tail_status(&session, cursor);
+                    print_tail_status(&mut session, cursor);
                     last_status = tokio::time::Instant::now();
                 }
                 if duration > 0 && started.elapsed() >= Duration::from_secs(duration) {
@@ -3222,16 +3222,34 @@ struct TailSession {
     block: u64,
     hold: u64,
     allow: u64,
+    status_observed: u64,
+    status_block: u64,
+    last_alert_at: Option<i64>,
 }
 
 impl TailSession {
     fn record(&mut self, row: &RecentDecision) {
         self.observed += 1;
         match row.decision {
-            PolicyDecision::Block => self.block += 1,
+            PolicyDecision::Block => {
+                self.block += 1;
+                self.last_alert_at = Some(row.decided_at);
+            }
             PolicyDecision::Hold => self.hold += 1,
             PolicyDecision::Allow | PolicyDecision::AllowAndLog => self.allow += 1,
         }
+    }
+
+    fn status_delta(&self) -> (u64, u64) {
+        (
+            self.observed - self.status_observed,
+            self.block - self.status_block,
+        )
+    }
+
+    fn mark_status(&mut self) {
+        self.status_observed = self.observed;
+        self.status_block = self.block;
     }
 
     fn summary(&self, elapsed: Duration) -> String {
@@ -3256,20 +3274,33 @@ fn format_elapsed(elapsed: Duration) -> String {
     )
 }
 
-fn print_tail_status(session: &TailSession, cursor: Option<DecisionCursor>) {
+fn print_tail_status(session: &mut TailSession, cursor: Option<DecisionCursor>) {
     let now = time::now_millis();
+    let (new, new_blocks) = session.status_delta();
+    let block_delta = if new_blocks > 0 {
+        format!(" (+{new_blocks})")
+    } else {
+        String::new()
+    };
+    let last_alert = session
+        .last_alert_at
+        .map(tail_clock)
+        .unwrap_or_else(|| "-".to_string());
     let lag = cursor
         .map(|cursor| format!("{}ms", now.saturating_sub(cursor.decided_at)))
         .unwrap_or_else(|| "-".to_string());
     println!(
-        "-- {}  observed {}  block {}  hold {}  allow {}  lag {}",
+        "-- {}  +{}  block {}{}  hold {}  allow {}  last alert {}  lag {}",
         wall_clock(now),
-        session.observed,
+        new,
         session.block,
+        block_delta,
         session.hold,
         session.allow,
+        last_alert,
         lag
     );
+    session.mark_status();
 }
 
 fn decision_token(decision: PolicyDecision) -> String {
@@ -3499,6 +3530,21 @@ mod tail_render_tests {
     fn collapsed_groups_name_the_hidden_count() {
         assert_eq!(group_extra(1), "");
         assert_eq!(group_extra(3), "  (+2 similar)");
+    }
+
+    #[test]
+    fn status_deltas_reset_after_each_band() {
+        let mut session = TailSession {
+            observed: 5,
+            block: 2,
+            ..Default::default()
+        };
+        assert_eq!(session.status_delta(), (5, 2));
+        session.mark_status();
+        assert_eq!(session.status_delta(), (0, 0));
+        session.observed = 7;
+        session.block = 3;
+        assert_eq!(session.status_delta(), (2, 1));
     }
 
     #[test]
