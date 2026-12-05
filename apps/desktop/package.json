@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "scripts": {
     "dev": "tauri dev",
-    "build": "tauri build && ./scripts/sign-app.sh",
-    "build:unsigned": "tauri build",
+    "build": "./scripts/prepare-sidecar.sh && tauri build && ./scripts/sign-app.sh",
+    "build:unsigned": "./scripts/prepare-sidecar.sh && tauri build",
     "sign": "./scripts/sign-app.sh"
   },
   "devDependencies": {

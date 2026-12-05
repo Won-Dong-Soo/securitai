@@ -1,4 +1,7 @@
 /target
+# The desktop sidecar is compiled by apps/desktop/scripts/prepare-sidecar.sh
+# before every build; a committed copy goes stale against new storage schemas.
+/apps/desktop/src-tauri/binaries/
 *.db
 *.db-wal
 *.db-shm
