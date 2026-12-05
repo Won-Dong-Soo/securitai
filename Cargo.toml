@@ -10,6 +10,7 @@ members = [
     "engine/nexus",
     "engine/storage",
     "engine/enforcement",
+    "engine/throttle",
     "engine/context",
     "engine/runtime",
     "adapters/file",
@@ -45,6 +46,7 @@ securitai-policy = { path = "engine/policy" }
 securitai-nexus = { path = "engine/nexus" }
 securitai-storage = { path = "engine/storage" }
 securitai-enforcement = { path = "engine/enforcement" }
+securitai-throttle = { path = "engine/throttle" }
 securitai-context = { path = "engine/context" }
 securitai-runtime = { path = "engine/runtime" }
 securitai-adapter-file = { path = "adapters/file" }

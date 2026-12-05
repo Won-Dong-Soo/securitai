@@ -94,6 +94,7 @@ mod tests {
             action,
             metadata: RuleMetadata::default(),
             integrity: None,
+            sequence: None,
         }
     }
 

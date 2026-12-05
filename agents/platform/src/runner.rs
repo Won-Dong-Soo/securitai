@@ -134,8 +134,9 @@ where
                             process.pid != std::process::id() && !is_snapshot_tool(&process.command)
                         })
                         .collect();
-                    for process in diff.diff(&current) {
-                        batch.push(process_event(&process));
+                    let now = securitai_core::time::now_millis();
+                    for (process, parent_started_at) in diff.diff_with_lineage(&current, now) {
+                        batch.push(process_event(&process, parent_started_at));
                     }
                 }
                 Err(error) => summary.process_error = Some(error.to_string()),
@@ -191,7 +192,7 @@ fn is_snapshot_tool(command: &str) -> bool {
     command.rsplit('/').next() == Some("ps")
 }
 
-fn process_event(process: &ProcessInfo) -> SecurityEvent {
+fn process_event(process: &ProcessInfo, parent_started_at: Option<i64>) -> SecurityEvent {
     let mut event = SecurityEvent::new(EventSource::Endpoint, EventType::ProcessCreated)
         .with_subject(Subject {
             process_id: Some(process.pid),
@@ -203,5 +204,11 @@ fn process_event(process: &ProcessInfo) -> SecurityEvent {
     if process.command.starts_with('/') {
         event = event.with_feature("path", process.command.clone());
     }
+    // PID reuse makes the parent PID alone ambiguous; the lineage signature
+    // adds the parent's observed start time.
+    event = event.with_feature(
+        "lineage",
+        crate::lineage::signature(&process.command, parent_started_at, &[]),
+    );
     event
 }

@@ -11,10 +11,15 @@
 
 mod adaptive;
 pub mod engine;
+pub mod replay;
 pub mod status;
 pub mod transaction;
 
-pub use engine::{EvaluatedEvent, IngestSummary, SecurityEngine, DEFAULT_POLICY_ID, VERSION};
+pub use engine::{
+    CounterfactualFlip, CounterfactualReport, EvaluatedEvent, IngestSummary, SecurityEngine,
+    DEFAULT_POLICY_ID, VERSION,
+};
+pub use replay::{rules_digest, DecisionFingerprint, ReplayReport};
 pub use securitai_core::EngineConfig;
 pub use status::{Diagnostics, PlatformInfo, StatusSnapshot};
 pub use transaction::{Direction, DirectionOutcome, ProxyMode, TlsMode, TransactionMeta};
@@ -49,4 +54,10 @@ pub enum EngineError {
     EntitlementDenied(String),
     #[error("AI-only mode requires at least one verified, executable AI model")]
     AiOnlyUnavailable,
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(
+        "detection '{0}' has no decision fingerprint; it predates decision replay and cannot be replayed"
+    )]
+    NoFingerprint(String),
 }

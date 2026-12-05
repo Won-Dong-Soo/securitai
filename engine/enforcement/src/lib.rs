@@ -18,7 +18,12 @@
 //! Nothing in this crate pretends to stop a process from running.
 
 pub mod capabilities;
+pub mod containment;
 pub mod quarantine;
 
 pub use capabilities::{platform_capabilities, EnforcementCapabilities};
+pub use containment::{
+    apply as contain_file, execution_removed, restore as restore_file, ContainmentError,
+    ContainmentOutcome,
+};
 pub use quarantine::{QuarantineError, QuarantineItem, QuarantineStore};

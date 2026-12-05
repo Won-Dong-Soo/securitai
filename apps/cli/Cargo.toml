@@ -16,6 +16,7 @@ securitai-policy.workspace = true
 securitai-rules.workspace = true
 securitai-storage.workspace = true
 securitai-enforcement.workspace = true
+securitai-throttle.workspace = true
 securitai-runtime.workspace = true
 securitai-nexus.workspace = true
 securitai-agent-platform.workspace = true

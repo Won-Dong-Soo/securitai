@@ -154,8 +154,19 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | `agent run --watch <dir> [--duration N]` | FSEvents + `ps` 관찰 에이전트(관찰 모드). `--json`은 `AgentSummary` |
 | `agent service install/status/uninstall` | macOS LaunchAgent plist 생성·확인·제거. 자동 로드하지 않음 |
 | `quarantine add/list/restore/delete` | 수동 격리(복사 + 해시 검증), 복원, 폐기 |
-| `incidents [--limit N]` | 사건 그룹 목록(`IncidentRecord`) |
+| `incidents [--limit N]`, `incidents list`, `incidents timeline <id>` | 사건 그룹 목록, 사건 하나의 context 타임라인 |
+| `decision replay <id>` | 저장된 결정을 현재 엔진으로 다시 평가해 지문 차이를 보고 |
+| `decision counterfactual <id>` | 결정을 뒤집는 최소 매칭 규칙 제거 집합 |
+| `bench reproduce <corpus> [--out]` | 라벨 코퍼스 평가 보고서(엔진·코퍼스 해시·tpr/fpr·p50/p95) |
+| `bench gate <corpus> --fp-budget --min-tpr` | 예산 초과·재현율 미달 시 종료 코드 1 |
+| `policy diff [--policy F] [--rules F] [--limit N]` | 저장된 결정과 후보 재계산의 차이(후보는 설치하지 않음) |
+| `policy export --target coraza\|modsecurity\|cloudflare [--out]` | HTTP 규칙을 외부 WAF 룰셋으로 컴파일 |
+| `contain file <path> [--dry-run]`, `contain restore <path> [--mode 755]` | 실행 권한 제거(+/macOS quarantine)와 복원 |
+| `model activate <bundle> --slot a\|b [--dry-run]`, `model rollback` | 매니페스트 해시 검증 후 모델 슬롯 전환 |
+| `fleet export --out <file> [--key F]`, `fleet merge <files> --out <file> [--key F]` | 카운터 롤업 내보내기·병합(다이제스트/HMAC 검증) |
 | `proxy run --listen --mode forward\|reverse --upstream` | HTTP 프록시. block→403, hold→통과·기록, 엔진 실패→503 |
+| `proxy run --throttle-*`, `tcp run --throttle-*` | `allow_and_log` 볼륨 초과 시 임시 거부(HTTP 429+Retry-After, TCP accept-close). 기본 60회/60초, ban 5분(지수 백오프) |
+| `throttle list [--active]`, `throttle unban <ip>`, `throttle reset <ip>` | 저장된 클라이언트 ban 조회·해제. 키는 주소의 SHA-256 |
 | `proxy run --observe` | 차단하지 않고 기록(BLOCK→HOLD) |
 | `proxy run --mitm-host <host> --ca-dir <dir>` | 지정 호스트만 opt-in HTTPS TLS 종단 |
 | `proxy ca --ca-dir <dir>` | 검사 CA 인증서 경로 확인(자동 설치 없음) |
@@ -168,7 +179,7 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | `update check/apply/rollback/sign-dev` | 서명 매니페스트 검증, 적용, 롤백 |
 | `dashboard run --listen [--duration N]` | loopback 대시보드(조회 + 모든 CLI 명령 제어) |
 | `dashboard tail [--limit N] [--alerts-only]` | 저장소 폴링으로 최근 결정 추적. `--after`/`--checkpoint`로 이어읽기 |
-| `dashboard explain <id>`, `doctor`, `snapshot` | 결정 근거·감사, DB/체크포인트/관찰 상태, 브라우저 없는 요약 |
+| `dashboard explain <id> [--counterfactual]`, `doctor`, `snapshot` | 결정 근거·감사(+반사실), DB/체크포인트/관찰 상태, 브라우저 없는 요약 |
 
 종료 코드: `0` 성공, `1` 오류, `3` 이 단계에서 미구현된 명령(현재 CLI 명령 중 해당 없음; 비-macOS `agent service`만 3).
 

@@ -22,10 +22,11 @@ use crate::smb::{self, SmbMessage, SmbSession};
 use securitai_core::{EventSource, EventType, Priority, SecurityEvent};
 use securitai_policy::PolicyDecision;
 use securitai_runtime::SecurityEngine;
+use securitai_throttle::{Admission, Scope, StoredThrottle, TcpUnit, ThrottleConfig, ThrottleGate};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,6 +48,8 @@ pub struct TcpProxyConfig {
     pub max_inspect_bytes: usize,
     /// Parse SMB1/SMB2 framing and inspect SMB metadata (opt-in).
     pub smb: bool,
+    /// Temporary denial after repeated `allow_and_log` decisions.
+    pub throttle: Option<ThrottleConfig>,
 }
 
 impl TcpProxyConfig {
@@ -59,7 +62,14 @@ impl TcpProxyConfig {
             read_timeout: Duration::from_secs(60),
             max_inspect_bytes: DEFAULT_MAX_INSPECT_BYTES,
             smb: false,
+            throttle: None,
         }
+    }
+
+    /// Enables the client reputation gate for this listener.
+    pub fn with_throttle(mut self, throttle: ThrottleConfig) -> Self {
+        self.throttle = Some(throttle);
+        self
     }
 
     pub fn observe(mut self) -> Self {
@@ -79,6 +89,9 @@ struct TcpStats {
     connections: AtomicU64,
     blocked: AtomicU64,
     held: AtomicU64,
+    throttled: AtomicU64,
+    throttle_bans: AtomicU64,
+    would_throttle: AtomicU64,
     bytes_forwarded: AtomicU64,
     errors: AtomicU64,
     smb_frames: AtomicU64,
@@ -93,6 +106,9 @@ pub struct TcpStatsSnapshot {
     pub connections: u64,
     pub blocked: u64,
     pub held: u64,
+    pub throttled: u64,
+    pub throttle_bans: u64,
+    pub would_throttle: u64,
     pub bytes_forwarded: u64,
     pub errors: u64,
     pub smb_frames: u64,
@@ -107,15 +123,110 @@ pub struct TcpProxy {
     engine: Arc<SecurityEngine>,
     config: TcpProxyConfig,
     stats: Arc<TcpStats>,
+    throttle: Mutex<Option<ThrottleGate>>,
 }
 
 impl TcpProxy {
     pub fn new(engine: Arc<SecurityEngine>, config: TcpProxyConfig) -> Self {
+        let mut throttle = config.throttle.clone().map(ThrottleGate::new);
+        if let Some(gate) = throttle.as_mut() {
+            match engine
+                .storage()
+                .throttle_records(false, securitai_core::time::now_millis())
+            {
+                Ok(records) => gate.restore(records),
+                Err(error) => eprintln!("securitai: cannot restore throttle bans: {error}"),
+            }
+        }
         Self {
             engine,
             config,
             stats: Arc::new(TcpStats::default()),
+            throttle: Mutex::new(throttle),
         }
+    }
+
+    fn throttle_check(&self, peer: SocketAddr) -> Option<(i64, String)> {
+        let mut guard = self
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = guard.as_mut()?;
+        match gate.admit_at(peer.ip(), securitai_core::time::now_millis(), Scope::Tcp) {
+            Admission::Admit => None,
+            Admission::Reject {
+                retry_after_ms,
+                reason,
+            } => Some((retry_after_ms, reason)),
+        }
+    }
+
+    /// Counts one client-direction `allow_and_log` decision. Returns true when
+    /// a new ban was started, so the current connection can be closed.
+    fn throttle_observe(&self, peer: SocketAddr, counted: &mut bool) -> bool {
+        let now = securitai_core::time::now_millis();
+        let event = {
+            let mut guard = self
+                .throttle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(gate) = guard.as_mut() else {
+                return false;
+            };
+            if gate.config().tcp_unit == TcpUnit::Connection {
+                if *counted {
+                    return false;
+                }
+                *counted = true;
+            }
+            gate.observe(peer.ip(), now)
+        };
+        let Some(event) = event else {
+            return false;
+        };
+        if event.dry_run {
+            self.stats.would_throttle.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "securitai: would throttle {} for {}s: {}",
+                &event.client_key[..12.min(event.client_key.len())],
+                event.duration_ms / 1000,
+                event.reason
+            );
+            return false;
+        }
+        self.stats.throttle_bans.fetch_add(1, Ordering::Relaxed);
+        let record = StoredThrottle {
+            client_key: event.client_key.clone(),
+            banned_until: event.banned_until,
+            strikes: event.strikes,
+            last_seen: now,
+            reason: event.reason.clone(),
+            scope: event.scope,
+        };
+        if let Err(error) = self.engine.storage().save_throttle(&record) {
+            eprintln!("securitai: cannot persist throttle ban: {error}");
+        }
+        let detail = format!(
+            "scope {}; strikes {}; {}s; {}",
+            event.scope.as_str(),
+            event.strikes,
+            event.duration_ms / 1000,
+            event.reason
+        );
+        let _ = self.engine.storage().append_audit(
+            "throttle",
+            "ban",
+            Some(&event.client_key),
+            "success",
+            Some(&detail),
+        );
+        eprintln!(
+            "securitai: throttled {} for {}s ({} allow_and_log limit)",
+            &event.client_key[..12.min(event.client_key.len())],
+            event.duration_ms / 1000,
+            event.reason
+        );
+        true
     }
 
     pub async fn bind(self: Arc<Self>) -> std::io::Result<TcpProxyHandle> {
@@ -158,6 +269,15 @@ impl TcpProxy {
         client: TcpStream,
         peer: SocketAddr,
     ) -> std::io::Result<()> {
+        if let Some((retry_after_ms, reason)) = self.throttle_check(peer) {
+            self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "securitai: refused {} for {}s: {reason}",
+                peer.ip(),
+                (retry_after_ms.max(0) + 999) / 1000
+            );
+            return Ok(());
+        }
         let upstream = match tokio::time::timeout(
             self.config.connect_timeout,
             TcpStream::connect(self.config.upstream),
@@ -246,6 +366,7 @@ impl TcpProxy {
         W: AsyncWrite + Unpin,
     {
         let mut buffer = vec![0u8; READ_BUFFER_BYTES];
+        let mut throttle_counted = false;
 
         loop {
             let read = match tokio::time::timeout(
@@ -264,19 +385,28 @@ impl TcpProxy {
             window.extend_from_slice(&tail);
             window.extend_from_slice(&buffer[..read]);
 
-            match self.inspect(&window, peer, direction, flow_direction) {
-                Ok(PolicyDecision::Block) if self.config.enforce => {
-                    self.stats.blocked.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Ok(PolicyDecision::Block) => {
-                    self.stats.held.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(_) => {}
+            let decision = match self.inspect(&window, peer, direction, flow_direction) {
+                Ok(decision) => decision,
                 Err(error) => {
                     // A gateway must not forward bytes it could not inspect.
                     return Err(std::io::Error::other(error));
                 }
+            };
+            match decision {
+                PolicyDecision::Block if self.config.enforce => {
+                    self.stats.blocked.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                PolicyDecision::Block => {
+                    self.stats.held.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            if decision == PolicyDecision::AllowAndLog
+                && flow_direction == "client_to_server"
+                && self.throttle_observe(peer, &mut throttle_counted)
+            {
+                return Ok(());
             }
 
             writer.write_all(&buffer[..read]).await?;
@@ -314,6 +444,7 @@ impl TcpProxy {
         let mut pending: Vec<u8> = Vec::new();
         let mut skip_remaining = 0usize;
         let mut classified = false;
+        let mut throttle_counted = false;
 
         loop {
             let read = match tokio::time::timeout(
@@ -403,6 +534,12 @@ impl TcpProxy {
                         self.stats.held.fetch_add(1, Ordering::Relaxed);
                     }
                     _ => {}
+                }
+                if decision == PolicyDecision::AllowAndLog
+                    && flow_direction == "client_to_server"
+                    && self.throttle_observe(peer, &mut throttle_counted)
+                {
+                    return Ok(());
                 }
 
                 writer.write_all(&frame).await?;
@@ -695,6 +832,9 @@ fn snapshot(stats: &TcpStats) -> TcpStatsSnapshot {
         connections: stats.connections.load(Ordering::Relaxed),
         blocked: stats.blocked.load(Ordering::Relaxed),
         held: stats.held.load(Ordering::Relaxed),
+        throttled: stats.throttled.load(Ordering::Relaxed),
+        throttle_bans: stats.throttle_bans.load(Ordering::Relaxed),
+        would_throttle: stats.would_throttle.load(Ordering::Relaxed),
         bytes_forwarded: stats.bytes_forwarded.load(Ordering::Relaxed),
         errors: stats.errors.load(Ordering::Relaxed),
         smb_frames: stats.smb_frames.load(Ordering::Relaxed),

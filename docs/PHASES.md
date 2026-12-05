@@ -42,6 +42,38 @@
 | AI 판정 | SQLi 이벤트 수집(Premium) | `analysis_source=rules+ai-http-semantic`, risk/confidence와 근거 기록 |
 | AI 고정 픽스처 | `cargo test -p securitai-ai` (커밋된 28KB 번들) | 매 실행마다 sklearn 기준 4행 재생 일치, 변조 블롭 거부, 양성/주입 분리 확인 |
 
+## 운영 계약 (이번 추가)
+
+| 항목 | 구현 | 한계·검증 |
+|---|---|---|
+| 결정 재현 | `decision replay`, `decision_fingerprints` 테이블(스키마 bump 없음) | 입력 지문(엔진·스키마·이벤트 해시·규칙·정책·분석기·등급)과 결과를 비교. 지문이 없는 결정은 거부. 시퀀스 규칙은 여러 이벤트에 걸치므로 replay가 한 이벤트로는 재현하지 못함 |
+| 반사실 | `decision counterfactual`, `dashboard explain --counterfactual` | 매칭된 규칙만 후보. 단일 제거로 뒤집히는지, 전체 제거 시 결정은 따로 보고. 정책 변경은 다루지 않음 |
+| 오탐 예산 | `bench gate --fp-budget --min-tpr` | `hold`+`block`을 표시로 계산. 자체 코퍼스 라벨이 기준이며 제3자 검증은 아님 |
+| 벤치 재현 | `bench reproduce --out` | 엔진 버전·이벤트 스키마·코퍼스 SHA-256·tpr/fpr·p50/p95를 기록. `evaluate_with`라 탐지/사건/감사를 저장하지 않음 |
+| 정책 PR | `policy diff --policy/--rules` | 저장된 결정과 후보 재계산을 비교하고 후보는 설치하지 않음. 후보 규칙의 오래된 integrity는 비교용으로만 무시. 시퀀스 효과는 `current drift`로 별도 표시 |
+| WAF 컴파일 | `policy export --target coraza\|modsecurity\|cloudflare` | HTTP 규칙만 대상. `any`는 ModSecurity에서 규칙 N개로 펼치고, 시퀀스·비-HTTP·표현 불가 연산자는 "Skipped rules"에 이유와 함께 남김 |
+| 실행 개입 | `contain file/restore` | 실행 비트 제거 + macOS quarantine 속성. ES 없이 가능한 **시간 벌기**이며 커널 차단이 아님. 서명 앱·이미 승인된 앱은 막지 못함. 테스트는 임시 파일로만 수행 |
+| 사건 타임라인 | `incidents timeline <id>` | 같은 `context_id`의 이벤트를 시간순으로, 각 결정·위험도·요약과 함께 표시. 문맥이 없는 사건은 거부 |
+| 프로세스 계보 | `features.lineage` (에이전트 관찰) | 이미지 + 부모 관찰 시작 시각 + 정규화 argv의 128비트 지문. 부모가 관찰되지 않았으면 `-`로 남으며 증명이 아니라 상관 단서 |
+| 시퀀스 규칙 | `sequence {within_ms, steps}` (2..=8) | 상관 키는 context 또는 PID. 진행 상태 최대 2,048, 윈도우 만료 시 드롭. 단일 이벤트 평가기는 시퀀스 규칙을 건너뜀 |
+| 모델 슬롯 | `model activate --slot a\|b`, `model rollback` | 번들 `manifest.json`의 파일 해시를 검증한 뒤 슬롯을 기록. 런타임 추론 경로는 여전히 `--models`/`SECURITAI_MODELS_DIR`가 결정하므로 자동 반영은 아님 |
+| 플릿 롤업 | `fleet export/merge` | 이벤트 본문 없이 카운터만. `--key`가 있으면 HMAC-SHA256 서명, 병합은 다이제스트·서명 검증. 중앙 백엔드·RBAC·멀티테넌시는 여전히 없음 |
+
+검증 (임시 DB, 2026-12-05, schema v3 유지): 결정 지문 저장 → replay `reproducible yes`, 규칙 추가 후 `no` (`rules 47 -> 48`); 반사실 `sec.http.sqli 제거 → allow`, `dashboard explain --counterfactual` 동일; `.zip → .sh` 배치가 `block`(risk 95, `local.seq.zip-then-sh`)로 기록되고 후보에서 규칙 비활성화 시 diff `changed 1`, 타임라인이 allow(0)→block(95) 표시; `bench gate` PASS(0.01 예산, p50 1.31ms)와 오탐 예산 실패 시 종료 코드 1; `policy diff` 후보 규칙의 오래된 integrity 무시(비교용); `contain file` 755→644(+quarantine)·`restore` 755와 `--mode` 지정; `incidents timeline`이 같은 context의 2건을 시간순 표시; `fleet export` 서명 → 병합 2호스트, 변조 롤업·잘못된 키 거부; `model activate` 슬롯 a/b·`rollback` 전환과 번들 변조 거부; `policy export`가 48개 중 3개를 Coraza로 컴파일하고 나머지는 이유와 함께 생략.
+
+제한: 시퀀스 진행 상태는 프로세스 메모리라 이벤트별 `events ingest` 호출 사이에는 이어지지 않습니다. 지속 평가는 `agent run`/`proxy`/`tcp` 런타임에서만 유지됩니다.
+
+## 요청 평판 게이트 (이번 추가)
+
+`proxy run`과 `tcp run`이 **`allow_and_log` 결정의 볼륨**을 클라이언트별 슬라이딩 윈도(기본 60초)로 세고, 한도(기본 60회)를 넘으면 지수 백오프 ban(기본 5분, 최대 1시간) 동안 입장을 거부합니다. HTTP는 429 + `Retry-After`, TCP는 accept 직후 close입니다. 구현은 `engine/throttle`의 순수 상태 기계 + `client_throttle` 테이블(스키마 bump 없음) + 두 게이트웨이 배선입니다.
+
+- **세지 않는 것**: `block`(이미 거부), `hold`(통과), 응답 방향 결정. 거부된 요청도 strike를 늘리지 않아 자기 강화 루프를 막습니다.
+- **공유·영속**: ban은 SQLite에 저장되어 재시작과 다른 게이트웨이에서도 유지됩니다. 카운트 윈도는 프로세스 메모리라 재시작 시 비어 있습니다(ban은 유지).
+- **프라이버시·NAT**: 저장 키는 주소의 SHA-256. `--throttle-subnet-prefix 24|64`, `--throttle-exempt <CIDR>`, `--throttle-scope http|tcp|both`, `--throttle-tcp-unit connection|chunk`, `--throttle-dry-run`, `--no-throttle`.
+- **한계**: DDoS 방어가 아니며, IP를 분산하는 공격자는 우회합니다. NAT 뒤 정상 사용자가 함께 ban될 수 있어 기본 60회/60초와 dry-run을 먼저 권합니다.
+
+검증 (임시 DB, 2026-12-05): `/logme`에 risk 30 규칙을 설치해 allow_and_log를 만들고 `--throttle-allow-and-log 2`로 4회 요청 → 3번째까지 통과, 4번째 `429` + `Retry-After`; `throttle list`에 ban 표시; 프록시 재시작 후에도 `429`; `throttle unban` 후 재시작하면 200/404 통과; `--throttle-exempt 127.0.0.1/32`는 limit 0에서도 통과; TCP는 첫 연결 echo, 한도 초과 연결은 close, 다음 연결은 accept 단계에서 reset; TCP ban(scope both)이 HTTP에서도 `429`; `--throttle-dry-run`은 ban을 저장하지 않고 `would throttle`만 기록. 단위 테스트 16개(윈도 경계·지수 백오프·strike 감쇠·면제·서브넷·scope·복원) 통과.
+
 ## 남은 작업 (우선순위)
 
 1. **Apple entitlement 확보**: `com.apple.developer.endpoint-security.client` 승인 + 공증된 system extension + root. 승인 후 `agents/macos`에 `es_new_client` 수집기를 추가하면 규칙/위험도/정책 계층은 변경 없이 실행 전 차단까지 이어집니다.

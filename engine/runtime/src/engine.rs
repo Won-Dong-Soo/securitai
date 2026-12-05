@@ -1,6 +1,7 @@
 //! The wired engine.
 
 use crate::adaptive::AdaptiveHoldTracker;
+use crate::replay::{DecisionFingerprint, ReplayReport};
 use crate::status::{Diagnostics, PlatformInfo, StatusSnapshot};
 use crate::EngineError;
 use securitai_ai::{
@@ -15,7 +16,7 @@ use securitai_licensing::LicenseState;
 use securitai_nexus::{analyzers_for, Runner};
 use securitai_policy::{Entitlement, Policy, PolicyDecision, PolicyEngine, PolicyOutcome};
 use securitai_risk::{RiskAnalyzer, RiskAssessment, RiskEngine, RuleAnalyzer};
-use securitai_rules::{Rule, RuleEvaluation, RuleSet};
+use securitai_rules::{Rule, RuleEvaluation, RuleMatch, RuleSet, SequenceTracker};
 use securitai_storage::{DetectionRecord, Storage};
 use serde::Serialize;
 use std::path::Path;
@@ -51,6 +52,28 @@ impl EvaluatedEvent {
     pub fn decision(&self) -> PolicyDecision {
         self.outcome.decision
     }
+}
+
+/// One rule whose removal alone flips a restrictive decision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CounterfactualFlip {
+    pub removed_rule_ids: Vec<String>,
+    pub decision: PolicyDecision,
+    pub residual_rule_ids: Vec<String>,
+}
+
+/// Result of `securitai decision counterfactual <id>`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CounterfactualReport {
+    pub detection_id: String,
+    pub decision: PolicyDecision,
+    pub risk_score: f32,
+    pub matched_rule_ids: Vec<String>,
+    pub flips: Vec<CounterfactualFlip>,
+    /// Decision when every matched rule is removed; `None` when no rule
+    /// matched or the decision was already non-restrictive.
+    pub all_rules_removed: Option<PolicyDecision>,
+    pub explanation: String,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -144,6 +167,8 @@ pub struct SecurityEngine {
     behavior: Mutex<BehaviorAnalyzer>,
     /// Optional beta: time-decayed per-client hold escalation.
     adaptive: Mutex<AdaptiveHoldTracker>,
+    /// Stateful progress of every sequence rule.
+    sequence: Mutex<SequenceTracker>,
     started_at: i64,
     counters: Mutex<Counters>,
 }
@@ -602,6 +627,7 @@ impl SecurityEngine {
             context: Mutex::new(ContextStore::new(ContextConfig::default())),
             behavior: Mutex::new(BehaviorAnalyzer::new(BehaviorConfig::default())),
             adaptive: Mutex::new(AdaptiveHoldTracker::new(adaptive_hold)),
+            sequence: Mutex::new(SequenceTracker::new()),
             started_at: securitai_core::time::now_millis(),
             counters: Mutex::new(Counters::default()),
         })
@@ -742,11 +768,26 @@ impl SecurityEngine {
         // In AI-only mode HTTP runs no rule evaluation at all. The rule
         // analyzer is not registered, and this empty evaluation makes the web
         // decision path independent of any signature.
-        let evaluation = if self.config.ai_only && event.event_type.is_http() {
+        let mut evaluation = if self.config.ai_only && event.event_type.is_http() {
             RuleEvaluation::default()
         } else {
             rules.evaluate(event)
         };
+
+        // Sequence rules span several events, so the stateful tracker advances
+        // them here instead of inside the single-event evaluator.
+        if !(self.config.ai_only && event.event_type.is_http()) {
+            let mut tracker = self
+                .sequence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for rule in rules.sequence_candidates(event.event_type) {
+                if let Some(matched) = tracker.observe(rule, event, event.timestamp) {
+                    evaluation.matches.push(matched);
+                }
+            }
+            sort_matches(&mut evaluation.matches);
+        }
 
         let assessment = self
             .risk
@@ -819,6 +860,18 @@ impl SecurityEngine {
             analysis_failure: outcome.analysis_failure,
         };
         self.storage.record_evaluation(&redacted, &record)?;
+        // The fingerprint is what makes `decision replay` possible: it records
+        // the rule, policy, model and engine inputs next to the result.
+        let fingerprint = DecisionFingerprint::capture(
+            &redacted,
+            self.entitlement.tier(),
+            &rules,
+            &policy,
+            &outcome,
+            &assessment,
+        );
+        self.storage
+            .set_detection_fingerprint(&detection_id, &serde_json::to_string(&fingerprint)?)?;
 
         if let Some(client) = adaptive_client.as_deref() {
             self.adaptive
@@ -894,6 +947,158 @@ impl SecurityEngine {
             outcome,
             detection_id,
             tier: self.entitlement.tier().to_string(),
+        })
+    }
+
+    /// Evaluates one event without persisting a detection or an incident.
+    ///
+    /// Used by `bench`, `policy diff`, `decision replay` and `counterfactual`:
+    /// they must compare decisions without changing the database they read.
+    /// Sequence rules are advanced against a throwaway tracker, so a
+    /// comparison cannot consume the live sequence state.
+    pub fn evaluate_with(
+        &self,
+        event: &SecurityEvent,
+        rules: &RuleSet,
+        policy: &Policy,
+    ) -> Result<(PolicyOutcome, RiskAssessment), EngineError> {
+        validate_event(event)?;
+        let mut evaluation = if self.config.ai_only && event.event_type.is_http() {
+            RuleEvaluation::default()
+        } else {
+            rules.evaluate(event)
+        };
+        if !(self.config.ai_only && event.event_type.is_http()) {
+            let mut tracker = SequenceTracker::new();
+            for rule in rules.sequence_candidates(event.event_type) {
+                if let Some(matched) = tracker.observe(rule, event, event.timestamp) {
+                    evaluation.matches.push(matched);
+                }
+            }
+            sort_matches(&mut evaluation.matches);
+        }
+        let assessment = self
+            .risk
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .analyze(event, &evaluation);
+        let mut policy = policy.clone();
+        if self.config.ai_only && event.event_type.is_http() {
+            apply_ai_only_thresholds(&mut policy);
+        }
+        let outcome = PolicyEngine::new().decide(
+            &policy,
+            self.entitlement.as_ref(),
+            event,
+            &assessment,
+            evaluation.rule_ids(),
+        );
+        Ok((outcome, assessment))
+    }
+
+    /// Re-evaluates a stored detection and compares both fingerprints.
+    pub fn replay(&self, detection_id: &str) -> Result<ReplayReport, EngineError> {
+        let stored_json = self
+            .storage
+            .detection_fingerprint(detection_id)?
+            .ok_or_else(|| EngineError::NoFingerprint(detection_id.to_string()))?;
+        let stored: DecisionFingerprint = serde_json::from_str(&stored_json)?;
+        let explanation = self.storage.explain_decision(detection_id)?;
+        let rules = self.rules_snapshot();
+        let policy = self.policy_snapshot();
+        let (outcome, assessment) = self.evaluate_with(&explanation.event, &rules, &policy)?;
+        let mut effective_policy = policy;
+        if self.config.ai_only && explanation.event.event_type.is_http() {
+            apply_ai_only_thresholds(&mut effective_policy);
+        }
+        let current = DecisionFingerprint::capture(
+            &explanation.event,
+            self.entitlement.tier(),
+            &rules,
+            &effective_policy,
+            &outcome,
+            &assessment,
+        );
+        let differences = stored.differences(&current);
+        Ok(ReplayReport {
+            detection_id: detection_id.to_string(),
+            reproducible: differences.is_empty(),
+            differences,
+            stored,
+            current,
+        })
+    }
+
+    /// Finds the smallest matched-rule change that would lift a restrictive
+    /// decision.
+    ///
+    /// Only matched rules are candidates: a rule that did not match cannot
+    /// explain the decision. Removing every matched rule is reported
+    /// separately, because the joint effect can differ from any single
+    /// removal.
+    pub fn counterfactual(&self, detection_id: &str) -> Result<CounterfactualReport, EngineError> {
+        let explanation = self.storage.explain_decision(detection_id)?;
+        let event = &explanation.event;
+        let rules = self.rules_snapshot();
+        let policy = self.policy_snapshot();
+        let (base, base_assessment) = self.evaluate_with(event, &rules, &policy)?;
+        let restrictive = base.decision.is_restrictive();
+        let matched = base.matched_rule_ids.clone();
+        let mut flips = Vec::new();
+        let mut all_rules_removed = None;
+        if restrictive && !matched.is_empty() {
+            for removed in &matched {
+                let kept: Vec<Rule> = rules
+                    .rules()
+                    .iter()
+                    .filter(|rule| &rule.id != removed)
+                    .cloned()
+                    .collect();
+                let candidate = RuleSet::new(kept)?;
+                let (outcome, _) = self.evaluate_with(event, &candidate, &policy)?;
+                if !outcome.decision.is_restrictive() {
+                    flips.push(CounterfactualFlip {
+                        removed_rule_ids: vec![removed.clone()],
+                        decision: outcome.decision,
+                        residual_rule_ids: outcome.matched_rule_ids,
+                    });
+                }
+            }
+            let kept: Vec<Rule> = rules
+                .rules()
+                .iter()
+                .filter(|rule| !matched.contains(&rule.id))
+                .cloned()
+                .collect();
+            let candidate = RuleSet::new(kept)?;
+            let (outcome, _) = self.evaluate_with(event, &candidate, &policy)?;
+            all_rules_removed = Some(outcome.decision);
+        }
+        let summary = if !restrictive {
+            "the decision is not restrictive; no rule change is needed".to_string()
+        } else if matched.is_empty() {
+            "no rule matched; a rule change alone cannot flip this decision".to_string()
+        } else if flips.is_empty() {
+            "removing any single matched rule keeps the decision restrictive".to_string()
+        } else {
+            format!(
+                "{} matched rule(s) alone explain the decision: {}",
+                flips.len(),
+                flips
+                    .iter()
+                    .map(|flip| flip.removed_rule_ids.join(","))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        Ok(CounterfactualReport {
+            detection_id: detection_id.to_string(),
+            decision: base.decision,
+            risk_score: base_assessment.risk_score,
+            matched_rule_ids: matched,
+            flips,
+            all_rules_removed,
+            explanation: summary,
         })
     }
 
@@ -1234,6 +1439,17 @@ fn apply_ai_only_thresholds(policy: &mut Policy) {
     }
 }
 
+/// Highest priority first, then strongest evidence, then stable by id.
+fn sort_matches(matches: &mut [RuleMatch]) {
+    matches.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| right.risk_score.cmp(&left.risk_score))
+            .then_with(|| left.rule_id.cmp(&right.rule_id))
+    });
+}
+
 /// Severity implied by a numeric risk score, used for incident grouping.
 fn severity_for(risk: f32) -> Severity {
     if risk >= 85.0 {
@@ -1381,6 +1597,7 @@ mod tests {
                 action: RuleAction::Review,
                 metadata: RuleMetadata::default(),
                 integrity: None,
+                sequence: None,
             })
             .unwrap();
 

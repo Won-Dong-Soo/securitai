@@ -3,9 +3,9 @@
 use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
 use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
-    DecisionCursor, DecisionExplanation, DecisionFilter, DetectionRecord, DeviceInfo,
-    IncidentRecord, LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision,
-    StorageStats, StoredDetection, StoredEvent,
+    ContextTimelineRow, DecisionCursor, DecisionExplanation, DecisionFilter, DetectionRecord,
+    DeviceInfo, IncidentRecord, LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord,
+    RecentDecision, StorageStats, StoredDetection, StoredEvent,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,6 +13,7 @@ use securitai_core::{time, Evidence, SecurityEvent};
 use securitai_policy::{Policy, PolicyDecision};
 use securitai_risk::AnalysisStatus;
 use securitai_rules::Rule;
+use securitai_throttle::{Scope, StoredThrottle};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
@@ -118,6 +119,24 @@ impl Storage {
                  PRAGMA journal_size_limit = 33554432;",
             )?;
         }
+        // Decision fingerprints live in their own additive table. Creating
+        // it on open keeps an older build (which ignores it) compatible:
+        // no `user_version` bump and no column rewrite of `detections`.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS decision_fingerprints (
+                 detection_id TEXT PRIMARY KEY,
+                 fingerprint_json TEXT NOT NULL,
+                 recorded_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS client_throttle (
+                 client_key TEXT PRIMARY KEY,
+                 banned_until INTEGER NOT NULL,
+                 strikes INTEGER NOT NULL,
+                 last_seen INTEGER NOT NULL,
+                 reason TEXT NOT NULL,
+                 scope TEXT NOT NULL
+             );",
+        )?;
         Ok(())
     }
 
@@ -366,6 +385,179 @@ impl Storage {
             ingested_at,
             audit,
         })
+    }
+
+    /// Stores what shaped one decision (`decision replay`).
+    pub fn set_detection_fingerprint(
+        &self,
+        detection_id: &str,
+        fingerprint_json: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO decision_fingerprints (detection_id, fingerprint_json, recorded_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(detection_id) DO UPDATE SET
+                fingerprint_json = excluded.fingerprint_json,
+                recorded_at = excluded.recorded_at",
+            params![detection_id, fingerprint_json, time::now_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// The fingerprint recorded with a detection, when one exists.
+    pub fn detection_fingerprint(
+        &self,
+        detection_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT fingerprint_json FROM decision_fingerprints WHERE detection_id = ?1",
+                params![detection_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persists a temporary client ban. The key is a SHA-256 digest; the
+    /// address itself is never stored here.
+    pub fn save_throttle(&self, record: &StoredThrottle) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO client_throttle
+                (client_key, banned_until, strikes, last_seen, reason, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(client_key) DO UPDATE SET
+                banned_until = excluded.banned_until,
+                strikes = excluded.strikes,
+                last_seen = excluded.last_seen,
+                reason = excluded.reason,
+                scope = excluded.scope",
+            params![
+                record.client_key,
+                record.banned_until,
+                record.strikes as i64,
+                record.last_seen,
+                record.reason,
+                record.scope.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Bans saved by this or another gateway process. Expired rows are pruned
+    /// on read so the table cannot grow without bound.
+    pub fn throttle_records(
+        &self,
+        active_only: bool,
+        now: i64,
+    ) -> Result<Vec<StoredThrottle>, StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM client_throttle WHERE banned_until <= ?1",
+            params![now],
+        )?;
+        let mut statement = conn.prepare(
+            "SELECT client_key, banned_until, strikes, last_seen, reason, scope
+             FROM client_throttle
+             WHERE (?2 = 0 OR banned_until > ?1)
+             ORDER BY banned_until DESC",
+        )?;
+        let rows = statement.query_map(
+            params![now, if active_only { 1_i64 } else { 0_i64 }],
+            |row| {
+                let scope: String = row.get(5)?;
+                Ok(StoredThrottle {
+                    client_key: row.get(0)?,
+                    banned_until: row.get(1)?,
+                    strikes: row.get::<_, i64>(2)?.max(0) as u32,
+                    last_seen: row.get(3)?,
+                    reason: row.get(4)?,
+                    scope: Scope::parse(&scope).unwrap_or(Scope::Both),
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lifts a ban, for `securitai throttle unban`.
+    pub fn delete_throttle(&self, client_key: &str) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM client_throttle WHERE client_key = ?1",
+            params![client_key],
+        )? > 0)
+    }
+
+    /// One incident by id.
+    pub fn incident(&self, incident_id: &str) -> Result<Option<IncidentRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT incident_id, title, severity, status, context_id, first_seen, last_seen, event_count
+                 FROM incidents WHERE incident_id = ?1",
+                params![incident_id],
+                |row| {
+                    Ok(IncidentRecord {
+                        incident_id: row.get(0)?,
+                        title: row.get(1)?,
+                        severity: row.get(2)?,
+                        status: row.get(3)?,
+                        context_id: row.get(4)?,
+                        first_seen: row.get(5)?,
+                        last_seen: row.get(6)?,
+                        event_count: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Correlated events of one context with their decisions, oldest first.
+    pub fn context_timeline(
+        &self,
+        context_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ContextTimelineRow>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT e.event_id, e.timestamp, e.event_type, d.decision, d.risk_score, e.raw_json
+             FROM events e LEFT JOIN detections d ON d.event_id = e.event_id
+             WHERE e.context_id = ?1
+             ORDER BY e.timestamp ASC, e.rowid ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![context_id, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<f32>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut timeline = Vec::new();
+        for row in rows {
+            let (event_id, timestamp, event_type, decision, risk_score, raw) = row?;
+            let event: SecurityEvent = serde_json::from_str(&raw)?;
+            let decision = decision.and_then(|value| {
+                serde_json::from_value::<PolicyDecision>(serde_json::Value::String(value)).ok()
+            });
+            timeline.push(ContextTimelineRow {
+                event_id,
+                timestamp,
+                event_type,
+                decision,
+                risk_score,
+                summary: event.summary(),
+            });
+        }
+        Ok(timeline)
     }
 
     /// Event decisions by protocol. `uninspected` means the event has no
@@ -1243,6 +1435,13 @@ impl Storage {
         let removed = conn.execute(
             "DELETE FROM events WHERE timestamp < ?1",
             params![cutoff_millis],
+        )?;
+        // A detection removed by the cascade must not leave its fingerprint
+        // behind, or replay would keep data for a decision that is gone.
+        conn.execute(
+            "DELETE FROM decision_fingerprints
+             WHERE detection_id NOT IN (SELECT detection_id FROM detections)",
+            [],
         )?;
         Ok(removed)
     }

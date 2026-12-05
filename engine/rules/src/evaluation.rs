@@ -198,6 +198,21 @@ impl RuleSet {
         detect_conflicts(&self.rules)
     }
 
+    /// Enabled sequence rules that apply to one event type.
+    ///
+    /// The runtime feeds every event to these rules' tracker; the single-event
+    /// evaluator intentionally skips them.
+    pub fn sequence_candidates(&self, event_type: EventType) -> Vec<&Rule> {
+        let Some(candidates) = self.index.get(&event_type) else {
+            return Vec::new();
+        };
+        candidates
+            .iter()
+            .map(|position| &self.rules[*position])
+            .filter(|rule| rule.enabled && rule.sequence.is_some())
+            .collect()
+    }
+
     /// Evaluates all enabled rules that apply to the event's type.
     pub fn evaluate(&self, event: &SecurityEvent) -> RuleEvaluation {
         let mut evaluation = RuleEvaluation::default();
@@ -208,6 +223,11 @@ impl RuleSet {
         for position in candidates {
             let rule = &self.rules[*position];
             if !rule.enabled {
+                continue;
+            }
+            // Sequence rules are evaluated by the stateful tracker, not by the
+            // single-event evaluator: their steps span several events.
+            if rule.sequence.is_some() {
                 continue;
             }
             evaluation.inspected_rules += 1;
@@ -279,6 +299,7 @@ mod tests {
             action: RuleAction::Review,
             metadata: RuleMetadata::default(),
             integrity: None,
+            sequence: None,
         }
     }
 

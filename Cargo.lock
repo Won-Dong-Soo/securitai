@@ -3828,6 +3828,7 @@ dependencies = [
  "securitai-rules",
  "securitai-runtime",
  "securitai-storage",
+ "securitai-throttle",
  "securitai-update",
  "serde",
  "serde_json",
@@ -3967,6 +3968,7 @@ dependencies = [
  "securitai-policy",
  "securitai-runtime",
  "securitai-tests",
+ "securitai-throttle",
  "securitai-waf",
  "serde",
  "serde_json",
@@ -4029,6 +4031,7 @@ dependencies = [
  "securitai-policy",
  "securitai-risk",
  "securitai-rules",
+ "securitai-throttle",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4050,6 +4053,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "securitai-throttle"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@
 //! later without changing the event contract.
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -36,10 +36,12 @@ pub trait PlatformAgent: Send + Sync {
 /// Tracks which PIDs have already been observed.
 ///
 /// The first call only seeds the snapshot: reporting every process running at
-/// startup would flood the queue and produce no security value.
+/// startup would flood the queue and produce no security value. Each observed
+/// PID keeps its first-seen time so a child's lineage can reference the
+/// parent's start time even after PIDs are reused.
 #[derive(Debug, Default)]
 pub struct ProcessDiff {
-    seen: HashSet<u32>,
+    seen: HashMap<u32, i64>,
     seeded: bool,
 }
 
@@ -53,17 +55,36 @@ impl ProcessDiff {
     }
 
     pub fn diff(&mut self, current: &[ProcessInfo]) -> Vec<ProcessInfo> {
+        self.diff_with_lineage(current, securitai_core::time::now_millis())
+            .into_iter()
+            .map(|(process, _)| process)
+            .collect()
+    }
+
+    /// Like [`ProcessDiff::diff`], also returning the observed start time of
+    /// the parent when it was seen before.
+    pub fn diff_with_lineage(
+        &mut self,
+        current: &[ProcessInfo],
+        now: i64,
+    ) -> Vec<(ProcessInfo, Option<i64>)> {
         let mut fresh = Vec::new();
-        let current_pids: HashSet<u32> = current.iter().map(|process| process.pid).collect();
         if self.seeded {
             for process in current {
-                if !self.seen.contains(&process.pid) {
-                    fresh.push(process.clone());
+                if self.seen.contains_key(&process.pid) {
+                    continue;
                 }
+                let parent_started_at = self.seen.get(&process.parent_pid).copied();
+                fresh.push((process.clone(), parent_started_at));
             }
         }
-        // Keep only PIDs that still exist so the set cannot grow without bound.
-        self.seen = current_pids;
+        // Keep only PIDs that still exist so the map cannot grow without
+        // bound, while retaining each surviving PID's first-seen time.
+        self.seen
+            .retain(|pid, _| current.iter().any(|process| process.pid == *pid));
+        for process in current {
+            self.seen.entry(process.pid).or_insert(now);
+        }
         self.seeded = true;
         fresh
     }

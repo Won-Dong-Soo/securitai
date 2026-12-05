@@ -33,6 +33,7 @@ use securitai_nexus::http;
 use securitai_nexus::pe;
 use securitai_policy::PolicyDecision;
 use securitai_runtime::{Direction, ProxyMode, SecurityEngine, TlsMode, TransactionMeta};
+use securitai_throttle::{Admission, Scope, StoredThrottle, ThrottleConfig, ThrottleGate};
 use securitai_waf::{
     build_event, build_response_event, declared_content_length, parse_head, parse_response_head,
     HttpError, HttpLimits, ParsedRequest, ParsedResponse,
@@ -68,6 +69,8 @@ pub struct ProxyConfig {
     pub mitm_hosts: Vec<String>,
     pub ca_dir: PathBuf,
     pub max_inspect_body: usize,
+    /// Temporary denial after repeated `allow_and_log` decisions.
+    pub throttle: Option<ThrottleConfig>,
 }
 
 impl ProxyConfig {
@@ -83,6 +86,7 @@ impl ProxyConfig {
             mitm_hosts: Vec::new(),
             ca_dir: std::env::temp_dir().join("securitai-ca"),
             max_inspect_body: 1024 * 1024,
+            throttle: None,
         }
     }
 
@@ -98,6 +102,7 @@ impl ProxyConfig {
             mitm_hosts: Vec::new(),
             ca_dir: std::env::temp_dir().join("securitai-ca"),
             max_inspect_body: 1024 * 1024,
+            throttle: None,
         }
     }
 
@@ -122,6 +127,9 @@ pub struct ProxyStats {
     pub requests: AtomicU64,
     pub blocked: AtomicU64,
     pub held: AtomicU64,
+    pub throttled: AtomicU64,
+    pub throttle_bans: AtomicU64,
+    pub would_throttle: AtomicU64,
     pub forwarded: AtomicU64,
     pub rejected: AtomicU64,
     pub upstream_errors: AtomicU64,
@@ -137,6 +145,9 @@ pub struct ProxyStatsSnapshot {
     pub requests: u64,
     pub blocked: u64,
     pub held: u64,
+    pub throttled: u64,
+    pub throttle_bans: u64,
+    pub would_throttle: u64,
     pub forwarded: u64,
     pub rejected: u64,
     pub upstream_errors: u64,
@@ -231,6 +242,7 @@ pub struct Proxy {
     windows: Mutex<DestinationWindow>,
     ca: Option<Arc<tls::CertificateAuthority>>,
     connector: Option<tokio_rustls::TlsConnector>,
+    throttle: Mutex<Option<ThrottleGate>>,
 }
 
 impl Proxy {
@@ -248,6 +260,16 @@ impl Proxy {
             }
         };
         let connector = ca.as_ref().and_then(|_| tls::upstream_connector().ok());
+        let mut throttle = config.throttle.clone().map(ThrottleGate::new);
+        if let Some(gate) = throttle.as_mut() {
+            match engine
+                .storage()
+                .throttle_records(false, securitai_core::time::now_millis())
+            {
+                Ok(records) => gate.restore(records),
+                Err(error) => eprintln!("securitai: cannot restore throttle bans: {error}"),
+            }
+        }
         Self {
             engine,
             config,
@@ -255,7 +277,84 @@ impl Proxy {
             windows: Mutex::new(DestinationWindow::default()),
             ca,
             connector,
+            throttle: Mutex::new(throttle),
         }
+    }
+
+    /// `Some((retry_after_ms, reason))` when the client is temporarily denied.
+    fn throttle_check(&self, peer: SocketAddr) -> Option<(i64, String)> {
+        let mut guard = self
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = guard.as_mut()?;
+        match gate.admit_at(peer.ip(), securitai_core::time::now_millis(), Scope::Http) {
+            Admission::Admit => None,
+            Admission::Reject {
+                retry_after_ms,
+                reason,
+            } => Some((retry_after_ms, reason)),
+        }
+    }
+
+    /// Counts one `allow_and_log` decision and persists a new ban.
+    fn throttle_observe(&self, peer: SocketAddr) {
+        let now = securitai_core::time::now_millis();
+        let event = {
+            let mut guard = self
+                .throttle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(gate) = guard.as_mut() else {
+                return;
+            };
+            gate.observe(peer.ip(), now)
+        };
+        let Some(event) = event else {
+            return;
+        };
+        if event.dry_run {
+            self.stats.would_throttle.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "securitai: would throttle {} for {}s: {}",
+                &event.client_key[..12.min(event.client_key.len())],
+                event.duration_ms / 1000,
+                event.reason
+            );
+            return;
+        }
+        self.stats.throttle_bans.fetch_add(1, Ordering::Relaxed);
+        let record = StoredThrottle {
+            client_key: event.client_key.clone(),
+            banned_until: event.banned_until,
+            strikes: event.strikes,
+            last_seen: now,
+            reason: event.reason.clone(),
+            scope: event.scope,
+        };
+        if let Err(error) = self.engine.storage().save_throttle(&record) {
+            eprintln!("securitai: cannot persist throttle ban: {error}");
+        }
+        let detail = format!(
+            "scope {}; strikes {}; {}s; {}",
+            event.scope.as_str(),
+            event.strikes,
+            event.duration_ms / 1000,
+            event.reason
+        );
+        let _ = self.engine.storage().append_audit(
+            "throttle",
+            "ban",
+            Some(&event.client_key),
+            "success",
+            Some(&detail),
+        );
+        eprintln!(
+            "securitai: throttled {} for {}s ({} allow_and_log limit)",
+            &event.client_key[..12.min(event.client_key.len())],
+            event.duration_ms / 1000,
+            event.reason
+        );
     }
 
     /// The CA certificate path, for the operator to trust explicitly.
@@ -370,6 +469,11 @@ impl Proxy {
         tls_mode: TlsMode,
         fixed_destination: Option<(String, u16)>,
     ) -> Result<(), HttpError> {
+        if let Some((retry_after_ms, reason)) = self.throttle_check(peer) {
+            self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+            respond_throttled(&mut client, retry_after_ms, &reason).await;
+            return Ok(());
+        }
         let started = Instant::now();
         // A decrypted CONNECT already told us where to go; the inner Host
         // header must not override it.
@@ -433,6 +537,9 @@ impl Proxy {
                     return Ok(());
                 }
             };
+        if request_outcome.decision == PolicyDecision::AllowAndLog {
+            self.throttle_observe(peer);
+        }
         let request_decision = self
             .engine
             .effective_decision(request_outcome.decision, self.config.enforce);
@@ -1196,6 +1303,9 @@ fn snapshot(stats: &ProxyStats) -> ProxyStatsSnapshot {
         requests: stats.requests.load(Ordering::Relaxed),
         blocked: stats.blocked.load(Ordering::Relaxed),
         held: stats.held.load(Ordering::Relaxed),
+        throttled: stats.throttled.load(Ordering::Relaxed),
+        throttle_bans: stats.throttle_bans.load(Ordering::Relaxed),
+        would_throttle: stats.would_throttle.load(Ordering::Relaxed),
         forwarded: stats.forwarded.load(Ordering::Relaxed),
         rejected: stats.rejected.load(Ordering::Relaxed),
         upstream_errors: stats.upstream_errors.load(Ordering::Relaxed),
@@ -1351,6 +1461,25 @@ async fn respond_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, messa
     let _ = stream.shutdown().await;
 }
 
+async fn respond_throttled<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    retry_after_ms: i64,
+    reason: &str,
+) {
+    let retry_after_seconds = ((retry_after_ms.max(0) + 999) / 1000).max(1);
+    let body = format!(
+        "{{\"throttled\":true,\"engine\":\"securitai\",\"retry_after_ms\":{retry_after_ms},\"reason\":{}}}",
+        serde_json::to_string(reason).unwrap_or_else(|_| "\"throttled\"".to_string())
+    );
+    let response = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nRetry-After: {retry_after_seconds}\r\nX-Securitai-Decision: throttle\r\nX-Securitai-Gate: throttle\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
 async fn respond_blocked<S: AsyncWrite + Unpin>(stream: &mut S, reason: &str) {
     let body = format!(
         "{{\"blocked\":true,\"engine\":\"securitai\",\"reason\":{}}}",
@@ -1369,6 +1498,7 @@ fn status_text(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
         403 => "Forbidden",
+        429 => "Too Many Requests",
         408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",

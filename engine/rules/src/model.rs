@@ -16,6 +16,10 @@ pub const MAX_RULE_NAME_LEN: usize = 200;
 /// bounded while allowing one rule to cover a whole payload family.
 pub const MAX_CONDITIONS: usize = 64;
 pub const MAX_CONDITION_VALUE_BYTES: usize = 8_192;
+/// Upper bound on the steps of one sequence rule.
+pub const MAX_SEQUENCE_STEPS: usize = 8;
+/// Upper bound on one sequence rule's correlation window (one hour).
+pub const MAX_SEQUENCE_WINDOW_MS: i64 = 3_600_000;
 pub const MAX_FIELD_PATH_LEN: usize = 96;
 
 /// Root field paths a rule condition may address.
@@ -153,6 +157,16 @@ impl Condition {
     }
 }
 
+/// A multi-step rule: every step must match the same correlation key inside
+/// one time window, in order. Steps are conditions; the first step starts the
+/// sequence and each following step advances it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceSpec {
+    /// Total window covering every step, in milliseconds.
+    pub within_ms: i64,
+    pub steps: Vec<Condition>,
+}
+
 /// What the engine should do when the rule matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +252,13 @@ pub struct Rule {
     /// Optional SHA-256 over the rule body (all other fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
+    /// Optional ordered, time-bounded sequence (`stateful` rule).
+    ///
+    /// A sequence rule carries no single-event `conditions`: it fires only
+    /// when all steps match the same correlation key in order within
+    /// `within_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<SequenceSpec>,
 }
 
 fn default_version() -> u32 {
@@ -358,6 +379,31 @@ impl Rule {
         }
         for (index, condition) in self.conditions.iter().enumerate() {
             validate_condition(&self.id, index, condition)?;
+        }
+        if let Some(sequence) = &self.sequence {
+            if !self.conditions.is_empty() {
+                return Err(RuleError::invalid(
+                    &self.id,
+                    "a sequence rule must not also carry single-event conditions",
+                ));
+            }
+            if !(1..=MAX_SEQUENCE_WINDOW_MS).contains(&sequence.within_ms) {
+                return Err(RuleError::invalid(
+                    &self.id,
+                    format!("sequence.within_ms must be 1..={MAX_SEQUENCE_WINDOW_MS}"),
+                ));
+            }
+            if sequence.steps.len() < 2 || sequence.steps.len() > MAX_SEQUENCE_STEPS {
+                return Err(RuleError::invalid(
+                    &self.id,
+                    format!("sequence.steps must have 2..={MAX_SEQUENCE_STEPS} entries"),
+                ));
+            }
+            for (index, condition) in sequence.steps.iter().enumerate() {
+                validate_condition(&self.id, index, condition).map_err(|error| {
+                    RuleError::invalid(&self.id, format!("sequence step {index}: {error}"))
+                })?;
+            }
         }
         if let Some(integrity) = &self.integrity {
             if integrity.len() != 64 || !integrity.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -512,6 +558,7 @@ mod tests {
             action: RuleAction::Review,
             metadata: RuleMetadata::default(),
             integrity: None,
+            sequence: None,
         }
     }
 

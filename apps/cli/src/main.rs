@@ -7,10 +7,13 @@
 
 use clap::Parser;
 use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
+mod ops;
+
 use securitai_cli_spec::{
     AgentCommand, AgentServiceCommand, Cli, ColorMode, Command, DashboardCommand, EventsCommand,
     LicenseCommand, ModelCommand, NetCommand, NexusCommand, PolicyCommand, ProxyCommand,
-    QuarantineCommand, RulesCommand, TailFormat, TcpCommand, TransactionsCommand, UpdateCommand,
+    QuarantineCommand, RulesCommand, TailFormat, TcpCommand, ThrottleArgs, TransactionsCommand,
+    UpdateCommand,
 };
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
@@ -23,14 +26,15 @@ use securitai_storage::{
     DecisionCursor, DecisionExplanation, DecisionFilter, LicenseCacheEntry, QuarantinedFileRecord,
     RecentDecision, TransactionFilter, TransactionRecord,
 };
+use securitai_throttle::{Cidr, Scope, TcpUnit, ThrottleConfig};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const EXIT_OK: u8 = 0;
-const EXIT_ERROR: u8 = 1;
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_ERROR: u8 = 1;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const EXIT_NOT_IMPLEMENTED: u8 = 3;
 
@@ -75,56 +79,71 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
         }
         Command::Events { command } => handle_events(db.as_deref(), command, json).await,
         Command::Rules { command } => handle_rules(db.as_deref(), command, json),
-        Command::Policy {
-            command: PolicyCommand::Show,
-        } => {
-            let engine = open_engine(db.as_deref())?;
-            let policy = engine
-                .storage()
-                .load_policy(securitai_runtime::DEFAULT_POLICY_ID)?
-                .unwrap_or_default();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&policy)?);
-            } else {
-                println!("policy      {} v{}", policy.id, policy.version);
-                println!("name        {}", policy.name);
-                println!(
-                    "thresholds  allow<={:.0}  log<={:.0}  hold<={:.0}  block>{:.0}",
-                    policy.thresholds.allow_max,
-                    policy.thresholds.log_max,
-                    policy.thresholds.hold_max,
-                    policy.thresholds.hold_max
-                );
-                println!(
-                    "confidence  allow>={:.2}  block>={:.2}",
-                    policy.thresholds.min_confidence_allow, policy.thresholds.min_confidence_block
-                );
-                println!("tier        {}", engine.entitlement().tier());
-                println!(
-                    "advanced    {}",
-                    match (
-                        &policy.advanced,
-                        engine.entitlement().allows_advanced_policy()
-                    ) {
-                        (None, _) => "not configured".to_string(),
-                        (Some(_), true) => "configured and applied".to_string(),
-                        (Some(_), false) => "configured but ignored (Premium only)".to_string(),
-                    }
-                );
-                println!("\nanalysis-failure fallbacks:");
-                for entry in &policy.analysis_failure {
+        Command::Policy { command } => match command {
+            PolicyCommand::Show => {
+                let engine = open_engine(db.as_deref())?;
+                let policy = engine
+                    .storage()
+                    .load_policy(securitai_runtime::DEFAULT_POLICY_ID)?
+                    .unwrap_or_default();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&policy)?);
+                } else {
+                    println!("policy      {} v{}", policy.id, policy.version);
+                    println!("name        {}", policy.name);
                     println!(
-                        "  {:<20} {}",
-                        entry.event_type.as_str(),
-                        entry
-                            .on_analysis_failure
-                            .map(|decision| decision.as_str())
-                            .unwrap_or("default")
+                        "thresholds  allow<={:.0}  log<={:.0}  hold<={:.0}  block>{:.0}",
+                        policy.thresholds.allow_max,
+                        policy.thresholds.log_max,
+                        policy.thresholds.hold_max,
+                        policy.thresholds.hold_max
                     );
+                    println!(
+                        "confidence  allow>={:.2}  block>={:.2}",
+                        policy.thresholds.min_confidence_allow,
+                        policy.thresholds.min_confidence_block
+                    );
+                    println!("tier        {}", engine.entitlement().tier());
+                    println!(
+                        "advanced    {}",
+                        match (
+                            &policy.advanced,
+                            engine.entitlement().allows_advanced_policy()
+                        ) {
+                            (None, _) => "not configured".to_string(),
+                            (Some(_), true) => "configured and applied".to_string(),
+                            (Some(_), false) => "configured but ignored (Premium only)".to_string(),
+                        }
+                    );
+                    println!("\nanalysis-failure fallbacks:");
+                    for entry in &policy.analysis_failure {
+                        println!(
+                            "  {:<20} {}",
+                            entry.event_type.as_str(),
+                            entry
+                                .on_analysis_failure
+                                .map(|decision| decision.as_str())
+                                .unwrap_or("default")
+                        );
+                    }
                 }
+                Ok(EXIT_OK)
             }
-            Ok(EXIT_OK)
-        }
+            PolicyCommand::Export { target, out } => {
+                ops::handle_policy_export(db.as_deref(), &target, out.as_deref(), json)
+            }
+            PolicyCommand::Diff {
+                policy,
+                rules,
+                limit,
+            } => ops::handle_policy_diff(
+                db.as_deref(),
+                policy.as_deref(),
+                rules.as_deref(),
+                limit,
+                json,
+            ),
+        },
         Command::Diagnostics => {
             let engine = open_engine(db.as_deref())?;
             let diagnostics = engine.diagnostics()?;
@@ -172,28 +191,35 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             }
             Ok(EXIT_OK)
         }
-        Command::Incidents { limit } => handle_incidents(db.as_deref(), limit, json),
+        Command::Decision { command } => ops::handle_decision(db.as_deref(), command, json),
+        Command::Bench { command } => ops::handle_bench(db.as_deref(), command, json),
+        Command::Contain { command } => ops::handle_contain(db.as_deref(), command, json),
+        Command::Fleet { command } => ops::handle_fleet(db.as_deref(), command, json),
+        Command::Incidents { limit, command } => {
+            ops::handle_incidents(db.as_deref(), command, limit, json)
+        }
         Command::Quarantine { command } => handle_quarantine(db.as_deref(), command, json),
         Command::Agent { command } => handle_agent(db.as_deref(), command, json).await,
-        Command::Model { command } => handle_model(command, json),
+        Command::Model { command } => handle_model(db.as_deref(), command, json),
         Command::License { command } => handle_license(db.as_deref(), command, json),
         Command::Transactions { command } => handle_transactions(db.as_deref(), command, json),
         Command::Nexus { command } => handle_nexus(command, json),
         Command::Proxy { command } => handle_proxy(db.as_deref(), command, json).await,
         Command::Tcp { command } => handle_tcp(db.as_deref(), command, json).await,
+        Command::Throttle { command } => ops::handle_throttle(db.as_deref(), command, json),
         Command::Net { command } => handle_net(db.as_deref(), command, json).await,
         Command::Update { command } => handle_update(command, json),
         Command::Dashboard { command } => handle_dashboard(db.as_deref(), command, json).await,
     }
 }
 
-fn open_engine(db: Option<&Path>) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
+pub(crate) fn open_engine(db: Option<&Path>) -> Result<SecurityEngine, Box<dyn std::error::Error>> {
     open_engine_with(db, None, false)
 }
 
 /// Read-only storage access for explain/doctor: opening the engine would append
 /// an `engine.start` audit entry just to inspect the database.
-fn open_storage(
+pub(crate) fn open_storage(
     db: Option<&Path>,
 ) -> Result<securitai_storage::Storage, Box<dyn std::error::Error>> {
     let mut config = EngineConfig::resolve_default();
@@ -418,7 +444,7 @@ fn handle_rules(
     }
 }
 
-fn boxed_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
+pub(crate) fn boxed_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(message.into()))
 }
 
@@ -488,7 +514,10 @@ fn sidecar_path(path: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
-fn write_private_file(path: &Path, contents: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn write_private_file(
+    path: &Path,
+    contents: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -517,7 +546,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> String {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     let mut key_block = [0u8; 64];
@@ -1065,33 +1094,26 @@ fn handle_agent_service(
     }
 }
 
-fn handle_incidents(
+fn handle_model(
     db: Option<&Path>,
-    limit: usize,
+    command: ModelCommand,
     json: bool,
 ) -> Result<u8, Box<dyn std::error::Error>> {
-    let engine = open_engine(db)?;
-    let incidents = engine.storage().list_incidents(limit)?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&incidents)?);
-    } else if incidents.is_empty() {
-        println!("no incidents recorded; a block or repeated holds in one context create them");
-    } else {
-        for incident in &incidents {
-            println!(
-                "{}  {:<8} {:<7} {:>3} events  {}",
-                time::format_rfc3339_millis(incident.last_seen),
-                incident.severity,
-                incident.status,
-                incident.event_count,
-                incident.title
-            );
-        }
+    match command {
+        ModelCommand::Activate {
+            bundle,
+            slot,
+            dry_run,
+        } => ops::handle_model_activate(db, &bundle, &slot, dry_run, json),
+        ModelCommand::Rollback => ops::handle_model_rollback(db, json),
+        other => handle_model_bundle(other, json),
     }
-    Ok(EXIT_OK)
 }
 
-fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+fn handle_model_bundle(
+    command: ModelCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
     let dir = securitai_ai::default_bundle_dir();
     let bundle = match securitai_ai::Bundle::load(&dir) {
         Ok(bundle) => bundle,
@@ -1214,6 +1236,9 @@ fn handle_model(command: ModelCommand, json: bool) -> Result<u8, Box<dyn std::er
                 }
             }
             Ok(EXIT_OK)
+        }
+        ModelCommand::Activate { .. } | ModelCommand::Rollback => {
+            unreachable!("activate and rollback are handled before loading the bundle")
         }
         ModelCommand::Verify => {
             let report = bundle.verify_parity()?;
@@ -1431,6 +1456,48 @@ fn handle_license(
     }
 }
 
+fn throttle_config_from(
+    args: &ThrottleArgs,
+) -> Result<Option<ThrottleConfig>, Box<dyn std::error::Error>> {
+    if args.no_throttle {
+        return Ok(None);
+    }
+    let scope = Scope::parse(&args.scope).map_err(boxed_error)?;
+    let tcp_unit = TcpUnit::parse(&args.tcp_unit).map_err(boxed_error)?;
+    let exempt = args
+        .exempt
+        .iter()
+        .map(|value| Cidr::parse(value).map_err(boxed_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    let config = ThrottleConfig {
+        window_ms: (args.window_seconds.max(1) as i64) * 1_000,
+        allow_and_log_limit: args.allow_and_log,
+        base_ban_ms: (args.ban_seconds.max(1) as i64) * 1_000,
+        max_ban_ms: (args.max_ban_seconds.max(args.ban_seconds).max(1) as i64) * 1_000,
+        strike_decay_ms: 86_400_000,
+        tcp_unit,
+        scope,
+        subnet_prefix: args.subnet_prefix,
+        exempt,
+        dry_run: args.dry_run,
+        max_clients: 4_096,
+    };
+    config.validate().map_err(boxed_error)?;
+    Ok(Some(config))
+}
+
+fn describe_throttle(config: &ThrottleConfig) -> String {
+    format!(
+        "{} allow_and_log/{}s per client; ban {}s..{}s; scope {}{}",
+        config.allow_and_log_limit,
+        config.window_ms / 1_000,
+        config.base_ban_ms / 1_000,
+        config.max_ban_ms / 1_000,
+        config.scope.as_str(),
+        if config.dry_run { ", dry-run" } else { "" }
+    )
+}
+
 async fn handle_tcp(
     db: Option<&Path>,
     command: TcpCommand,
@@ -1442,6 +1509,7 @@ async fn handle_tcp(
             upstream,
             observe,
             smb,
+            throttle,
             duration,
         } => {
             let engine = Arc::new(open_engine(db)?);
@@ -1451,6 +1519,16 @@ async fn handle_tcp(
             }
             if smb {
                 config = config.with_smb();
+            }
+            let mut throttle = throttle_config_from(&throttle)?;
+            if observe {
+                if let Some(config) = throttle.as_mut() {
+                    config.dry_run = true;
+                }
+            }
+            let throttle_summary = throttle.as_ref().map(describe_throttle);
+            if let Some(throttle) = throttle {
+                config = config.with_throttle(throttle);
             }
             let ai_label = if engine.ai_active() {
                 "rules + TCP semantic AI"
@@ -1473,6 +1551,10 @@ async fn handle_tcp(
 SMB3 encrypted or compressed frames are opaque"
                     );
                 }
+                match &throttle_summary {
+                    Some(summary) => println!("throttle      {summary}"),
+                    None => println!("throttle      off"),
+                }
             }
             if duration == 0 {
                 std::future::pending::<()>().await;
@@ -1485,13 +1567,20 @@ SMB3 encrypted or compressed frames are opaque"
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
                 println!(
-                    "connections {}  blocked {}  held {}  forwarded bytes {}  errors {}",
+                    "connections {}  blocked {}  held {}  throttled {}  forwarded bytes {}  errors {}",
                     stats.connections,
                     stats.blocked,
                     stats.held,
+                    stats.throttled,
                     stats.bytes_forwarded,
                     stats.errors
                 );
+                if stats.throttle_bans > 0 || stats.would_throttle > 0 {
+                    println!(
+                        "throttle bans {}  would-throttle {}",
+                        stats.throttle_bans, stats.would_throttle
+                    );
+                }
                 if smb {
                     println!(
                         "smb frames {} ({} request / {} response)  opaque {}  parse errors {}",
@@ -1520,6 +1609,7 @@ async fn handle_proxy(
             upstream,
             observe,
             adaptive_hold,
+            throttle,
             mitm_hosts,
             ca_dir,
             dev_tier,
@@ -1542,6 +1632,14 @@ async fn handle_proxy(
             if let Some(dir) = ca_dir {
                 config = config.with_ca_dir(dir);
             }
+            let mut throttle = throttle_config_from(&throttle)?;
+            if observe {
+                if let Some(config) = throttle.as_mut() {
+                    config.dry_run = true;
+                }
+            }
+            let throttle_summary = throttle.as_ref().map(describe_throttle);
+            config.throttle = throttle;
             let entitlement: Option<Arc<dyn securitai_policy::Entitlement>> =
                 match dev_tier.as_deref() {
                     Some("premium") => {
@@ -1592,6 +1690,10 @@ async fn handle_proxy(
                 if adaptive_hold {
                     println!("adaptive     on (beta: repeated holds per client escalate to block)");
                 }
+                match &throttle_summary {
+                    Some(summary) => println!("throttle      {summary}"),
+                    None => println!("throttle      off"),
+                }
                 if let Some(nexus) = nexus_summary {
                     println!("NEXUS         {nexus}");
                 }
@@ -1616,14 +1718,21 @@ async fn handle_proxy(
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
                 println!(
-                    "requests {}  forwarded {}  blocked {}  held {}  rejected {}  upstream_errors {}",
+                    "requests {}  forwarded {}  blocked {}  held {}  throttled {}  rejected {}  upstream_errors {}",
                     stats.requests,
                     stats.forwarded,
                     stats.blocked,
                     stats.held,
+                    stats.throttled,
                     stats.rejected,
                     stats.upstream_errors
                 );
+                if stats.throttle_bans > 0 || stats.would_throttle > 0 {
+                    println!(
+                        "throttle bans {}  would-throttle {}",
+                        stats.throttle_bans, stats.would_throttle
+                    );
+                }
                 println!(
                     "responses inspected {}  responses blocked {}  tunnels {}  tls_failures {}",
                     stats.responses_inspected,
@@ -2522,7 +2631,17 @@ async fn handle_dashboard(
             }
             Ok(EXIT_OK)
         }
-        DashboardCommand::Explain { detection_id } => handle_explain(db, &detection_id, json),
+        DashboardCommand::Explain {
+            detection_id,
+            counterfactual,
+        } => {
+            if counterfactual {
+                let engine = open_engine(db)?;
+                ops::explain_counterfactual(&engine, &detection_id, json)
+            } else {
+                handle_explain(db, &detection_id, json)
+            }
+        }
         DashboardCommand::Doctor { checkpoint } => handle_doctor(db, checkpoint.as_deref(), json),
         DashboardCommand::Snapshot { limit } => {
             let engine = open_engine(db)?;

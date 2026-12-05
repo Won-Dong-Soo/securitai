@@ -10,6 +10,7 @@ securitai-core.workspace = true
 securitai-policy.workspace = true
 securitai-risk.workspace = true
 securitai-rules.workspace = true
+securitai-throttle.workspace = true
 aes-gcm = "0.10"
 rusqlite.workspace = true
 serde.workspace = true

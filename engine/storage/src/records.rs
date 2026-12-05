@@ -44,6 +44,19 @@ pub struct StoredDetection {
     pub analysis_failure: bool,
 }
 
+/// One event of an incident's correlated timeline.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ContextTimelineRow {
+    pub event_id: String,
+    pub timestamp: i64,
+    pub event_type: String,
+    /// `None` when the event was never evaluated (for example, a burst
+    /// generator event or a duplicate that was filtered before analysis).
+    pub decision: Option<PolicyDecision>,
+    pub risk_score: Option<f32>,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DecisionExplanation {
     pub detection: StoredDetection,

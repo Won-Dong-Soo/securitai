@@ -10,6 +10,7 @@ securitai-core.workspace = true
 securitai-nexus.workspace = true
 securitai-policy.workspace = true
 securitai-runtime.workspace = true
+securitai-throttle.workspace = true
 securitai-waf.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -51,6 +51,8 @@
 | 라이선싱 / 업데이트 | 구현 | Ed25519 서명, 기기 바인딩, 오프라인 유예, 서명 매니페스트 검증·롤백 |
 | NEXUS A–F 모델 | 구현 | `nexus status/verify`로 로드·적용 범위·해시·1회 실행 지연 확인 |
 | 로컬 AI | 구현(Premium) | HTTP/TCP/SMB 오프라인 번들 추론. `--no-ai`로 규칙만 사용 |
+| 운영 계약 | 구현 | `decision replay/counterfactual`, `bench reproduce/gate`, `policy diff/export`, `contain file/restore`, `incidents timeline`, `fleet export/merge`, `model activate/rollback`, 시퀀스 규칙. 결정 지문은 별도 테이블(스키마 버전 bump 없음). 제한은 `docs/PHASES.md` 참고 |
+| 요청 평판 게이트 | 구현 | `proxy run`/`tcp run`이 `allow_and_log` 볼륨으로 클라이언트를 일시 거부(HTTP 429, TCP 연결 종료). `throttle list/unban/reset`, `--throttle-*`, 영속 ban |
 
 ## 빠른 시작
 
@@ -116,6 +118,89 @@ securitai quarantine list
 securitai quarantine restore <ID> --target ./restored.bin
 securitai quarantine delete <ID>
 ```
+
+### 재현·벤치·배포 계약
+
+```bash
+# 1) 결정 재현: 입력(규칙·정책·모델·이벤트) 지문으로 다시 평가
+securitai decision replay <DETECTION_ID>
+
+# 12) 반사실: 결정을 뒤집는 최소 규칙 변경
+securitai decision counterfactual <DETECTION_ID>
+securitai dashboard explain <DETECTION_ID> --counterfactual
+
+# 2·11) 라벨 코퍼스 재현과 오탐 예산 게이트
+securitai bench reproduce corpus.json --out report.json
+securitai bench gate corpus.json --fp-budget 0.01 --min-tpr 0.95
+
+# 3) 정책 PR: 후보 정책·규칙이 뒤집는 결정을 비교(설치하지 않음)
+securitai policy diff --rules candidate-rules.json --limit 200
+securitai policy diff --policy candidate-policy.json
+
+# 9) 정책 → 외부 WAF 컴파일
+securitai policy export --target coraza --out securitai.conf
+securitai policy export --target cloudflare --out securitai.json
+
+# 4) 실행 권한 제거(선택적 시간 벌기, 커널 차단 아님)
+securitai contain file ./download.bin
+securitai contain restore ./download.bin
+
+# 5) 사건 타임라인: 같은 context의 파일→프로세스→HTTP 상관
+securitai incidents list
+securitai incidents timeline <INCIDENT_ID>
+
+# 8) 모델 번들 슬롯 활성화·롤백(매니페스트 해시 검증)
+securitai model activate ./bundle --slot a --dry-run
+securitai model activate ./bundle --slot a
+securitai model rollback
+
+# 10) 플릿 롤업: 카운터만 서명해 내보내고 병합
+securitai fleet export --out fleet.json --key rollout.key
+securitai fleet merge fleet-a.json fleet-b.json --out fleet.json --key rollout.key
+```
+
+- **결정 지문**: `decision_fingerprints` 테이블(스키마 `user_version`은 3 유지, 오래된 빌드는 이 테이블을 무시)에 엔진·이벤트 스키마·이벤트 해시·규칙·정책·분석기·등급·결정·위험도를 기록합니다. 지문 기능 이전 결정은 지문이 없어 replay가 명시적으로 거부합니다.
+- **벤치**: `bench`는 `evaluate_with`로 평가하며 탐지·사건·감사를 **저장하지 않습니다**. `tpr`/`fpr`은 `hold`+`block`을 표시된 것으로 계산하고, p50/p95는 같은 경로의 지연입니다.
+- **정책 diff**: 저장된 결정과 후보 재계산을 비교합니다(후보는 설치하지 않음). 시퀀스 규칙은 여러 이벤트에 걸쳐 완성되므로, 후보 비교에서 `current drift`로 따로 보고합니다.
+- **contain**: 실행 비트 제거 + macOS `com.apple.quarantine` 속성. 서명된 앱·이미 승인된 앱·이미 실행 중인 프로세스는 막지 못하므로 **보안 경계가 아니라 시간 벌기**입니다. `contain restore`가 권한을 복원합니다.
+- **모델 슬롯**: 번들의 `manifest.json`(`{"files":[{"path","sha256"}]}` 또는 배열)을 검증한 뒤 슬롯 a/b에 기록합니다. 런타임이 그 설정을 자동으로 읽지는 않으므로, 실제 추론 경로는 `--models`/`SECURITAI_MODELS_DIR`가 결정합니다.
+- **플릿 롤업**: 이벤트 본문은 내보내지 않고 카운터만 내보냅니다. `--key`가 있으면 HMAC-SHA256으로 서명하고, 병합은 다이제스트(그리고 키가 있으면 서명)를 검증합니다.
+- **시퀀스 규칙**: 규칙에 `sequence: {within_ms, steps}`를 넣으면 `conditions` 없이 여러 이벤트에 걸친 규칙이 됩니다. 상관 키는 `context_id`(없으면 프로세스 ID)입니다.
+
+### 클라이언트 요청 평판 게이트
+
+`proxy run`과 `tcp run`은 **`allow_and_log` 결정**을 클라이언트별 60초 슬라이딩 윈도로 세고, 한도를 넘으면 일정 기간 입장을 거부합니다. HTTP는 `429 Too Many Requests` + `Retry-After`, TCP는 accept 직후 연결 종료입니다. `block`/`hold`는 이미 다른 경로에서 처리되므로 세지 않고, 거부된 요청은 벌점(strike)을 늘리지 않습니다.
+
+```bash
+# 기본값: allow_and_log 60회/60초, 첫 ban 5분, 지수 백오프 최대 1시간
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080
+
+# 한도·기간·면제 조정 (IPv4 /24, IPv6 /64로 묶어 셀 수도 있음)
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 \
+  --throttle-allow-and-log 30 --throttle-window 60 \
+  --throttle-ban 300 --throttle-max-ban 3600 \
+  --throttle-scope both \
+  --throttle-exempt 127.0.0.1/32,10.0.0.0/8
+
+# TCP: 연결 단위(기본) 또는 청크 단위
+securitai tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379 \
+  --throttle-allow-and-log 30 --throttle-tcp-unit connection
+
+# 운영 전 관찰: 거부하지 않고 "would throttle"만 기록
+securitai proxy run ... --throttle-dry-run
+
+# 조회·해제 (ban은 SQLite에 저장되므로 재시작해도 유지)
+securitai throttle list
+securitai throttle unban 203.0.113.9
+securitai throttle reset 203.0.113.9
+```
+
+- 저장 키는 주소의 SHA-256 다이제스트이며 평문 주소는 `client_throttle` 테이블에 남기지 않습니다. `--throttle-subnet-prefix 24`(IPv6는 64)를 주면 서브넷 전체가 한 클라이언트로 집계됩니다.
+- ban은 두 게이트웨이가 같은 DB 테이블(`client_throttle`, 스키마 버전 bump 없음)을 읽고 쓰므로 HTTP에서 ban된 클라이언트가 TCP에서도 거부됩니다(`--throttle-scope`).
+- 카운트 윈도는 게이트웨이 프로세스 메모리에 있고, ban만 영속됩니다. `--observe`이면 실제 거부 없이 기록만 하며, `--no-throttle`은 킬 스위치입니다.
+- 이 기능은 볼륨 폭주를 늦추는 평판 게이트이지 DDoS 방어(대역폭·SYN flood)가 아닙니다.
 
 ### HTTP 게이트웨이
 

@@ -4,7 +4,7 @@
 //! the same binary, so a new subcommand, argument or possible value appears in
 //! the GUI without a second implementation.
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -79,6 +79,30 @@ pub enum Command {
         #[command(subcommand)]
         command: EventsCommand,
     },
+    /// Replay a stored decision, or find the rule that would flip it.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
+    },
+    /// Reproducible labelled-corpus evaluation.
+    Bench {
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
+    /// Opt-in, reversible execution containment.
+    ///
+    /// This removes execute permission (and adds the macOS quarantine
+    /// attribute). It is a time-buying measure, not a kernel block, and a
+    /// user can restore the file.
+    Contain {
+        #[command(subcommand)]
+        command: ContainCommand,
+    },
+    /// Fleet rollups: export counters here, merge them elsewhere.
+    Fleet {
+        #[command(subcommand)]
+        command: FleetCommand,
+    },
     /// Detection rules.
     Rules {
         #[command(subcommand)]
@@ -98,8 +122,11 @@ pub enum Command {
     },
     /// Grouped incidents (Phase 5).
     Incidents {
+        /// How many incidents to list when no subcommand is given.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[command(subcommand)]
+        command: Option<IncidentsCommand>,
     },
     /// Quarantined files (Phase 2).
     Quarantine {
@@ -136,6 +163,11 @@ pub enum Command {
         #[command(subcommand)]
         command: TcpCommand,
     },
+    /// Temporary client denial after repeated allow_and_log decisions.
+    Throttle {
+        #[command(subcommand)]
+        command: ThrottleCommand,
+    },
     /// Network observation: local DNS proxy and TCP table sampling (Phase 4).
     Net {
         #[command(subcommand)]
@@ -150,6 +182,88 @@ pub enum Command {
     Dashboard {
         #[command(subcommand)]
         command: DashboardCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IncidentsCommand {
+    /// List incidents.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// One incident's correlated events, file to process to network.
+    Timeline {
+        id: String,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DecisionCommand {
+    /// Re-evaluate a stored detection and compare both fingerprints.
+    Replay { detection_id: String },
+    /// The smallest matched-rule removal that lifts the decision.
+    Counterfactual { detection_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BenchCommand {
+    /// Evaluate a labelled corpus and write a reproducible report.
+    Reproduce {
+        corpus: PathBuf,
+        /// Write the report here instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+    /// Fail when the false-positive budget or the minimum recall is missed.
+    Gate {
+        corpus: PathBuf,
+        /// Maximum tolerated false-positive rate (0..=1).
+        #[arg(long, default_value_t = 0.01)]
+        fp_budget: f64,
+        /// Minimum required attack recall (0..=1).
+        #[arg(long, default_value_t = 0.95)]
+        min_tpr: f64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContainCommand {
+    /// Remove execute permission (and add the macOS quarantine attribute).
+    File {
+        path: PathBuf,
+        /// Report what would change without touching the file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore permission bits saved by `contain file`.
+    Restore {
+        path: PathBuf,
+        /// Octal mode to restore when no saved mode exists (default 755).
+        #[arg(long)]
+        mode: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FleetCommand {
+    /// Write this host's signed counters to a rollup file.
+    Export {
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// HMAC key file; the payload is signed when given.
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+    },
+    /// Merge rollup files, verifying each digest and signature.
+    Merge {
+        inputs: Vec<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
     },
 }
 
@@ -194,6 +308,27 @@ pub enum RulesCommand {
 pub enum PolicyCommand {
     /// Show the active policy.
     Show,
+    /// Compile enabled HTTP rules to an external WAF ruleset.
+    Export {
+        /// coraza, modsecurity or cloudflare.
+        #[arg(long, default_value = "coraza")]
+        target: String,
+        /// Write the ruleset here instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+    /// Compare stored decisions with a candidate policy or rule pack.
+    ///
+    /// The candidate is evaluated only: it is not installed, and stale rule
+    /// integrity digests are ignored for the comparison.
+    Diff {
+        #[arg(long, value_name = "PATH")]
+        policy: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        rules: Option<PathBuf>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -267,6 +402,18 @@ pub enum AgentServiceCommand {
 pub enum ModelCommand {
     /// Show the local model bundle and the AI gate state.
     Status,
+    /// Verify a bundle and activate it in slot a or b.
+    Activate {
+        bundle: PathBuf,
+        /// Slot to write: a or b.
+        #[arg(long, default_value = "a")]
+        slot: String,
+        /// Verify without activating.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Switch back to the other slot.
+    Rollback,
     /// Score one HTTP event JSON file with the bundled model.
     Score { event: PathBuf },
     /// Replay the recorded sklearn reference rows against the Rust model.
@@ -299,6 +446,57 @@ pub enum LicenseCommand {
     },
 }
 
+/// Shared reputation-gate options for the HTTP and TCP gateways.
+#[derive(Debug, Clone, Args)]
+pub struct ThrottleArgs {
+    /// Disable the gate entirely (kept for an emergency rollback).
+    #[arg(long = "no-throttle", default_value_t = false)]
+    pub no_throttle: bool,
+    /// allow_and_log decisions allowed per client inside the window.
+    #[arg(long = "throttle-allow-and-log", default_value_t = 60)]
+    pub allow_and_log: usize,
+    /// Sliding window in seconds.
+    #[arg(long = "throttle-window", default_value_t = 60)]
+    pub window_seconds: u64,
+    /// First ban duration in seconds.
+    #[arg(long = "throttle-ban", default_value_t = 300)]
+    pub ban_seconds: u64,
+    /// Longest exponential ban in seconds.
+    #[arg(long = "throttle-max-ban", default_value_t = 3600)]
+    pub max_ban_seconds: u64,
+    /// Which gateway the ban covers: http, tcp or both.
+    #[arg(long = "throttle-scope", default_value = "both")]
+    pub scope: String,
+    /// Count the whole subnet (24 for IPv4, 64 for IPv6) instead of one host.
+    #[arg(long = "throttle-subnet-prefix")]
+    pub subnet_prefix: Option<u8>,
+    /// CIDR never counted or banned (repeatable).
+    #[arg(long = "throttle-exempt")]
+    pub exempt: Vec<String>,
+    /// What a TCP connection contributes: connection or chunk.
+    #[arg(long = "throttle-tcp-unit", default_value = "connection")]
+    pub tcp_unit: String,
+    /// Record would-be bans without refusing traffic.
+    #[arg(long = "throttle-dry-run", default_value_t = false)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ThrottleCommand {
+    /// Active client bans in this database.
+    List {
+        /// Only bans that are still in force.
+        #[arg(long, default_value_t = false)]
+        active: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Lift a ban now; strikes and the window are kept.
+    Unban { client: String },
+    /// Forget a client completely (ban, strikes and window).
+    Reset { client: String },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ProxyCommand {
     /// Run the gateway: forward proxy (client-configured) or reverse proxy.
@@ -317,6 +515,8 @@ pub enum ProxyCommand {
         /// Beta: escalate repeated holds from the same client address to blocks.
         #[arg(long, default_value_t = false)]
         adaptive_hold: bool,
+        #[command(flatten)]
+        throttle: ThrottleArgs,
         /// Hosts whose HTTPS is decrypted for inspection (repeatable).
         #[arg(long = "mitm-host")]
         mitm_hosts: Vec<String>,
@@ -353,6 +553,8 @@ pub enum TcpCommand {
         /// Parse SMB1/SMB2 framing and inspect SMB metadata (opt-in).
         #[arg(long, default_value_t = false)]
         smb: bool,
+        #[command(flatten)]
+        throttle: ThrottleArgs,
         /// Stop after N seconds (0 = run until interrupted).
         #[arg(long, default_value_t = 0)]
         duration: u64,
@@ -454,7 +656,12 @@ pub enum DashboardCommand {
         duration: u64,
     },
     /// Explain one stored decision, its reasons and its audit entries.
-    Explain { detection_id: String },
+    Explain {
+        detection_id: String,
+        /// Show which matched rule change would lift a restrictive decision.
+        #[arg(long)]
+        counterfactual: bool,
+    },
     /// Check DB, audit, checkpoint and observation health.
     Doctor {
         /// Inspect this tail checkpoint without taking its writer lock.
