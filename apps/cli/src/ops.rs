@@ -13,6 +13,8 @@ use securitai_core::hash;
 use securitai_core::SecurityEvent;
 use securitai_rules::{compile_waf, Rule, RuleSet, WafTarget};
 use securitai_runtime::SecurityEngine;
+use securitai_throttle::{Scope, StoredThrottle};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -1088,6 +1090,105 @@ pub fn handle_fleet(
 
 // ----------------------------------------------------------------- throttle
 
+/// A ban as it travels between fleet hosts. The client key is the same
+/// opaque SHA-256 digest the database stores, never a plaintext address.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ThrottleBan {
+    client_key: String,
+    banned_until: i64,
+    strikes: u32,
+    last_seen: i64,
+    reason: String,
+    scope: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ThrottleExport {
+    version: u32,
+    generated_at: i64,
+    device_id: String,
+    hostname: String,
+    bans: Vec<ThrottleBan>,
+    digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+}
+
+impl ThrottleExport {
+    fn canonical(&self) -> String {
+        let mut copy = self.clone();
+        copy.digest = String::new();
+        copy.signature = None;
+        serde_json::to_string(&copy).unwrap_or_default()
+    }
+
+    fn sign_digest(&mut self) {
+        self.digest = hash::sha256_hex(self.canonical().as_bytes());
+    }
+}
+
+fn load_throttle_export(
+    path: &Path,
+    key: Option<&[u8]>,
+) -> Result<ThrottleExport, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|error| boxed_error(format!("cannot read {}: {error}", path.display())))?;
+    let export: ThrottleExport = serde_json::from_str(&raw)
+        .map_err(|error| boxed_error(format!("invalid bans file {}: {error}", path.display())))?;
+    if export.version != 1 {
+        return Err(boxed_error(format!(
+            "{} has unsupported bans version {}",
+            path.display(),
+            export.version
+        )));
+    }
+    let expected = hash::sha256_hex(export.canonical().as_bytes());
+    if !expected.eq_ignore_ascii_case(&export.digest) {
+        return Err(boxed_error(format!(
+            "{} failed its digest check; the file was modified",
+            path.display()
+        )));
+    }
+    if let Some(key) = key {
+        let signature = export.signature.as_deref().ok_or_else(|| {
+            boxed_error(format!(
+                "{} is not signed but --key was given",
+                path.display()
+            ))
+        })?;
+        let expected = hmac_sha256(key, export.digest.as_bytes());
+        if !expected.eq_ignore_ascii_case(signature) {
+            return Err(boxed_error(format!(
+                "{} failed its signature check",
+                path.display()
+            )));
+        }
+    }
+    for ban in &export.bans {
+        if ban.client_key.len() != 64 || !ban.client_key.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Err(boxed_error(format!(
+                "{} contains an invalid client key",
+                path.display()
+            )));
+        }
+        Scope::parse(&ban.scope)
+            .map_err(|error| boxed_error(format!("{}: {error}", path.display())))?;
+    }
+    Ok(export)
+}
+
+fn merge_throttle_ban(existing: &mut ThrottleBan, incoming: &ThrottleBan) {
+    let existing_scope = Scope::parse(&existing.scope).unwrap_or(Scope::Both);
+    let incoming_scope = Scope::parse(&incoming.scope).unwrap_or(Scope::Both);
+    existing.scope = existing_scope.union(incoming_scope).as_str().to_string();
+    if incoming.banned_until > existing.banned_until {
+        existing.banned_until = incoming.banned_until;
+        existing.reason = incoming.reason.clone();
+    }
+    existing.strikes = existing.strikes.max(incoming.strikes);
+    existing.last_seen = existing.last_seen.max(incoming.last_seen);
+}
+
 pub fn handle_throttle(
     db: Option<&Path>,
     command: ThrottleCommand,
@@ -1135,6 +1236,177 @@ pub fn handle_throttle(
         }
         ThrottleCommand::Unban { client } => lift_client_ban(&storage, &client, "unban", json),
         ThrottleCommand::Reset { client } => lift_client_ban(&storage, &client, "reset", json),
+        ThrottleCommand::Export { out, key } => {
+            let key = read_key(key.as_deref())?;
+            let records = storage.throttle_records(true, now)?;
+            let device = storage
+                .device_info()?
+                .unwrap_or(securitai_storage::DeviceInfo {
+                    device_id: "unknown".to_string(),
+                    hostname: "unknown".to_string(),
+                    platform: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    registered_at: 0,
+                    updated_at: 0,
+                });
+            let mut export = ThrottleExport {
+                version: 1,
+                generated_at: now,
+                device_id: device.device_id,
+                hostname: device.hostname,
+                bans: records.iter().map(ThrottleBan::from).collect(),
+                digest: String::new(),
+                signature: None,
+            };
+            export.sign_digest();
+            if let Some(key) = key.as_deref() {
+                export.signature = Some(hmac_sha256(key, export.digest.as_bytes()));
+            }
+            std::fs::write(&out, serde_json::to_string_pretty(&export)?)
+                .map_err(|error| boxed_error(format!("cannot write {}: {error}", out.display())))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&export)?);
+            } else {
+                println!(
+                    "exported     {} ban(s) to {}",
+                    export.bans.len(),
+                    out.display()
+                );
+                println!("digest       {}", export.digest);
+                println!(
+                    "signature    {}",
+                    if export.signature.is_some() {
+                        "HMAC-SHA256 (key given)"
+                    } else {
+                        "none (pass --key to sign)"
+                    }
+                );
+                println!("note         only hashed client keys leave this host");
+            }
+            Ok(EXIT_OK)
+        }
+        ThrottleCommand::Merge { inputs, out, key } => {
+            let key = read_key(key.as_deref())?;
+            let mut bans: BTreeMap<String, ThrottleBan> = BTreeMap::new();
+            for input in &inputs {
+                let export = load_throttle_export(input, key.as_deref())?;
+                for ban in export.bans {
+                    if ban.banned_until <= now {
+                        continue;
+                    }
+                    match bans.get_mut(&ban.client_key) {
+                        Some(existing) => merge_throttle_ban(existing, &ban),
+                        None => {
+                            bans.insert(ban.client_key.clone(), ban);
+                        }
+                    }
+                }
+            }
+            let mut merged = ThrottleExport {
+                version: 1,
+                generated_at: now,
+                device_id: "merged".to_string(),
+                hostname: "merged".to_string(),
+                bans: bans.into_values().collect(),
+                digest: String::new(),
+                signature: None,
+            };
+            merged.sign_digest();
+            if let Some(key) = key.as_deref() {
+                merged.signature = Some(hmac_sha256(key, merged.digest.as_bytes()));
+            }
+            std::fs::write(&out, serde_json::to_string_pretty(&merged)?)
+                .map_err(|error| boxed_error(format!("cannot write {}: {error}", out.display())))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&merged)?);
+            } else {
+                println!(
+                    "merged       {} ban(s) from {} file(s) into {}",
+                    merged.bans.len(),
+                    inputs.len(),
+                    out.display()
+                );
+                println!("digest       {}", merged.digest);
+            }
+            Ok(EXIT_OK)
+        }
+        ThrottleCommand::Import { input, key } => {
+            let key = read_key(key.as_deref())?;
+            let export = load_throttle_export(&input, key.as_deref())?;
+            let mut bans: BTreeMap<String, ThrottleBan> = storage
+                .throttle_records(false, now)?
+                .into_iter()
+                .map(|record| {
+                    let ban = ThrottleBan::from(&record);
+                    (ban.client_key.clone(), ban)
+                })
+                .collect();
+            let mut imported = 0usize;
+            for ban in export.bans {
+                if ban.banned_until <= now {
+                    continue;
+                }
+                match bans.get_mut(&ban.client_key) {
+                    Some(existing) => merge_throttle_ban(existing, &ban),
+                    None => {
+                        bans.insert(ban.client_key.clone(), ban);
+                    }
+                }
+                imported += 1;
+            }
+            for ban in bans.values() {
+                if ban.banned_until <= now {
+                    continue;
+                }
+                let scope = Scope::parse(&ban.scope).map_err(boxed_error)?;
+                storage.save_throttle(&StoredThrottle {
+                    client_key: ban.client_key.clone(),
+                    banned_until: ban.banned_until,
+                    strikes: ban.strikes,
+                    last_seen: ban.last_seen,
+                    reason: ban.reason.clone(),
+                    scope,
+                })?;
+            }
+            let _ = storage.append_audit(
+                "throttle",
+                "import",
+                None,
+                "success",
+                Some(&format!(
+                    "{imported} ban(s) imported from {}",
+                    input.display()
+                )),
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "imported": imported,
+                        "stored": bans.len(),
+                        "source": input.display().to_string(),
+                    })
+                );
+            } else {
+                println!("imported     {imported} ban(s) from {}", input.display());
+                println!("stored       {} active ban(s) remain", bans.len());
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+impl From<&StoredThrottle> for ThrottleBan {
+    fn from(record: &StoredThrottle) -> Self {
+        Self {
+            client_key: record.client_key.clone(),
+            banned_until: record.banned_until,
+            strikes: record.strikes,
+            last_seen: record.last_seen,
+            reason: record.reason.clone(),
+            scope: record.scope.as_str().to_string(),
+        }
     }
 }
 
@@ -1196,4 +1468,40 @@ pub fn explain_counterfactual(
         println!("all removed   {}", decision.as_str());
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ban(until: i64, strikes: u32, scope: &str, reason: &str) -> ThrottleBan {
+        ThrottleBan {
+            client_key: "a".repeat(64),
+            banned_until: until,
+            strikes,
+            last_seen: until.saturating_sub(1_000),
+            reason: reason.to_string(),
+            scope: scope.to_string(),
+        }
+    }
+
+    #[test]
+    fn fleet_merge_keeps_the_longest_ban_widest_scope_and_most_strikes() {
+        let mut first = ban(50_000, 2, "http", "short");
+        let second = ban(60_000, 4, "tcp", "long");
+        merge_throttle_ban(&mut first, &second);
+        assert_eq!(first.banned_until, 60_000);
+        assert_eq!(first.reason, "long");
+        assert_eq!(first.strikes, 4);
+        assert_eq!(first.scope, "both");
+
+        let shorter = ban(40_000, 1, "http", "stale");
+        merge_throttle_ban(&mut first, &shorter);
+        assert_eq!(
+            first.banned_until, 60_000,
+            "a stale file must not shorten a ban"
+        );
+        assert_eq!(first.reason, "long");
+        assert_eq!(first.strikes, 4);
+    }
 }

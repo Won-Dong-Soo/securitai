@@ -479,6 +479,24 @@ pub struct ThrottleArgs {
     /// Record would-be bans without refusing traffic.
     #[arg(long = "throttle-dry-run", default_value_t = false)]
     pub dry_run: bool,
+    /// Measure the limit as a hard window count or a decayed score.
+    #[arg(long = "throttle-mode", default_value = "window")]
+    pub throttle_mode: String,
+    /// Weight one allow_and_log decision adds in score mode.
+    #[arg(long = "throttle-score-per-request", default_value_t = 1.0)]
+    pub score_per_request: f32,
+    /// Score at which a ban starts in score mode.
+    #[arg(long = "throttle-score-threshold", default_value_t = 60.0)]
+    pub score_threshold: f32,
+    /// Seconds for the score to halve without traffic in score mode.
+    #[arg(long = "throttle-score-half-life", default_value_t = 60)]
+    pub score_half_life_seconds: u64,
+    /// Delay a refused client before the 429/close (0 = immediate).
+    #[arg(long = "throttle-tarpit", default_value_t = 0)]
+    pub tarpit_ms: u64,
+    /// Proxy CIDR whose X-Forwarded-For names the real client (repeatable).
+    #[arg(long = "throttle-trusted-proxy")]
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -495,6 +513,28 @@ pub enum ThrottleCommand {
     Unban { client: String },
     /// Forget a client completely (ban, strikes and window).
     Reset { client: String },
+    /// Export active bans for another host (optionally HMAC-signed).
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+    /// Merge exported ban files into one fleet file.
+    Merge {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+    /// Apply a fleet ban file to this database.
+    Import {
+        input: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

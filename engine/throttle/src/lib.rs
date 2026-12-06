@@ -64,6 +64,16 @@ impl Scope {
     pub fn covers_tcp(self) -> bool {
         matches!(self, Self::Tcp | Self::Both)
     }
+
+    /// The narrowest scope that covers both inputs, for merged fleet bans.
+    pub fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Both, _) | (_, Self::Both) => Self::Both,
+            (Self::Http, Self::Tcp) | (Self::Tcp, Self::Http) => Self::Both,
+            (Self::Http, Self::Http) => Self::Http,
+            (Self::Tcp, Self::Tcp) => Self::Tcp,
+        }
+    }
 }
 
 /// The unit a TCP connection contributes to the window.
@@ -91,6 +101,36 @@ impl TcpUnit {
         match self {
             Self::Connection => "connection",
             Self::Chunk => "chunk",
+        }
+    }
+}
+
+/// How the gate decides that a client crossed the limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// A hard count of `allow_and_log` decisions inside a sliding window.
+    #[default]
+    Window,
+    /// A time-decayed score: every decision adds weight, and the score
+    /// halves every `score_half_life_ms` without traffic.
+    Score,
+}
+
+impl Mode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "window" => Ok(Self::Window),
+            "score" => Ok(Self::Score),
+            other => Err(format!(
+                "unknown throttle mode '{other}'; use window or score"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Score => "score",
         }
     }
 }
@@ -221,9 +261,11 @@ fn hash_hex(value: &str) -> String {
 }
 
 /// Tuning for the gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ThrottleConfig {
-    /// Sliding window in milliseconds.
+    /// How the limit is measured.
+    pub mode: Mode,
+    /// Sliding window in milliseconds (window mode).
     pub window_ms: i64,
     /// `allow_and_log` decisions allowed per client inside the window. The
     /// next one starts the ban.
@@ -234,6 +276,14 @@ pub struct ThrottleConfig {
     pub max_ban_ms: i64,
     /// Quiet period after which the strike count resets.
     pub strike_decay_ms: i64,
+    /// Weight one `allow_and_log` decision adds (score mode).
+    pub score_per_request: f32,
+    /// Score at which a ban starts (score mode).
+    pub score_threshold: f32,
+    /// Time for the score to halve without traffic (score mode).
+    pub score_half_life_ms: i64,
+    /// Delay a refused client by this long before the 429/close.
+    pub tarpit_ms: i64,
     /// What a TCP connection contributes.
     pub tcp_unit: TcpUnit,
     /// Which gateways the ban covers.
@@ -242,6 +292,8 @@ pub struct ThrottleConfig {
     pub subnet_prefix: Option<u8>,
     /// Addresses that are never counted or banned.
     pub exempt: Vec<Cidr>,
+    /// Proxies whose `X-Forwarded-For` header is trusted to name the client.
+    pub trusted_proxies: Vec<Cidr>,
     /// Record bans without enforcing them.
     pub dry_run: bool,
     /// Upper bound on tracked clients (least recently seen are evicted).
@@ -251,15 +303,21 @@ pub struct ThrottleConfig {
 impl Default for ThrottleConfig {
     fn default() -> Self {
         Self {
+            mode: Mode::Window,
             window_ms: 60_000,
             allow_and_log_limit: 60,
             base_ban_ms: 300_000,
             max_ban_ms: 3_600_000,
             strike_decay_ms: 86_400_000,
+            score_per_request: 1.0,
+            score_threshold: 60.0,
+            score_half_life_ms: 60_000,
+            tarpit_ms: 0,
             tcp_unit: TcpUnit::Connection,
             scope: Scope::Both,
             subnet_prefix: None,
             exempt: Vec::new(),
+            trusted_proxies: Vec::new(),
             dry_run: false,
             max_clients: 4_096,
         }
@@ -281,6 +339,18 @@ impl ThrottleConfig {
         if self.strike_decay_ms < 1 {
             return Err("throttle strike decay must be at least 1 ms".to_string());
         }
+        if !self.score_per_request.is_finite() || self.score_per_request <= 0.0 {
+            return Err("throttle score per request must be positive".to_string());
+        }
+        if !self.score_threshold.is_finite() || self.score_threshold <= 0.0 {
+            return Err("throttle score threshold must be positive".to_string());
+        }
+        if self.score_half_life_ms < 1 {
+            return Err("throttle score half-life must be at least 1 ms".to_string());
+        }
+        if !(0..=60_000).contains(&self.tarpit_ms) {
+            return Err("throttle tarpit must be between 0 and 60000 ms".to_string());
+        }
         if self.subnet_prefix.is_some_and(|prefix| prefix > 128) {
             return Err("throttle subnet prefix must be at most 128".to_string());
         }
@@ -295,7 +365,12 @@ impl ThrottleConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     Admit,
-    Reject { retry_after_ms: i64, reason: String },
+    Reject {
+        retry_after_ms: i64,
+        /// Delay before the refusal response (0 = immediate).
+        tarpit_ms: i64,
+        reason: String,
+    },
 }
 
 /// A persisted ban read back at start-up.
@@ -331,6 +406,9 @@ struct ClientState {
     last_seen: i64,
     /// Which gateways this ban covers.
     scope: Scope,
+    /// Decayed reputation score (score mode).
+    score: f32,
+    score_updated_at: i64,
 }
 
 /// Sliding-window reputation gate.
@@ -365,6 +443,8 @@ impl ThrottleGate {
                     reason: Some(record.reason),
                     last_seen: record.last_seen,
                     scope: record.scope,
+                    score: 0.0,
+                    score_updated_at: 0,
                 },
             );
         }
@@ -398,6 +478,7 @@ impl ThrottleGate {
         match state.banned_until {
             Some(until) if until > now && scope_covers(state.scope, gateway) => Admission::Reject {
                 retry_after_ms: until.saturating_sub(now),
+                tarpit_ms: self.config.tarpit_ms,
                 reason: state
                     .reason
                     .clone()
@@ -408,6 +489,8 @@ impl ThrottleGate {
                 state.banned_until = None;
                 state.reason = None;
                 state.window.clear();
+                state.score = 0.0;
+                state.score_updated_at = 0;
                 Admission::Admit
             }
             None => Admission::Admit,
@@ -426,28 +509,63 @@ impl ThrottleGate {
         }
         let state = self.clients.entry(key.clone()).or_default();
         state.last_seen = now;
-        state.scope = self.config.scope;
-        if state.banned_until.is_some_and(|until| until > now) {
+        let active_ban = state.banned_until.is_some_and(|until| until > now);
+        // A gateway with a wider scope must not widen a ban another gateway
+        // already created: an HTTP-only ban stays HTTP-only when TCP merely
+        // observes traffic from the same client.
+        if !active_ban {
+            state.scope = self.config.scope;
+        }
+        if active_ban {
             return None;
         }
 
-        state.window.push_back(now);
-        let window_ms = self.config.window_ms;
-        state
-            .window
-            .retain(|timestamp| now.saturating_sub(*timestamp) <= window_ms);
-        let cap = self
-            .config
-            .allow_and_log_limit
-            .saturating_mul(4)
-            .clamp(16, 4_096);
-        while state.window.len() > cap {
-            state.window.pop_front();
-        }
-        let count = state.window.len();
-        if count <= self.config.allow_and_log_limit {
-            return None;
-        }
+        let reason = match self.config.mode {
+            Mode::Score => {
+                if state.score > 0.0 && now > state.score_updated_at {
+                    let elapsed = now.saturating_sub(state.score_updated_at) as f32;
+                    let half_life = self.config.score_half_life_ms as f32;
+                    state.score *= 0.5_f32.powf(elapsed / half_life);
+                }
+                state.score += self.config.score_per_request;
+                state.score_updated_at = now;
+                if state.score <= self.config.score_threshold {
+                    return None;
+                }
+                let reason = format!(
+                    "decayed score {:.1} exceeded the threshold of {:.1}",
+                    state.score, self.config.score_threshold
+                );
+                state.score = 0.0;
+                reason
+            }
+            Mode::Window => {
+                state.window.push_back(now);
+                let window_ms = self.config.window_ms;
+                state
+                    .window
+                    .retain(|timestamp| now.saturating_sub(*timestamp) <= window_ms);
+                let cap = self
+                    .config
+                    .allow_and_log_limit
+                    .saturating_mul(4)
+                    .clamp(16, 4_096);
+                while state.window.len() > cap {
+                    state.window.pop_front();
+                }
+                let count = state.window.len();
+                if count <= self.config.allow_and_log_limit {
+                    return None;
+                }
+                let reason = format!(
+                    "{count} allow_and_log decisions in {:.0}s exceeded the limit of {}",
+                    self.config.window_ms as f64 / 1000.0,
+                    self.config.allow_and_log_limit
+                );
+                state.window.clear();
+                reason
+            }
+        };
 
         if let Some(last) = state.last_violation {
             if now.saturating_sub(last) > self.config.strike_decay_ms {
@@ -461,13 +579,7 @@ impl ThrottleGate {
             .base_ban_ms
             .saturating_mul(1_i64 << shift)
             .min(self.config.max_ban_ms);
-        let reason = format!(
-            "{count} allow_and_log decisions in {:.0}s exceeded the limit of {}",
-            self.config.window_ms as f64 / 1000.0,
-            self.config.allow_and_log_limit
-        );
         state.last_violation = Some(now);
-        state.window.clear();
 
         if self.config.dry_run {
             return Some(BanEvent {
@@ -504,12 +616,22 @@ impl ThrottleGate {
             .map(|until| until.saturating_sub(now))
     }
 
+    /// The scope of an active ban, for fleet export and tests.
+    pub fn active_ban_scope(&self, key: &str, now: i64) -> Option<Scope> {
+        self.clients
+            .get(key)
+            .filter(|state| state.banned_until.is_some_and(|until| until > now))
+            .map(|state| state.scope)
+    }
+
     /// Clears a ban but keeps the strike history.
     pub fn unban(&mut self, key: &str) {
         if let Some(state) = self.clients.get_mut(key) {
             state.banned_until = None;
             state.reason = None;
             state.window.clear();
+            state.score = 0.0;
+            state.score_updated_at = 0;
         }
     }
 
@@ -520,6 +642,42 @@ impl ThrottleGate {
 
     pub fn tracked_clients(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Whether `address` is an operator-trusted proxy for `X-Forwarded-For`.
+    pub fn is_trusted_proxy(&self, address: IpAddr) -> bool {
+        self.config
+            .trusted_proxies
+            .iter()
+            .any(|network| network.contains(address))
+    }
+
+    /// The client a request comes from. The forwarded header is honoured only
+    /// when the direct peer is trusted; the rightmost untrusted address wins.
+    pub fn client_address(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        let peer = canonical(peer);
+        if !self.is_trusted_proxy(peer) {
+            return peer;
+        }
+        let Some(forwarded_for) = forwarded_for else {
+            return peer;
+        };
+        let mut leftmost = None;
+        for part in forwarded_for.split(',').rev() {
+            let part = part.trim().trim_matches('"');
+            if part.is_empty() {
+                continue;
+            }
+            let Ok(address) = IpAddr::from_str(part) else {
+                continue;
+            };
+            let address = canonical(address);
+            leftmost.get_or_insert(address);
+            if !self.is_trusted_proxy(address) {
+                return address;
+            }
+        }
+        leftmost.unwrap_or(peer)
     }
 
     fn evict_oldest(&mut self) {
@@ -569,6 +727,7 @@ mod tests {
             gate.admit(client, 4),
             Admission::Reject {
                 retry_after_ms: 4_999,
+                tarpit_ms: 0,
                 reason: ban.reason,
             }
         );
@@ -691,6 +850,37 @@ mod tests {
         assert!(Scope::Both.covers_http() && Scope::Both.covers_tcp());
         assert!(Scope::Http.covers_http() && !Scope::Http.covers_tcp());
         assert!(!Scope::Tcp.covers_http() && Scope::Tcp.covers_tcp());
+        assert_eq!(Scope::Http.union(Scope::Tcp), Scope::Both);
+        assert_eq!(Scope::Tcp.union(Scope::Tcp), Scope::Tcp);
+    }
+
+    #[test]
+    fn a_tcp_observation_does_not_widen_an_http_only_ban() {
+        let http_config = ThrottleConfig {
+            allow_and_log_limit: 0,
+            scope: Scope::Http,
+            ..ThrottleConfig::default()
+        };
+        let client = address("203.0.113.9");
+        let key = client_key(client, None);
+        let mut http = ThrottleGate::new(http_config);
+        let ban = http.observe(client, 0).unwrap();
+        let mut tcp = ThrottleGate::new(ThrottleConfig::default());
+        tcp.restore([StoredThrottle {
+            client_key: key.clone(),
+            banned_until: ban.banned_until,
+            strikes: ban.strikes,
+            last_seen: 0,
+            reason: ban.reason,
+            scope: Scope::Http,
+        }]);
+        assert_eq!(tcp.admit_at(client, 1, Scope::Tcp), Admission::Admit);
+        assert!(tcp.observe(client, 1).is_none());
+        assert_eq!(
+            tcp.active_ban_scope(&key, 1),
+            Some(Scope::Http),
+            "a TCP observation must not widen the HTTP-only ban to both"
+        );
     }
 
     #[test]
@@ -732,6 +922,69 @@ mod tests {
         assert_eq!(gate.active_ban(&key, 49_000), Some(1_000));
         gate.unban(&key);
         assert_eq!(gate.admit(address("203.0.113.9"), 49_100), Admission::Admit);
+    }
+
+    #[test]
+    fn tarpit_delays_only_a_refused_client() {
+        let config = ThrottleConfig {
+            allow_and_log_limit: 0,
+            base_ban_ms: 5_000,
+            tarpit_ms: 250,
+            ..ThrottleConfig::default()
+        };
+        let mut gate = ThrottleGate::new(config);
+        let client = address("203.0.113.9");
+        gate.observe(client, 0).unwrap();
+        assert_eq!(
+            gate.admit(client, 1),
+            Admission::Reject {
+                retry_after_ms: 4_999,
+                tarpit_ms: 250,
+                reason: "1 allow_and_log decisions in 60s exceeded the limit of 0".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn score_mode_decays_instead_of_counting_a_hard_window() {
+        let config = ThrottleConfig {
+            mode: Mode::Score,
+            allow_and_log_limit: 0,
+            score_per_request: 1.0,
+            score_threshold: 2.0,
+            score_half_life_ms: 1_000,
+            base_ban_ms: 5_000,
+            max_ban_ms: 20_000,
+            ..ThrottleConfig::default()
+        };
+        let mut gate = ThrottleGate::new(config);
+        let client = address("203.0.113.9");
+        assert!(gate.observe(client, 0).is_none());
+        assert!(
+            gate.observe(client, 10_000).is_none(),
+            "the score decayed instead of counting the stale request"
+        );
+        assert!(gate.observe(client, 10_500).is_none());
+        let ban = gate.observe(client, 10_600).expect("the score crossed 2.0");
+        assert!(ban.reason.contains("decayed score"));
+    }
+
+    #[test]
+    fn trusted_proxy_forwarded_for_names_the_client() {
+        let config = ThrottleConfig {
+            trusted_proxies: vec![Cidr::parse("10.0.0.0/8").unwrap()],
+            ..ThrottleConfig::default()
+        };
+        let gate = ThrottleGate::new(config);
+        assert_eq!(
+            gate.client_address(address("10.0.0.2"), Some("203.0.113.9, 10.0.0.3")),
+            address("203.0.113.9")
+        );
+        assert_eq!(
+            gate.client_address(address("198.51.100.4"), Some("203.0.113.9")),
+            address("198.51.100.4"),
+            "an X-Forwarded-For header from an untrusted peer is ignored"
+        );
     }
 
     #[test]

@@ -68,11 +68,16 @@
 `proxy run`과 `tcp run`이 **`allow_and_log` 결정의 볼륨**을 클라이언트별 슬라이딩 윈도(기본 60초)로 세고, 한도(기본 60회)를 넘으면 지수 백오프 ban(기본 5분, 최대 1시간) 동안 입장을 거부합니다. HTTP는 429 + `Retry-After`, TCP는 accept 직후 close입니다. 구현은 `engine/throttle`의 순수 상태 기계 + `client_throttle` 테이블(스키마 bump 없음) + 두 게이트웨이 배선입니다.
 
 - **세지 않는 것**: `block`(이미 거부), `hold`(통과), 응답 방향 결정. 거부된 요청도 strike를 늘리지 않아 자기 강화 루프를 막습니다.
-- **공유·영속**: ban은 SQLite에 저장되어 재시작과 다른 게이트웨이에서도 유지됩니다. 카운트 윈도는 프로세스 메모리라 재시작 시 비어 있습니다(ban은 유지).
+- **공유·영속**: ban은 SQLite에 저장되어 재시작과 다른 게이트웨이에서도 유지됩니다. 카운트 윈도/점수는 프로세스 메모리라 재시작 시 비어 있습니다(ban은 유지).
+- **scope 고정**: 기존 ban이 있으면 TCP 관찰이 그 scope를 덮지 않습니다. HTTP 전용 ban은 TCP에서 통과하고 `http`로 남으며, ban 만료 후 새 ban에서만 설정 scope를 씁니다.
 - **프라이버시·NAT**: 저장 키는 주소의 SHA-256. `--throttle-subnet-prefix 24|64`, `--throttle-exempt <CIDR>`, `--throttle-scope http|tcp|both`, `--throttle-tcp-unit connection|chunk`, `--throttle-dry-run`, `--no-throttle`.
+- **시간 감쇠 점수**: `--throttle-mode score --throttle-score-per-request --throttle-score-threshold --throttle-score-half-life`는 고정 윈도 대신 반감 점수로 판단합니다. 점수는 재시작 시 초기화되고 ban은 유지됩니다.
+- **tarpit**: `--throttle-tarpit <ms>`(0..60000)은 거부 전에 지연을 넣어 빠른 재시도를 늦춥니다. 지연 중에도 게이트웨이 작업을 점유하므로 짧게 유지해야 합니다.
+- **신뢰 프록시**: `--throttle-trusted-proxy <CIDR>`가 있을 때만 `X-Forwarded-For`를 읽고, 오른쪽에서 왼쪽으로 신뢰 프록시를 건너뛰어 첫 비신뢰 주소를 클라이언트로 씁니다. 직접 피어가 신뢰 목록에 없으면 헤더를 무시합니다.
+- **fleet 공유**: `throttle export/merge/import`가 해시 키 기반 ban을 파일로 옮깁니다. 다이제스트와 선택적 HMAC-SHA256을 검증하고, 병합은 더 긴 ban·많은 strike·넓은 scope를 보존합니다. 자동 전송·중앙 서버·RBAC는 없습니다.
 - **한계**: DDoS 방어가 아니며, IP를 분산하는 공격자는 우회합니다. NAT 뒤 정상 사용자가 함께 ban될 수 있어 기본 60회/60초와 dry-run을 먼저 권합니다.
 
-검증 (임시 DB, 2026-12-05): `/logme`에 risk 30 규칙을 설치해 allow_and_log를 만들고 `--throttle-allow-and-log 2`로 4회 요청 → 3번째까지 통과, 4번째 `429` + `Retry-After`; `throttle list`에 ban 표시; 프록시 재시작 후에도 `429`; `throttle unban` 후 재시작하면 200/404 통과; `--throttle-exempt 127.0.0.1/32`는 limit 0에서도 통과; TCP는 첫 연결 echo, 한도 초과 연결은 close, 다음 연결은 accept 단계에서 reset; TCP ban(scope both)이 HTTP에서도 `429`; `--throttle-dry-run`은 ban을 저장하지 않고 `would throttle`만 기록. 단위 테스트 16개(윈도 경계·지수 백오프·strike 감쇠·면제·서브넷·scope·복원) 통과.
+검증 (임시 DB, 2026-12-06): `/logme`에 risk 30 규칙을 설치해 allow_and_log를 만들고 `--throttle-allow-and-log 2`로 4회 요청 → 3번째까지 통과, 4번째 `429` + `Retry-After`; `throttle list`에 ban 표시; 프록시 재시작 후에도 `429`; `throttle unban` 후 재시작하면 200/404 통과; `--throttle-exempt 127.0.0.1/32`는 limit 0에서도 통과; HTTP 전용 ban 후 TCP PING은 `PONG`을 받고 DB scope는 `http` 유지; TCP ban(scope both)이 HTTP에서도 `429`; `--throttle-dry-run`은 ban을 저장하지 않고 `would throttle`만 기록; `--observe`는 3회 모두 통과하고 ban 0건; 신뢰 프록시의 X-Forwarded-For가 별도 클라이언트 키로 ban되고 직접 주소는 통과; tarpit 150ms가 거부 응답을 지연; score 모드는 두 번째 요청에서 ban을 만들고 세 번째가 `429`; `throttle export --key` → `merge` 2호스트 → `import`가 다른 DB에 적용되고 변조·잘못된 키를 거부. 단위 테스트 20개, 게이트웨이 통합 테스트 6개(HTTP 영속·unban, HTTP 전용 scope, TCP 공유, XFF, score, tarpit) 통과.
 
 ## 남은 작업 (우선순위)
 

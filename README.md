@@ -169,7 +169,7 @@ securitai fleet merge fleet-a.json fleet-b.json --out fleet.json --key rollout.k
 
 ### 클라이언트 요청 평판 게이트
 
-`proxy run`과 `tcp run`은 **`allow_and_log` 결정**을 클라이언트별 60초 슬라이딩 윈도로 세고, 한도를 넘으면 일정 기간 입장을 거부합니다. HTTP는 `429 Too Many Requests` + `Retry-After`, TCP는 accept 직후 연결 종료입니다. `block`/`hold`는 이미 다른 경로에서 처리되므로 세지 않고, 거부된 요청은 벌점(strike)을 늘리지 않습니다.
+`proxy run`과 `tcp run`은 **`allow_and_log` 결정**을 클라이언트별 60초 슬라이딩 윈도로 세고, 한도를 넘으면 일정 기간 입장을 거부합니다. HTTP는 `429 Too Many Requests` + `Retry-After`, TCP는 accept 직후 연결 종료입니다. `block`/`hold`는 이미 다른 경로에서 처리되므로 세지 않고, 거부된 요청은 벌점(strike)을 늘리지 않습니다. `--throttle-mode score`는 고정 윈도 대신 시간에 따라 반감되는 점수로 판단하고, `--throttle-tarpit`은 거부 전에 지연을 넣습니다.
 
 ```bash
 # 기본값: allow_and_log 60회/60초, 첫 ban 5분, 지수 백오프 최대 1시간
@@ -184,6 +184,18 @@ securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
   --throttle-scope both \
   --throttle-exempt 127.0.0.1/32,10.0.0.0/8
 
+# 신뢰 프록시의 X-Forwarded-For를 실제 클라이언트로 사용
+securitai proxy run ... \
+  --throttle-trusted-proxy 10.0.0.0/8
+
+# 시간 감쇠 점수 모드 (고정 윈도 대신): 2.0점에서 ban, 60초마다 반감
+securitai proxy run ... \
+  --throttle-mode score --throttle-score-per-request 1 \
+  --throttle-score-threshold 2 --throttle-score-half-life 60
+
+# 거부 전 150ms 지연 (최대 60초)
+securitai proxy run ... --throttle-tarpit 150
+
 # TCP: 연결 단위(기본) 또는 청크 단위
 securitai tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379 \
   --throttle-allow-and-log 30 --throttle-tcp-unit connection
@@ -195,11 +207,19 @@ securitai proxy run ... --throttle-dry-run
 securitai throttle list
 securitai throttle unban 203.0.113.9
 securitai throttle reset 203.0.113.9
+
+# fleet 공유: 호스트별 export → 중앙 merge → 다른 호스트 import
+securitai throttle export --out bans-a.json --key fleet.key
+securitai throttle merge bans-a.json bans-b.json --out bans.json --key fleet.key
+securitai throttle import bans.json --key fleet.key
 ```
 
 - 저장 키는 주소의 SHA-256 다이제스트이며 평문 주소는 `client_throttle` 테이블에 남기지 않습니다. `--throttle-subnet-prefix 24`(IPv6는 64)를 주면 서브넷 전체가 한 클라이언트로 집계됩니다.
 - ban은 두 게이트웨이가 같은 DB 테이블(`client_throttle`, 스키마 버전 bump 없음)을 읽고 쓰므로 HTTP에서 ban된 클라이언트가 TCP에서도 거부됩니다(`--throttle-scope`).
-- 카운트 윈도는 게이트웨이 프로세스 메모리에 있고, ban만 영속됩니다. `--observe`이면 실제 거부 없이 기록만 하며, `--no-throttle`은 킬 스위치입니다.
+- **HTTP 전용 ban은 TCP 관찰로 넓어지지 않습니다.** TCP가 같은 클라이언트의 `allow_and_log`를 관찰해도 기존 ban의 scope를 덮지 않으며, 기존 ban이 만료된 뒤 새 ban을 만들 때만 설정된 scope를 씁니다.
+- 카운트 윈도는 게이트웨이 프로세스 메모리에 있고, ban만 영속됩니다. `--observe`는 실제 거부 없이 기록하고 throttle도 dry-run으로 동작하며, `--no-throttle`은 킬 스위치입니다.
+- `--throttle-trusted-proxy`를 준 경우에만 `X-Forwarded-For`를 읽습니다. 직접 피어가 신뢰 프록시가 아니면 헤더를 무시하고, 오른쪽에서 왼쪽으로 신뢰 프록시를 건너뛰어 첫 비신뢰 주소를 클라이언트로 씁니다.
+- `throttle export/merge/import`는 해시된 클라이언트 키만 옮깁니다. 기본은 활성 ban, 파일에는 다이제스트가 있고 `--key`를 주면 HMAC-SHA256 서명까지 검증합니다. 병합은 더 긴 ban·더 많은 strike·더 넓은 scope를 보존합니다.
 - 이 기능은 볼륨 폭주를 늦추는 평판 게이트이지 DDoS 방어(대역폭·SYN flood)가 아닙니다.
 
 ### HTTP 게이트웨이

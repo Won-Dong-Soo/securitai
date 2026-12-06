@@ -3966,6 +3966,7 @@ dependencies = [
  "securitai-core",
  "securitai-nexus",
  "securitai-policy",
+ "securitai-rules",
  "securitai-runtime",
  "securitai-tests",
  "securitai-throttle",

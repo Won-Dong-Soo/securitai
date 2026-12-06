@@ -41,7 +41,7 @@ use securitai_waf::{
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -281,24 +281,39 @@ impl Proxy {
         }
     }
 
-    /// `Some((retry_after_ms, reason))` when the client is temporarily denied.
-    fn throttle_check(&self, peer: SocketAddr) -> Option<(i64, String)> {
+    /// The client a request comes from. `X-Forwarded-For` is used only when
+    /// the direct peer is an operator-trusted proxy.
+    fn throttle_client(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        let guard = self
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .map(|gate| gate.client_address(peer, forwarded_for))
+            .unwrap_or(peer)
+    }
+
+    /// `Some((retry_after_ms, tarpit_ms, reason))` when the client is
+    /// temporarily denied.
+    fn throttle_check(&self, client: IpAddr) -> Option<(i64, i64, String)> {
         let mut guard = self
             .throttle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let gate = guard.as_mut()?;
-        match gate.admit_at(peer.ip(), securitai_core::time::now_millis(), Scope::Http) {
+        match gate.admit_at(client, securitai_core::time::now_millis(), Scope::Http) {
             Admission::Admit => None,
             Admission::Reject {
                 retry_after_ms,
+                tarpit_ms,
                 reason,
-            } => Some((retry_after_ms, reason)),
+            } => Some((retry_after_ms, tarpit_ms, reason)),
         }
     }
 
     /// Counts one `allow_and_log` decision and persists a new ban.
-    fn throttle_observe(&self, peer: SocketAddr) {
+    fn throttle_observe(&self, client: IpAddr) {
         let now = securitai_core::time::now_millis();
         let event = {
             let mut guard = self
@@ -308,7 +323,7 @@ impl Proxy {
             let Some(gate) = guard.as_mut() else {
                 return;
             };
-            gate.observe(peer.ip(), now)
+            gate.observe(client, now)
         };
         let Some(event) = event else {
             return;
@@ -469,8 +484,12 @@ impl Proxy {
         tls_mode: TlsMode,
         fixed_destination: Option<(String, u16)>,
     ) -> Result<(), HttpError> {
-        if let Some((retry_after_ms, reason)) = self.throttle_check(peer) {
+        let throttle_client = self.throttle_client(peer.ip(), request.header("x-forwarded-for"));
+        if let Some((retry_after_ms, tarpit_ms, reason)) = self.throttle_check(throttle_client) {
             self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+            if tarpit_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(tarpit_ms as u64)).await;
+            }
             respond_throttled(&mut client, retry_after_ms, &reason).await;
             return Ok(());
         }
@@ -538,7 +557,7 @@ impl Proxy {
                 }
             };
         if request_outcome.decision == PolicyDecision::AllowAndLog {
-            self.throttle_observe(peer);
+            self.throttle_observe(throttle_client);
         }
         let request_decision = self
             .engine

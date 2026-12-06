@@ -146,7 +146,7 @@ impl TcpProxy {
         }
     }
 
-    fn throttle_check(&self, peer: SocketAddr) -> Option<(i64, String)> {
+    fn throttle_check(&self, peer: SocketAddr) -> Option<(i64, i64, String)> {
         let mut guard = self
             .throttle
             .lock()
@@ -156,8 +156,9 @@ impl TcpProxy {
             Admission::Admit => None,
             Admission::Reject {
                 retry_after_ms,
+                tarpit_ms,
                 reason,
-            } => Some((retry_after_ms, reason)),
+            } => Some((retry_after_ms, tarpit_ms, reason)),
         }
     }
 
@@ -269,8 +270,11 @@ impl TcpProxy {
         client: TcpStream,
         peer: SocketAddr,
     ) -> std::io::Result<()> {
-        if let Some((retry_after_ms, reason)) = self.throttle_check(peer) {
+        if let Some((retry_after_ms, tarpit_ms, reason)) = self.throttle_check(peer) {
             self.stats.throttled.fetch_add(1, Ordering::Relaxed);
+            if tarpit_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(tarpit_ms as u64)).await;
+            }
             eprintln!(
                 "securitai: refused {} for {}s: {reason}",
                 peer.ip(),

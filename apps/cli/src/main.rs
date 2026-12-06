@@ -26,7 +26,7 @@ use securitai_storage::{
     DecisionCursor, DecisionExplanation, DecisionFilter, LicenseCacheEntry, QuarantinedFileRecord,
     RecentDecision, TransactionFilter, TransactionRecord,
 };
-use securitai_throttle::{Cidr, Scope, TcpUnit, ThrottleConfig};
+use securitai_throttle::{Cidr, Mode, Scope, TcpUnit, ThrottleConfig};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
@@ -1462,6 +1462,7 @@ fn throttle_config_from(
     if args.no_throttle {
         return Ok(None);
     }
+    let mode = Mode::parse(&args.throttle_mode).map_err(boxed_error)?;
     let scope = Scope::parse(&args.scope).map_err(boxed_error)?;
     let tcp_unit = TcpUnit::parse(&args.tcp_unit).map_err(boxed_error)?;
     let exempt = args
@@ -1469,16 +1470,27 @@ fn throttle_config_from(
         .iter()
         .map(|value| Cidr::parse(value).map_err(boxed_error))
         .collect::<Result<Vec<_>, _>>()?;
+    let trusted_proxies = args
+        .trusted_proxies
+        .iter()
+        .map(|value| Cidr::parse(value).map_err(boxed_error))
+        .collect::<Result<Vec<_>, _>>()?;
     let config = ThrottleConfig {
+        mode,
         window_ms: (args.window_seconds.max(1) as i64) * 1_000,
         allow_and_log_limit: args.allow_and_log,
         base_ban_ms: (args.ban_seconds.max(1) as i64) * 1_000,
         max_ban_ms: (args.max_ban_seconds.max(args.ban_seconds).max(1) as i64) * 1_000,
         strike_decay_ms: 86_400_000,
+        score_per_request: args.score_per_request,
+        score_threshold: args.score_threshold,
+        score_half_life_ms: (args.score_half_life_seconds.max(1) as i64) * 1_000,
+        tarpit_ms: args.tarpit_ms.min(60_000) as i64,
         tcp_unit,
         scope,
         subnet_prefix: args.subnet_prefix,
         exempt,
+        trusted_proxies,
         dry_run: args.dry_run,
         max_clients: 4_096,
     };
@@ -1487,15 +1499,36 @@ fn throttle_config_from(
 }
 
 fn describe_throttle(config: &ThrottleConfig) -> String {
-    format!(
-        "{} allow_and_log/{}s per client; ban {}s..{}s; scope {}{}",
+    let mut text = format!(
+        "{} allow_and_log/{}s per client; ban {}s..{}s; scope {}; mode {}",
         config.allow_and_log_limit,
         config.window_ms / 1_000,
         config.base_ban_ms / 1_000,
         config.max_ban_ms / 1_000,
         config.scope.as_str(),
-        if config.dry_run { ", dry-run" } else { "" }
-    )
+        config.mode.as_str(),
+    );
+    if config.mode == Mode::Score {
+        text.push_str(&format!(
+            "; score {:.1}/{:.1} per request, half-life {}s",
+            config.score_per_request,
+            config.score_threshold,
+            config.score_half_life_ms / 1_000
+        ));
+    }
+    if config.tarpit_ms > 0 {
+        text.push_str(&format!("; tarpit {}ms", config.tarpit_ms));
+    }
+    if !config.trusted_proxies.is_empty() {
+        text.push_str(&format!(
+            "; trusted proxies {}",
+            config.trusted_proxies.len()
+        ));
+    }
+    if config.dry_run {
+        text.push_str("; dry-run");
+    }
+    text
 }
 
 async fn handle_tcp(

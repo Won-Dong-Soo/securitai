@@ -165,8 +165,9 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | `model activate <bundle> --slot a\|b [--dry-run]`, `model rollback` | 매니페스트 해시 검증 후 모델 슬롯 전환 |
 | `fleet export --out <file> [--key F]`, `fleet merge <files> --out <file> [--key F]` | 카운터 롤업 내보내기·병합(다이제스트/HMAC 검증) |
 | `proxy run --listen --mode forward\|reverse --upstream` | HTTP 프록시. block→403, hold→통과·기록, 엔진 실패→503 |
-| `proxy run --throttle-*`, `tcp run --throttle-*` | `allow_and_log` 볼륨 초과 시 임시 거부(HTTP 429+Retry-After, TCP accept-close). 기본 60회/60초, ban 5분(지수 백오프) |
+| `proxy run --throttle-*`, `tcp run --throttle-*` | `allow_and_log` 볼륨 초과 시 임시 거부(HTTP 429+Retry-After, TCP accept-close). 기본 60회/60초, ban 5분(지수 백오프). `--throttle-mode score\|window`, `--throttle-tarpit`, `--throttle-trusted-proxy` |
 | `throttle list [--active]`, `throttle unban <ip>`, `throttle reset <ip>` | 저장된 클라이언트 ban 조회·해제. 키는 주소의 SHA-256 |
+| `throttle export/merge/import` | 호스트별 활성 ban을 파일로 내보내고, 병합·적용. 다이제스트(+`--key` HMAC) 검증 |
 | `proxy run --observe` | 차단하지 않고 기록(BLOCK→HOLD) |
 | `proxy run --mitm-host <host> --ca-dir <dir>` | 지정 호스트만 opt-in HTTPS TLS 종단 |
 | `proxy ca --ca-dir <dir>` | 검사 CA 인증서 경로 확인(자동 설치 없음) |
