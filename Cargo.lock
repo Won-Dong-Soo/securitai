@@ -3775,6 +3775,7 @@ version = "0.1.0"
 dependencies = [
  "securitai-adapter-file",
  "securitai-core",
+ "securitai-enforcement",
  "securitai-event",
  "securitai-runtime",
  "serde",
@@ -4008,6 +4009,7 @@ dependencies = [
  "securitai-ai",
  "securitai-context",
  "securitai-core",
+ "securitai-enforcement",
  "securitai-event",
  "securitai-licensing",
  "securitai-nexus",

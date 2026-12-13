@@ -9,6 +9,7 @@ license.workspace = true
 securitai-core.workspace = true
 securitai-event.workspace = true
 securitai-adapter-file.workspace = true
+securitai-enforcement.workspace = true
 securitai-runtime.workspace = true
 serde.workspace = true
 thiserror.workspace = true

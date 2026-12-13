@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "dry_run": true,
+  "preserve_original": true,
+  "paths": [
+    "/Users/me/Downloads"
+  ],
+  "extensions": ["exe", "dmg", "pkg", "sh", "command", "js", "zip"],
+  "max_size_bytes": 67108864,
+  "trigger": "block",
+  "ttl_hours": 24
+}

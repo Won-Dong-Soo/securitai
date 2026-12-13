@@ -3,9 +3,10 @@
 use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
 use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
-    ContextTimelineRow, DecisionCursor, DecisionExplanation, DecisionFilter, DetectionRecord,
-    DeviceInfo, IncidentRecord, LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord,
-    RecentDecision, StorageStats, StoredDetection, StoredEvent,
+    ContainmentRecord, ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation,
+    DecisionFilter, DetectionRecord, DeviceInfo, FleetBlockedHash, IncidentRecord,
+    LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, StorageStats,
+    StoredDetection, StoredEvent,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -135,6 +136,39 @@ impl Storage {
                  last_seen INTEGER NOT NULL,
                  reason TEXT NOT NULL,
                  scope TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS containment_actions (
+                 containment_id TEXT PRIMARY KEY,
+                 detection_id TEXT,
+                 event_id TEXT,
+                 original_path TEXT NOT NULL,
+                 stored_path TEXT,
+                 sha256 TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 original_mode INTEGER,
+                 source TEXT NOT NULL,
+                 decision TEXT NOT NULL,
+                 reason TEXT,
+                 dry_run INTEGER NOT NULL DEFAULT 0,
+                 original_removed INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 released_at INTEGER,
+                 released_by TEXT,
+                 release_reason TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_containment_created
+                 ON containment_actions(created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_containment_event
+                 ON containment_actions(event_id);
+             CREATE INDEX IF NOT EXISTS idx_containment_sha
+                 ON containment_actions(sha256);
+             CREATE TABLE IF NOT EXISTS fleet_blocked_hashes (
+                 sha256 TEXT PRIMARY KEY,
+                 source TEXT NOT NULL,
+                 first_seen INTEGER NOT NULL,
+                 last_seen INTEGER NOT NULL,
+                 hits INTEGER NOT NULL DEFAULT 1
              );",
         )?;
         Ok(())
@@ -980,6 +1014,237 @@ impl Storage {
         )? > 0)
     }
 
+    // ----------------------------------------------------------- containment
+
+    pub fn insert_containment(&self, record: &ContainmentRecord) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO containment_actions
+             (containment_id, detection_id, event_id, original_path, stored_path, sha256,
+              size_bytes, original_mode, source, decision, reason, dry_run, original_removed,
+              created_at, expires_at, released_at, released_by, release_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                record.containment_id,
+                record.detection_id,
+                record.event_id,
+                record.original_path,
+                record.stored_path,
+                record.sha256,
+                record.size_bytes,
+                record.original_mode,
+                record.source,
+                record.decision.as_str(),
+                record.reason,
+                record.dry_run as i64,
+                record.original_removed as i64,
+                record.created_at,
+                record.expires_at,
+                record.released_at,
+                record.released_by,
+                record.release_reason,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn containment_action(
+        &self,
+        containment_id: &str,
+    ) -> Result<Option<ContainmentRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT containment_id, detection_id, event_id, original_path, stored_path,
+                        sha256, size_bytes, original_mode, source, decision, reason, dry_run,
+                        original_removed, created_at, expires_at, released_at, released_by,
+                        release_reason
+                 FROM containment_actions WHERE containment_id = ?1",
+                params![containment_id],
+                containment_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_containment(&self, limit: usize) -> Result<Vec<ContainmentRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT containment_id, detection_id, event_id, original_path, stored_path,
+                    sha256, size_bytes, original_mode, source, decision, reason, dry_run,
+                    original_removed, created_at, expires_at, released_at, released_by,
+                    release_reason
+             FROM containment_actions ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], containment_from_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    /// Containment actions attached to any of these event ids (timeline).
+    pub fn containments_for_events(
+        &self,
+        event_ids: &[String],
+    ) -> Result<Vec<ContainmentRecord>, StorageError> {
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=event_ids.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT containment_id, detection_id, event_id, original_path, stored_path,
+                    sha256, size_bytes, original_mode, source, decision, reason, dry_run,
+                    original_removed, created_at, expires_at, released_at, released_by,
+                    release_reason
+             FROM containment_actions WHERE event_id IN ({placeholders})
+             ORDER BY created_at ASC LIMIT 200"
+        );
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let parameters: Vec<&dyn rusqlite::ToSql> = event_ids
+            .iter()
+            .map(|value| value as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt.query_map(parameters.as_slice(), containment_from_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn mark_containment_released(
+        &self,
+        containment_id: &str,
+        released_at: i64,
+        released_by: &str,
+        reason: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE containment_actions
+                SET released_at = ?2, released_by = ?3, release_reason = ?4
+              WHERE containment_id = ?1 AND released_at IS NULL",
+            params![containment_id, released_at, released_by, reason],
+        )? > 0)
+    }
+
+    /// Unreleased actions whose TTL has passed.
+    pub fn expired_containments(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<ContainmentRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT containment_id, detection_id, event_id, original_path, stored_path,
+                    sha256, size_bytes, original_mode, source, decision, reason, dry_run,
+                    original_removed, created_at, expires_at, released_at, released_by,
+                    release_reason
+             FROM containment_actions
+             WHERE released_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1
+             ORDER BY expires_at ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit as i64], containment_from_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn containment_summary(&self) -> Result<ContainmentSummary, StorageError> {
+        let conn = self.lock();
+        let (total, dry_run, released, original_removed) = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(dry_run), 0),
+                    COALESCE(SUM(CASE WHEN released_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(original_removed), 0)
+               FROM containment_actions",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as usize,
+                    row.get::<_, i64>(1)? as usize,
+                    row.get::<_, i64>(2)? as usize,
+                    row.get::<_, i64>(3)? as usize,
+                ))
+            },
+        )?;
+        Ok(ContainmentSummary {
+            total,
+            dry_run,
+            released,
+            original_removed,
+        })
+    }
+
+    // ------------------------------------------------------- fleet hash list
+
+    pub fn upsert_blocked_hash(
+        &self,
+        sha256: &str,
+        source: &str,
+        at: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO fleet_blocked_hashes (sha256, source, first_seen, last_seen, hits)
+             VALUES (?1, ?2, ?3, ?3, 1)
+             ON CONFLICT(sha256) DO UPDATE SET
+                 source = excluded.source,
+                 last_seen = excluded.last_seen,
+                 hits = hits + 1",
+            params![sha256, source, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_blocked_hashes(&self, limit: usize) -> Result<Vec<FleetBlockedHash>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT sha256, source, first_seen, last_seen, hits
+               FROM fleet_blocked_hashes ORDER BY last_seen DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(FleetBlockedHash {
+                sha256: row.get(0)?,
+                source: row.get(1)?,
+                first_seen: row.get(2)?,
+                last_seen: row.get(3)?,
+                hits: row.get(4)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn is_blocked_hash(&self, sha256: &str) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM fleet_blocked_hashes WHERE sha256 = ?1",
+            params![sha256],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn blocked_hash_count(&self) -> Result<usize, StorageError> {
+        let conn = self.lock();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM fleet_blocked_hashes", [], |row| {
+                row.get(0)
+            })?;
+        Ok(count as usize)
+    }
+
     // ------------------------------------------------------------- incidents
 
     /// Creates an incident for `context_id`, or refreshes the open one.
@@ -1746,6 +2011,36 @@ fn query_json(conn: &Connection, sql: &str) -> Result<Vec<serde_json::Value>, St
     Ok(out)
 }
 
+fn containment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContainmentRecord> {
+    let decision: String = row.get(9)?;
+    let decision = match decision.as_str() {
+        "allow" => PolicyDecision::Allow,
+        "hold" => PolicyDecision::Hold,
+        "block" => PolicyDecision::Block,
+        _ => PolicyDecision::AllowAndLog,
+    };
+    Ok(ContainmentRecord {
+        containment_id: row.get(0)?,
+        detection_id: row.get(1)?,
+        event_id: row.get(2)?,
+        original_path: row.get(3)?,
+        stored_path: row.get(4)?,
+        sha256: row.get(5)?,
+        size_bytes: row.get(6)?,
+        original_mode: row.get(7)?,
+        source: row.get(8)?,
+        decision,
+        reason: row.get(10)?,
+        dry_run: row.get::<_, i64>(11)? != 0,
+        original_removed: row.get::<_, i64>(12)? != 0,
+        created_at: row.get(13)?,
+        expires_at: row.get(14)?,
+        released_at: row.get(15)?,
+        released_by: row.get(16)?,
+        release_reason: row.get(17)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2329,5 +2624,91 @@ fn stronger_severity(left: &str, right: &str) -> String {
         left.to_string()
     } else {
         right.to_string()
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    fn record(id: &str, dry_run: bool, event_id: Option<&str>) -> ContainmentRecord {
+        ContainmentRecord {
+            containment_id: id.to_string(),
+            detection_id: Some("det-1".to_string()),
+            event_id: event_id.map(str::to_string),
+            original_path: "/tmp/download.bin".to_string(),
+            stored_path: if dry_run {
+                None
+            } else {
+                Some("/tmp/vault/download.bin".to_string())
+            },
+            sha256: "a".repeat(64),
+            size_bytes: 42,
+            original_mode: Some(0o644),
+            source: "agent".to_string(),
+            decision: PolicyDecision::Block,
+            reason: Some("test".to_string()),
+            dry_run,
+            original_removed: !dry_run,
+            created_at: 100,
+            expires_at: None,
+            released_at: None,
+            released_by: None,
+            release_reason: None,
+        }
+    }
+
+    #[test]
+    fn containment_roundtrip_and_release() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .insert_containment(&record("c-1", false, Some("e-1")))
+            .unwrap();
+        storage
+            .insert_containment(&record("c-2", true, None))
+            .unwrap();
+
+        let items = storage.list_containment(10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].containment_id, "c-2");
+        assert!(items[0].dry_run);
+
+        let attached = storage
+            .containments_for_events(&["e-1".to_string()])
+            .unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].containment_id, "c-1");
+
+        let summary = storage.containment_summary().unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.dry_run, 1);
+        assert_eq!(summary.released, 0);
+        assert_eq!(summary.original_removed, 1);
+
+        assert!(storage
+            .mark_containment_released("c-1", 200, "operator", "false positive")
+            .unwrap());
+        assert!(!storage
+            .mark_containment_released("c-1", 300, "operator", "again")
+            .unwrap());
+        let released = storage.containment_action("c-1").unwrap().unwrap();
+        assert_eq!(released.released_at, Some(200));
+        assert_eq!(released.released_by.as_deref(), Some("operator"));
+        assert_eq!(storage.containment_summary().unwrap().released, 1);
+    }
+
+    #[test]
+    fn fleet_hashes_upsert_and_match() {
+        let storage = Storage::open_in_memory().unwrap();
+        let hash = "b".repeat(64);
+        assert!(!storage.is_blocked_hash(&hash).unwrap());
+        storage.upsert_blocked_hash(&hash, "fleet", 10).unwrap();
+        storage.upsert_blocked_hash(&hash, "fleet", 20).unwrap();
+        assert!(storage.is_blocked_hash(&hash).unwrap());
+        assert_eq!(storage.blocked_hash_count().unwrap(), 1);
+        let items = storage.list_blocked_hashes(10).unwrap();
+        assert_eq!(items[0].sha256, hash);
+        assert_eq!(items[0].hits, 2);
+        assert_eq!(items[0].last_seen, 20);
     }
 }

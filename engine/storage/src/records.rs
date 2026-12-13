@@ -146,6 +146,49 @@ pub struct QuarantinedFileRecord {
     pub restored_at: Option<i64>,
 }
 
+/// One containment action, including dry runs and releases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainmentRecord {
+    pub containment_id: String,
+    pub detection_id: Option<String>,
+    pub event_id: Option<String>,
+    pub original_path: String,
+    pub stored_path: Option<String>,
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub original_mode: Option<i64>,
+    /// Who started the action: agent, cli, proxy or repeat.
+    pub source: String,
+    pub decision: PolicyDecision,
+    pub reason: Option<String>,
+    pub dry_run: bool,
+    pub original_removed: bool,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub released_at: Option<i64>,
+    pub released_by: Option<String>,
+    pub release_reason: Option<String>,
+}
+
+/// Counters for containment activity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ContainmentSummary {
+    pub total: usize,
+    pub dry_run: usize,
+    pub released: usize,
+    pub original_removed: usize,
+}
+
+/// A hash that another host contained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetBlockedHash {
+    pub sha256: String,
+    pub source: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub hits: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseCacheEntry {
     pub license_id: String,

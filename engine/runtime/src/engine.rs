@@ -11,15 +11,19 @@ use securitai_context::{BehaviorAnalyzer, BehaviorConfig, ContextConfig, Context
 use securitai_core::{
     validate_event, EnforcementMode, EngineConfig, EventSource, EventType, SecurityEvent, Severity,
 };
+use securitai_enforcement::{
+    tombstone::{self, Tombstone},
+    ContainmentPolicy, ContainmentTrigger, QuarantineItem, QuarantineStore,
+};
 use securitai_event::{EventEngine, EventMetricsSnapshot, IngestOutcome, ProcessSummary};
 use securitai_licensing::LicenseState;
 use securitai_nexus::{analyzers_for, Runner};
 use securitai_policy::{Entitlement, Policy, PolicyDecision, PolicyEngine, PolicyOutcome};
 use securitai_risk::{RiskAnalyzer, RiskAssessment, RiskEngine, RuleAnalyzer};
 use securitai_rules::{Rule, RuleEvaluation, RuleMatch, RuleSet, SequenceTracker};
-use securitai_storage::{DetectionRecord, Storage};
+use securitai_storage::{ContainmentRecord, DetectionRecord, QuarantinedFileRecord, Storage};
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -847,6 +851,20 @@ impl SecurityEngine {
             }
         }
 
+        // A hash that another host contained is blocked here too. Only events
+        // that already carry a SHA-256 pay for the lookup.
+        if outcome.decision < PolicyDecision::Block {
+            if let Some(sha256) = event.feature_str("sha256") {
+                if self.storage.is_blocked_hash(sha256)? {
+                    outcome.decision = PolicyDecision::Block;
+                    outcome.reason = format!(
+                        "{}; fleet blocklist: hash {sha256} was contained on another host",
+                        outcome.reason
+                    );
+                }
+            }
+        }
+
         let redacted = event.redacted_clone(&self.config.redaction);
         let detection_id = uuid::Uuid::new_v4().to_string();
         let record = DetectionRecord {
@@ -1128,6 +1146,276 @@ impl SecurityEngine {
             event = event.with_feature("extension", extension);
         }
         self.evaluate(&event)
+    }
+
+    /// Copies a flagged file into the quarantine store when the policy allows it.
+    ///
+    /// This is a time-buying measure: it does not stop a process that is already
+    /// running, and the user can restore the file. Returns `None` when the
+    /// event, path, size or policy does not qualify.
+    pub fn auto_contain(
+        &self,
+        result: &EvaluatedEvent,
+        policy: &ContainmentPolicy,
+    ) -> Result<Option<ContainmentRecord>, EngineError> {
+        if !policy.enabled {
+            return Ok(None);
+        }
+        // Auto-containment is limited to files that were just written. Moving a
+        // running executable is a different, riskier action.
+        if !matches!(
+            result.event.event_type,
+            EventType::FileCreated | EventType::FileModified
+        ) {
+            return Ok(None);
+        }
+        let Some(path_text) = result.event.feature_str("path") else {
+            return Ok(None);
+        };
+        let candidate = PathBuf::from(path_text);
+        let metadata = match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => return Ok(None),
+        };
+        if !policy.allows_path(&candidate)
+            || !policy.allows_extension(&candidate)
+            || !policy.allows_size(metadata.len())
+        {
+            return Ok(None);
+        }
+        let canonical = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        let sha256 = match result.event.feature_str("sha256") {
+            Some(value) => value.to_string(),
+            None => securitai_core::hash::sha256_file(&canonical)?,
+        };
+        let blocked = self.storage.is_blocked_hash(&sha256)?;
+        let decision = result.decision();
+        let triggered = blocked
+            || decision == PolicyDecision::Block
+            || (decision == PolicyDecision::Hold && policy.trigger == ContainmentTrigger::Hold);
+        if !triggered {
+            return Ok(None);
+        }
+
+        let reason = if blocked {
+            format!("fleet blocklist: hash {sha256} was contained on another host")
+        } else {
+            format!("{}: {}", decision.as_str(), result.outcome.reason)
+        };
+        let now = securitai_core::time::now_millis();
+        let expires_at =
+            (policy.ttl_hours > 0).then(|| now + (policy.ttl_hours.min(8760) as i64) * 3_600_000);
+        let original_mode = unix_mode(&metadata);
+        let effective_decision = if blocked {
+            PolicyDecision::Block
+        } else {
+            decision
+        };
+
+        if policy.dry_run {
+            let record = ContainmentRecord {
+                containment_id: uuid::Uuid::new_v4().to_string(),
+                detection_id: Some(result.detection_id.clone()),
+                event_id: Some(result.event.event_id.as_string()),
+                original_path: canonical.display().to_string(),
+                stored_path: None,
+                sha256,
+                size_bytes: metadata.len() as i64,
+                original_mode,
+                source: "agent".to_string(),
+                decision: effective_decision,
+                reason: Some(reason),
+                dry_run: true,
+                original_removed: false,
+                created_at: now,
+                expires_at,
+                released_at: None,
+                released_by: None,
+                release_reason: None,
+            };
+            self.storage.insert_containment(&record)?;
+            self.storage.append_audit(
+                "engine",
+                "containment.dry_run",
+                Some(&result.detection_id),
+                "success",
+                Some(&format!("path={}", record.original_path)),
+            )?;
+            return Ok(Some(record));
+        }
+
+        let store = QuarantineStore::open(self.config.data_dir.join("quarantine"))
+            .map_err(|error| EngineError::Containment(error.to_string()))?;
+        let item = store
+            .quarantine(&canonical, Some(reason.clone()), !policy.preserve_original)
+            .map_err(|error| EngineError::Containment(error.to_string()))?;
+
+        self.storage.insert_quarantine(&QuarantinedFileRecord {
+            quarantine_id: item.quarantine_id.clone(),
+            original_path: item.original_path.clone(),
+            stored_path: item.stored_path.clone(),
+            sha256: item.sha256.clone(),
+            size_bytes: item.size_bytes,
+            reason: item.reason.clone(),
+            quarantined_at: item.quarantined_at,
+            restored_at: None,
+        })?;
+
+        let mut tombstone_error = None;
+        if !policy.preserve_original {
+            let notice = Tombstone {
+                containment_id: item.quarantine_id.clone(),
+                original_path: canonical.display().to_string(),
+                sha256: item.sha256.clone(),
+                size_bytes: item.size_bytes,
+                reason: item.reason.clone(),
+                contained_at: item.quarantined_at,
+                restore_command: format!(
+                    "securitai contain release {} --by <name> --reason <why>",
+                    item.quarantine_id
+                ),
+                execution_blocked: false,
+            };
+            if let Err(error) = tombstone::write(&canonical, &notice) {
+                tombstone_error = Some(error.to_string());
+            }
+        }
+
+        let record = ContainmentRecord {
+            containment_id: item.quarantine_id.clone(),
+            detection_id: Some(result.detection_id.clone()),
+            event_id: Some(result.event.event_id.as_string()),
+            original_path: item.original_path.clone(),
+            stored_path: Some(item.stored_path.clone()),
+            sha256: item.sha256.clone(),
+            size_bytes: item.size_bytes,
+            original_mode,
+            source: "agent".to_string(),
+            decision: effective_decision,
+            reason: Some(reason),
+            dry_run: false,
+            original_removed: !policy.preserve_original,
+            created_at: item.quarantined_at,
+            expires_at,
+            released_at: None,
+            released_by: None,
+            release_reason: None,
+        };
+        self.storage.insert_containment(&record)?;
+        self.storage.append_audit(
+            "engine",
+            "containment.applied",
+            Some(&result.detection_id),
+            "success",
+            Some(&format!(
+                "id={}; path={}; sha256={}; original_removed={}{}",
+                record.containment_id,
+                record.original_path,
+                record.sha256,
+                record.original_removed,
+                tombstone_error
+                    .as_ref()
+                    .map(|error| format!("; tombstone_error={error}"))
+                    .unwrap_or_default()
+            )),
+        )?;
+        Ok(Some(record))
+    }
+
+    /// Releases a containment action and restores the original when it was
+    /// removed. A dry-run entry is only marked as released.
+    pub fn release_containment(
+        &self,
+        containment_id: &str,
+        released_by: &str,
+        reason: &str,
+    ) -> Result<ContainmentRecord, EngineError> {
+        let released_by = released_by.trim();
+        let reason = reason.trim();
+        if released_by.is_empty() || reason.is_empty() {
+            return Err(EngineError::Containment(
+                "a release needs a non-empty --by and --reason".to_string(),
+            ));
+        }
+        if released_by.len() > 200 || reason.len() > 2000 {
+            return Err(EngineError::Containment(
+                "release fields are too long (by <= 200, reason <= 2000 bytes)".to_string(),
+            ));
+        }
+        let record = self
+            .storage
+            .containment_action(containment_id)?
+            .ok_or_else(|| {
+                EngineError::Containment(format!("unknown containment id '{containment_id}'"))
+            })?;
+        if record.released_at.is_some() {
+            return Err(EngineError::Containment(format!(
+                "containment '{containment_id}' is already released"
+            )));
+        }
+        let now = securitai_core::time::now_millis();
+        if record.original_removed {
+            let stored_path = record.stored_path.as_ref().ok_or_else(|| {
+                EngineError::Containment(format!(
+                    "containment '{containment_id}' has no stored copy"
+                ))
+            })?;
+            let item = QuarantineItem {
+                quarantine_id: record.containment_id.clone(),
+                original_path: record.original_path.clone(),
+                stored_path: stored_path.clone(),
+                sha256: record.sha256.clone(),
+                size_bytes: record.size_bytes,
+                reason: record.reason.clone(),
+                quarantined_at: record.created_at,
+                restored_at: None,
+            };
+            let store = QuarantineStore::open(self.config.data_dir.join("quarantine"))
+                .map_err(|error| EngineError::Containment(error.to_string()))?;
+            store
+                .restore(&item, None)
+                .map_err(|error| EngineError::Containment(error.to_string()))?;
+            // The stored copy is 0400; put the user's original mode back.
+            if let Some(mode) = record.original_mode {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        Path::new(&record.original_path),
+                        std::fs::Permissions::from_mode(mode as u32),
+                    );
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = mode;
+                }
+            }
+            self.storage
+                .mark_quarantine_restored(&record.containment_id, now)?;
+            let _ = tombstone::remove(Path::new(&record.original_path));
+        }
+        if !self
+            .storage
+            .mark_containment_released(containment_id, now, released_by, reason)?
+        {
+            return Err(EngineError::Containment(format!(
+                "containment '{containment_id}' is already released"
+            )));
+        }
+        self.storage.append_audit(
+            "cli",
+            "containment.release",
+            Some(containment_id),
+            "success",
+            Some(&format!("by={released_by}; reason={reason}")),
+        )?;
+        self.storage
+            .containment_action(containment_id)?
+            .ok_or_else(|| {
+                EngineError::Containment(format!("containment '{containment_id}' disappeared"))
+            })
     }
 
     /// Validates and enqueues one event for asynchronous processing.
@@ -1451,6 +1739,20 @@ fn sort_matches(matches: &mut [RuleMatch]) {
 }
 
 /// Severity implied by a numeric risk score, used for incident grouping.
+/// Permission bits recorded before a file is contained.
+fn unix_mode(metadata: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some((metadata.permissions().mode() & 0o7777) as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 fn severity_for(risk: f32) -> Severity {
     if risk >= 85.0 {
         Severity::Critical
@@ -2075,6 +2377,123 @@ mod tests {
         assert!(diagnostics.audit.valid);
         assert!(diagnostics.audit.entries >= 1);
         assert!(!diagnostics.unavailable_capabilities.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    fn workspace() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("securitai-containment-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn auto_containment_copies_records_and_releases() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let downloads = dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let path = downloads.join("sample.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        // Mark the hash as contained on another host, which forces a block.
+        let sha = securitai_core::hash::sha256_file(&path).unwrap();
+        engine
+            .storage()
+            .upsert_blocked_hash(&sha, "fleet:other-host", 1)
+            .unwrap();
+
+        let result = engine.scan_file(&path).unwrap();
+        assert_eq!(result.decision(), PolicyDecision::Block);
+
+        let policy = ContainmentPolicy {
+            enabled: true,
+            preserve_original: false,
+            paths: vec![downloads.canonicalize().unwrap()],
+            ..ContainmentPolicy::default()
+        };
+        let record = engine
+            .auto_contain(&result, &policy)
+            .unwrap()
+            .expect("a blocked file is contained");
+        assert!(!record.dry_run);
+        assert!(record.original_removed);
+        assert!(!path.exists(), "the original is moved");
+        assert!(securitai_enforcement::tombstone::tombstone_path(&path).exists());
+        assert!(engine
+            .storage()
+            .containment_action(&record.containment_id)
+            .unwrap()
+            .is_some());
+        assert_eq!(engine.storage().containment_summary().unwrap().total, 1);
+
+        let released = engine
+            .release_containment(&record.containment_id, "tester", "false positive")
+            .unwrap();
+        assert!(released.released_at.is_some());
+        assert!(path.exists(), "release restores the original");
+        assert!(!securitai_enforcement::tombstone::tombstone_path(&path).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o644, "the original mode is restored");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_records_without_touching_the_file() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let path = dir.join("download.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let sha = securitai_core::hash::sha256_file(&path).unwrap();
+        engine
+            .storage()
+            .upsert_blocked_hash(&sha, "fleet:other-host", 1)
+            .unwrap();
+        let result = engine
+            .evaluate(
+                &SecurityEvent::new(EventSource::Endpoint, EventType::FileCreated)
+                    .with_feature("path", path.display().to_string())
+                    .with_feature("sha256", sha),
+            )
+            .unwrap();
+        let policy = ContainmentPolicy {
+            enabled: true,
+            dry_run: true,
+            ..ContainmentPolicy::default()
+        };
+        let record = engine
+            .auto_contain(&result, &policy)
+            .unwrap()
+            .expect("a block decision is recorded");
+        assert!(record.dry_run);
+        assert!(path.exists());
+        assert_eq!(engine.storage().containment_summary().unwrap().dry_run, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fleet_hash_blocks_a_scan() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let path = dir.join("unknown.bin");
+        std::fs::write(&path, b"harmless bytes").unwrap();
+        let sha = securitai_core::hash::sha256_file(&path).unwrap();
+        engine
+            .storage()
+            .upsert_blocked_hash(&sha, "fleet:other-host", 1)
+            .unwrap();
+        let result = engine.scan_file(&path).unwrap();
+        assert_eq!(result.decision(), PolicyDecision::Block);
+        assert!(result.outcome.reason.contains("fleet blocklist"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

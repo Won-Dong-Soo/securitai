@@ -3,6 +3,7 @@
 use crate::process::{PlatformAgent, ProcessDiff, ProcessInfo};
 use securitai_adapter_file::{FileEventSource, WatchFilter};
 use securitai_core::{EventSource, EventType, SecurityEvent, Subject};
+use securitai_enforcement::ContainmentPolicy;
 use securitai_runtime::{EvaluatedEvent, PolicyDecision, SecurityEngine};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,9 @@ pub struct AgentOptions {
     /// 0 means unlimited.
     pub max_events: usize,
     pub observe_processes: bool,
+    /// Opt-in automatic quarantine for flagged files. `None` leaves decisions
+    /// recorded only.
+    pub containment: Option<ContainmentPolicy>,
 }
 
 impl Default for AgentOptions {
@@ -27,6 +31,7 @@ impl Default for AgentOptions {
             duration: None,
             max_events: 0,
             observe_processes: true,
+            containment: None,
         }
     }
 }
@@ -40,6 +45,11 @@ pub struct AgentSummary {
     pub allowed: u64,
     pub duplicates: u64,
     pub rejected: u64,
+    /// Files copied into the quarantine store by the policy.
+    pub contained: u64,
+    /// Files the policy would have contained.
+    pub contained_dry_run: u64,
+    pub containment_errors: u64,
     pub watcher_error: Option<String>,
     pub process_error: Option<String>,
     pub stopped_by: String,
@@ -62,6 +72,8 @@ where
 {
     let mut summary = AgentSummary::default();
     let started = Instant::now();
+    let containment = options.containment.clone();
+    let hook_engine = Arc::clone(&engine);
 
     let watch_paths = if options.watch_paths.is_empty() {
         agent.watch_roots()
@@ -164,6 +176,9 @@ where
             let mut blocked = 0u64;
             let mut held = 0u64;
             let mut allowed = 0u64;
+            let mut contained = 0u64;
+            let mut contained_dry_run = 0u64;
+            let mut containment_errors = 0u64;
             let processed = engine
                 .process_pending_with(1, |result| {
                     match result.decision() {
@@ -171,12 +186,23 @@ where
                         PolicyDecision::Hold => held += 1,
                         PolicyDecision::Allow | PolicyDecision::AllowAndLog => allowed += 1,
                     }
+                    if let Some(policy) = containment.as_ref() {
+                        match hook_engine.auto_contain(result, policy) {
+                            Ok(Some(record)) if record.dry_run => contained_dry_run += 1,
+                            Ok(Some(_)) => contained += 1,
+                            Ok(None) => {}
+                            Err(_) => containment_errors += 1,
+                        }
+                    }
                     on_result(result);
                 })
                 .await;
             summary.blocked += blocked;
             summary.held += held;
             summary.allowed += allowed;
+            summary.contained += contained;
+            summary.contained_dry_run += contained_dry_run;
+            summary.containment_errors += containment_errors;
             processed_total += processed.processed;
         }
     }

@@ -245,6 +245,26 @@ pub enum ContainCommand {
         #[arg(long)]
         mode: Option<String>,
     },
+    /// Containment journal: automatic and manual actions.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Release a containment action and restore the original file.
+    Release {
+        id: String,
+        /// Operator who approved the release.
+        #[arg(long)]
+        by: String,
+        /// Why the release is safe.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Release every action whose TTL has passed.
+    Expire {
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -262,6 +282,12 @@ pub enum FleetCommand {
         inputs: Vec<PathBuf>,
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+    },
+    /// Apply another host's contained-hash list to this database.
+    Import {
+        input: PathBuf,
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
     },
@@ -376,6 +402,33 @@ pub enum AgentCommand {
         /// Do not poll the process table.
         #[arg(long, default_value_t = false)]
         no_processes: bool,
+        /// Copy flagged files into quarantine. Time-buying, not a kernel block.
+        #[arg(long = "contain", default_value_t = false)]
+        contain: bool,
+        /// JSON containment policy (see examples/containment-policy.json).
+        #[arg(long = "contain-policy", value_name = "PATH")]
+        contain_policy: Option<PathBuf>,
+        /// Record what would be contained without moving a file.
+        #[arg(long = "contain-dry-run", default_value_t = false)]
+        contain_dry_run: bool,
+        /// Delete the original after the copy is verified. Default keeps it.
+        #[arg(long = "contain-remove-original", default_value_t = false)]
+        contain_remove_original: bool,
+        /// Only contain files under this prefix (repeatable).
+        #[arg(long = "contain-path", value_name = "PATH")]
+        contain_paths: Vec<PathBuf>,
+        /// Only contain these extensions (repeatable).
+        #[arg(long = "contain-extension", value_name = "EXT")]
+        contain_extensions: Vec<String>,
+        /// Skip files larger than this many MiB.
+        #[arg(long = "contain-max-size-mb", default_value_t = 64)]
+        contain_max_size_mb: u64,
+        /// Also contain `hold` decisions, not only `block`.
+        #[arg(long = "contain-on-hold", default_value_t = false)]
+        contain_on_hold: bool,
+        /// Record an expiry after this many hours (0 = never).
+        #[arg(long = "contain-ttl-hours", default_value_t = 0)]
+        contain_ttl_hours: u64,
     },
     /// Install, remove or inspect the macOS LaunchAgent (user scope).
     Service {

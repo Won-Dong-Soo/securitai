@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 securitai-context.workspace = true
 securitai-core.workspace = true
+securitai-enforcement.workspace = true
 securitai-event.workspace = true
 securitai-licensing.workspace = true
 securitai-policy.workspace = true

@@ -15,11 +15,16 @@
 //! reviewed and restored later. The original is only removed when the caller
 //! explicitly asks for it.
 //!
-//! Nothing in this crate pretends to stop a process from running.
+//! [`settings::ContainmentPolicy`] lets the endpoint agent apply the same
+//! store automatically, and [`tombstone`] leaves a readable notice where a
+//! moved file used to be. Both remain time-buying measures. Nothing in this
+//! crate pretends to stop a process from running.
 
 pub mod capabilities;
 pub mod containment;
 pub mod quarantine;
+pub mod settings;
+pub mod tombstone;
 
 pub use capabilities::{platform_capabilities, EnforcementCapabilities};
 pub use containment::{
@@ -27,3 +32,4 @@ pub use containment::{
     ContainmentOutcome,
 };
 pub use quarantine::{QuarantineError, QuarantineItem, QuarantineStore};
+pub use settings::{ContainmentPolicy, ContainmentTrigger, DEFAULT_MAX_SIZE_BYTES};

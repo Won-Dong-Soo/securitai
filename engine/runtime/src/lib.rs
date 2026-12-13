@@ -56,6 +56,8 @@ pub enum EngineError {
     AiOnlyUnavailable,
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("containment failed: {0}")]
+    Containment(String),
     #[error(
         "detection '{0}' has no decision fingerprint; it predates decision replay and cannot be replayed"
     )]

@@ -564,6 +564,99 @@ pub fn handle_contain(
             }
             Ok(EXIT_OK)
         }
+        ContainCommand::List { limit } => {
+            let storage = open_storage(db)?;
+            let items = storage.list_containment(limit)?;
+            let summary = storage.containment_summary()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "summary": summary,
+                        "actions": items,
+                    }))?
+                );
+                return Ok(EXIT_OK);
+            }
+            if items.is_empty() {
+                println!("no containment actions");
+                return Ok(EXIT_OK);
+            }
+            for item in &items {
+                println!(
+                    "{}  {}  {:<6}  {}{}{}",
+                    item.containment_id,
+                    securitai_core::time::format_rfc3339_millis(item.created_at),
+                    item.decision.as_str(),
+                    item.original_path,
+                    if item.dry_run { "  [dry run]" } else { "" },
+                    if item.released_at.is_some() {
+                        "  [released]"
+                    } else {
+                        ""
+                    },
+                );
+            }
+            println!(
+                "\n{} action(s): {} dry run, {} released, {} original file(s) moved",
+                summary.total, summary.dry_run, summary.released, summary.original_removed
+            );
+            Ok(EXIT_OK)
+        }
+        ContainCommand::Release { id, by, reason } => {
+            let engine = open_engine(db)?;
+            let record = engine.release_containment(&id, &by, &reason)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                println!("released      {}", record.containment_id);
+                println!("path          {}", record.original_path);
+                println!(
+                    "original      {}",
+                    if record.original_removed {
+                        "restored from quarantine"
+                    } else {
+                        "was kept in place"
+                    }
+                );
+                println!("approved by   {}", by);
+            }
+            Ok(EXIT_OK)
+        }
+        ContainCommand::Expire { limit } => {
+            let engine = open_engine(db)?;
+            let now = securitai_core::time::now_millis();
+            let expired = engine.storage().expired_containments(now, limit)?;
+            let mut released = Vec::new();
+            let mut failures = Vec::new();
+            for item in &expired {
+                match engine.release_containment(
+                    &item.containment_id,
+                    "ttl",
+                    "containment ttl expired",
+                ) {
+                    Ok(_) => released.push(item.containment_id.clone()),
+                    Err(error) => failures.push(format!("{}: {error}", item.containment_id)),
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "released": released,
+                        "failures": failures,
+                    }))?
+                );
+            } else if expired.is_empty() {
+                println!("no containment action has passed its ttl");
+            } else {
+                println!("released     {}", released.len());
+                for failure in &failures {
+                    println!("failed       {failure}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
         ContainCommand::Restore { path, mode } => {
             let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let storage = open_storage(db)?;
@@ -629,6 +722,8 @@ pub fn handle_incidents(
                 )));
             };
             let rows = storage.context_timeline(context_id, limit)?;
+            let event_ids: Vec<String> = rows.iter().map(|row| row.event_id.clone()).collect();
+            let contained = storage.containments_for_events(&event_ids)?;
             if json {
                 println!(
                     "{}",
@@ -636,6 +731,7 @@ pub fn handle_incidents(
                         "incident": incident,
                         "context_id": context_id,
                         "events": rows,
+                        "containment": contained,
                     }))?
                 );
                 return Ok(EXIT_OK);
@@ -658,6 +754,29 @@ pub fn handle_incidents(
                         .unwrap_or_else(|| "-".to_string()),
                     row.summary
                 );
+            }
+            if !contained.is_empty() {
+                println!();
+                println!("containment actions");
+                for item in &contained {
+                    println!(
+                        "{}  {:<7} {}  {}{}{}",
+                        securitai_core::time::format_rfc3339_millis(item.created_at),
+                        item.decision.as_str(),
+                        item.original_path,
+                        if item.dry_run { "[dry run] " } else { "" },
+                        if item.original_removed {
+                            "(original moved)"
+                        } else {
+                            "(original kept)"
+                        },
+                        if item.released_at.is_some() {
+                            " [released]"
+                        } else {
+                            ""
+                        },
+                    );
+                }
             }
             Ok(EXIT_OK)
         }
@@ -895,6 +1014,9 @@ struct FleetRollup {
     /// Number of hosts folded into this rollup (1 for an export).
     sources: u64,
     counts: FleetCounts,
+    /// SHA-256 digests another host contained. File bodies never travel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked_hashes: Vec<String>,
     digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
@@ -974,6 +1096,7 @@ pub fn handle_fleet(
                     rules: stats.rules as u64,
                     transactions: stats.transactions as u64,
                 },
+                blocked_hashes: fleet_hashes(&engine)?,
                 digest: String::new(),
                 signature: None,
             };
@@ -1000,7 +1123,7 @@ pub fn handle_fleet(
                     }
                 );
                 println!(
-                    "note         only counters are exported; no event bodies leave this host"
+                    "note         counters and blocked hashes only; no event bodies leave this host"
                 );
             }
             Ok(EXIT_OK)
@@ -1018,6 +1141,7 @@ pub fn handle_fleet(
                 tier: "unknown".to_string(),
                 sources: 0,
                 counts: FleetCounts::default(),
+                blocked_hashes: Vec::new(),
                 digest: String::new(),
                 signature: None,
             };
@@ -1065,7 +1189,11 @@ pub fn handle_fleet(
                 }
                 merged.sources += rollup.sources.max(1);
                 merged.counts.add(&rollup.counts);
+                merged.blocked_hashes.extend(rollup.blocked_hashes);
             }
+            merged.blocked_hashes.sort();
+            merged.blocked_hashes.dedup();
+            merged.blocked_hashes.truncate(10_000);
             merged.sign_digest();
             if let Some(key) = key.as_deref() {
                 merged.signature = Some(hmac_sha256(key, merged.digest.as_bytes()));
@@ -1081,11 +1209,117 @@ pub fn handle_fleet(
                     out.display()
                 );
                 println!("detections   {}", merged.counts.detections);
+                println!("hashes       {}", merged.blocked_hashes.len());
                 println!("digest       {}", merged.digest);
             }
             Ok(EXIT_OK)
         }
+        FleetCommand::Import { input, key } => {
+            let key = read_key(key.as_deref())?;
+            let raw = std::fs::read_to_string(&input).map_err(|error| {
+                boxed_error(format!("cannot read {}: {error}", input.display()))
+            })?;
+            let rollup: FleetRollup = serde_json::from_str(&raw).map_err(|error| {
+                boxed_error(format!("invalid rollup {}: {error}", input.display()))
+            })?;
+            if rollup.version != 1 {
+                return Err(boxed_error(format!(
+                    "{} has unsupported rollup version {}",
+                    input.display(),
+                    rollup.version
+                )));
+            }
+            let mut check = rollup.clone();
+            check.digest = String::new();
+            check.signature = None;
+            let expected = hash::sha256_hex(check.canonical().as_bytes());
+            if !expected.eq_ignore_ascii_case(&rollup.digest) {
+                return Err(boxed_error(format!(
+                    "{} failed its digest check; the file was modified",
+                    input.display()
+                )));
+            }
+            if let Some(key) = key.as_deref() {
+                let signature = rollup.signature.as_deref().ok_or_else(|| {
+                    boxed_error(format!(
+                        "{} is not signed but --key was given",
+                        input.display()
+                    ))
+                })?;
+                if !hmac_sha256(key, rollup.digest.as_bytes()).eq_ignore_ascii_case(signature) {
+                    return Err(boxed_error(format!(
+                        "{} failed its signature check",
+                        input.display()
+                    )));
+                }
+            }
+            let engine = open_engine(db)?;
+            let now = securitai_core::time::now_millis();
+            for sha256 in &rollup.blocked_hashes {
+                if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(boxed_error(format!(
+                        "{} contains an invalid SHA-256 value",
+                        input.display()
+                    )));
+                }
+                engine.storage().upsert_blocked_hash(
+                    &sha256.to_ascii_lowercase(),
+                    &format!("fleet:{}", rollup.hostname),
+                    now,
+                )?;
+            }
+            engine.storage().append_audit(
+                "cli",
+                "fleet.import_hashes",
+                None,
+                "success",
+                Some(&format!(
+                    "source={}; hashes={}",
+                    rollup.hostname,
+                    rollup.blocked_hashes.len()
+                )),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "source": rollup.hostname,
+                        "imported": rollup.blocked_hashes.len(),
+                        "stored": engine.storage().blocked_hash_count()?,
+                    })
+                );
+            } else {
+                println!(
+                    "imported     {} hash(es) from {}",
+                    rollup.blocked_hashes.len(),
+                    rollup.hostname
+                );
+                println!("stored       {}", engine.storage().blocked_hash_count()?);
+                println!("next         new scans and contained files match this list");
+            }
+            Ok(EXIT_OK)
+        }
     }
+}
+
+/// Blocked hashes this host knows: fleet imports plus active containment.
+fn fleet_hashes(engine: &SecurityEngine) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut hashes: Vec<String> = engine
+        .storage()
+        .list_blocked_hashes(10_000)?
+        .into_iter()
+        .map(|item| item.sha256)
+        .collect();
+    for action in engine.storage().list_containment(500)? {
+        if action.dry_run || action.released_at.is_some() {
+            continue;
+        }
+        hashes.push(action.sha256);
+    }
+    hashes.sort();
+    hashes.dedup();
+    hashes.truncate(10_000);
+    Ok(hashes)
 }
 
 // ----------------------------------------------------------------- throttle

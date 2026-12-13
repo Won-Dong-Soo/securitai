@@ -26,7 +26,7 @@ The project emphasises:
 - Observable and inspectable security decisions
 - Controlled progression toward active enforcement
 
-> **Status: pre-1.0, local validation.** The Phase 0–9 pipeline is implemented, but this is not a production security product. Endpoint decisions are recorded only. The HTTP, TCP and DNS gateways can block traffic, so use `--observe` first and measure false positives.
+> **Status: pre-1.0, local validation.** The Phase 0–9 pipeline is implemented, but this is not a production security product. Endpoint decisions are recorded by default; opt-in containment can copy a flagged file into quarantine. The HTTP, TCP and DNS gateways can block traffic, so use `--observe` first and measure false positives.
 
 ## Features
 
@@ -51,11 +51,51 @@ Events, models and audit data stay on the machine. The default store is SQLite, 
 
 ### Observe-Only by Default on Endpoints
 
-File and process observations are recorded and shown. This build does not stop a process or remove a file automatically. Manual quarantine is available with `quarantine add`.
+File and process observations are recorded and shown. This build does not stop a running process. Optional containment can copy a flagged file into quarantine (see below). Manual quarantine is also available with `quarantine add`.
 
 ### Gateway Enforcement
 
 `proxy run` and `tcp run` inspect live traffic. They can block a request or close a flow. Both gateways support `--observe` to record decisions without blocking.
+
+### Opt-in Endpoint Containment
+
+The agent can copy a flagged file into the quarantine store. This is a time-buying measure, not a kernel block:
+
+- the copy is verified against its SHA-256 before it counts as stored;
+- the original stays in place unless `--contain-remove-original` is given;
+- a moved file leaves a `*.securitai-quarantined.json` notice with its hash and restore command;
+- every action goes into the containment journal, including dry runs;
+- `contain release --by <name> --reason <why>` restores the file and records who approved it;
+- `contain expire` releases actions whose TTL has passed.
+
+```bash
+# Dry run first: record what would be contained
+securitai agent run --watch ~/Downloads --duration 120 \
+  --contain --contain-dry-run --contain-path ~/Downloads
+
+# Apply: copy and verify, keep the original
+securitai agent run --watch ~/Downloads --contain \
+  --contain-path ~/Downloads --contain-extension exe --contain-extension dmg
+
+# Move the original and leave a notice in its place
+securitai agent run --watch ~/Downloads --contain \
+  --contain-path ~/Downloads --contain-remove-original
+
+# Review, release or expire
+securitai contain list
+securitai contain release <ID> --by analyst --reason "signed vendor installer"
+securitai contain expire
+
+# Or load the whole policy from a file
+securitai agent run --watch ~/Downloads \
+  --contain-policy examples/containment-policy.json
+```
+
+A policy file can set `paths`, `extensions`, `max_size_bytes`, `trigger` (`block` or `hold`), `ttl_hours`, `dry_run` and `preserve_original`. See [examples/containment-policy.json](examples/containment-policy.json).
+
+Only file writes (`file_created`, `file_modified`) qualify. A running process is never moved. A hash imported with `fleet import` also triggers containment for a matching file, even when the event decision was `allow`.
+
+The [noexec helper](scripts/download-noexec.sh) prints OS-level steps to make a download directory non-executable. It changes nothing by itself.
 
 ### Controlled Decisions
 
@@ -64,7 +104,7 @@ File and process observations are recorded and shown. This build does not stop a
 | `allow` | No risk signal | Forward and record |
 | `allow_and_log` | Low risk, worth watching | Forward and record; the reputation gate counts it |
 | `hold` | Needs review or more inspection | Forward and mark as held |
-| `block` | Policy says stop | HTTP 403, TCP connection close, DNS NXDOMAIN |
+| `block` | Policy says stop | HTTP 403, TCP connection close, DNS NXDOMAIN; endpoints record it and can contain the file if enabled |
 
 ### Structured Event Logging
 
@@ -87,6 +127,7 @@ flowchart TD
     F --> G[SQLite audit log and hash chain]
     F --> H[Dashboard and terminal tail]
     F --> I[Gateway enforcement]
+    F --> J[Opt-in containment and tombstone]
 ```
 
 | Layer | Main crates |
@@ -121,6 +162,8 @@ Rules and AI do different jobs. Rules are predictable and explainable. The model
 - Bundled HTTP semantic, TCP semantic and SMB structural models
 - NEXUS A–F ONNX bundle
 - HTTP, TCP and SMB gateways with opt-in enforcement
+- Opt-in endpoint containment with a journal, tombstone, dry run and TTL release
+- Fleet hash sharing: a hash contained on one host blocks a scan on another
 - SQLite storage with a hash-chained audit log
 - Decision replay, counterfactual analysis and benchmark gates
 - Loopback dashboard, terminal tail and fleet rollups
@@ -206,6 +249,15 @@ securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
 # Plaintext TCP gateway: enforce by default, close blocked flows
 securitai tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379
 
+# Opt-in containment: dry run, then review the journal
+securitai agent run --watch ~/Downloads --duration 120 \
+  --contain --contain-dry-run --contain-path ~/Downloads
+securitai contain list
+
+# Share blocked hashes between hosts (counters and hashes only)
+securitai fleet export --out fleet-a.json
+securitai fleet import fleet-a.json
+
 # Dashboard on loopback with a bearer token
 securitai dashboard run --listen 127.0.0.1:8788
 ```
@@ -217,6 +269,12 @@ Run `securitai --help` for the full command list. The default database path is u
 Securitai is an evolving project. Observe-only endpoint mode is not a replacement for a firewall, endpoint protection or any other established control.
 
 - **Detection is not prevention.** A recorded decision does not stop an action on the endpoint.
+- **Containment is not a boundary.** It runs with the user's permissions. The user can restore the file, and a process that is already running is not stopped.
+- **Containment has a race.** The agent acts after the file event. A file can execute before the copy completes.
+- **No proxy download hold yet.** Only files the agent sees after they are written can be contained. A file that bypasses the HTTP proxy is not stopped at the network edge.
+- **No privileged vault and no vault encryption.** The quarantine store is `0700` but owned by the same user. A separate root daemon and encryption are not implemented.
+- **Approval is a record, not an identity check.** `contain release` stores the `--by` string and the reason in the audit chain. It does not verify a second person.
+- **TTL release is manual.** Run `contain expire`, or schedule it. Nothing expires in the background.
 - **AI can be wrong.** Models can produce false positives and false negatives. Measure your own traffic with `--observe` first.
 - **Pre-execution blocking is not implemented.** It needs the macOS endpoint security entitlement, a notarised system extension and root.
 - **Automatic quarantine is not implemented.** Only manual `quarantine add` exists.
@@ -241,6 +299,12 @@ Securitai is an evolving project. Observe-only endpoint mode is not a replacemen
 - [x] Decision replay and counterfactual analysis
 - [x] Benchmark reproduction and false-positive gate
 - [x] Client reputation gate for request floods
+- [x] Opt-in endpoint containment with journal and tombstone
+- [x] Dry-run containment and TTL release
+- [x] Fleet hash sharing
+- [ ] Proxy download hold
+- [ ] Privileged vault daemon and vault encryption
+- [ ] Identity-backed dual approval
 - [ ] Detection accuracy evaluation on real traffic
 - [ ] False-positive reduction on real traffic
 - [ ] Expanded protocol analysis

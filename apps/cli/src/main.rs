@@ -17,7 +17,9 @@ use securitai_cli_spec::{
 };
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
-use securitai_enforcement::{platform_capabilities, QuarantineItem, QuarantineStore};
+use securitai_enforcement::{
+    platform_capabilities, ContainmentPolicy, ContainmentTrigger, QuarantineItem, QuarantineStore,
+};
 use securitai_policy::PolicyDecision;
 use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
 use securitai_rules::{load_rules, Rule};
@@ -889,9 +891,55 @@ async fn handle_agent(
             duration,
             max_events,
             no_processes,
+            contain,
+            contain_policy,
+            contain_dry_run,
+            contain_remove_original,
+            contain_paths,
+            contain_extensions,
+            contain_max_size_mb,
+            contain_on_hold,
+            contain_ttl_hours,
         } => {
             let engine = Arc::new(open_engine(db)?);
             let capabilities = platform_capabilities();
+            let containment = match contain_policy {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path)
+                        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+                    let policy: ContainmentPolicy = serde_json::from_str(&raw)
+                        .map_err(|error| format!("invalid {}: {error}", path.display()))?;
+                    if !policy.enabled {
+                        eprintln!(
+                            "securitai: {} has \"enabled\": false; no file will be contained",
+                            path.display()
+                        );
+                    }
+                    Some(policy)
+                }
+                None => contain.then(|| ContainmentPolicy {
+                    enabled: true,
+                    dry_run: contain_dry_run,
+                    preserve_original: !contain_remove_original,
+                    paths: contain_paths.clone(),
+                    max_size_bytes: contain_max_size_mb.saturating_mul(1024 * 1024),
+                    trigger: if contain_on_hold {
+                        ContainmentTrigger::Hold
+                    } else {
+                        ContainmentTrigger::Block
+                    },
+                    ttl_hours: contain_ttl_hours,
+                    extensions: contain_extensions
+                        .iter()
+                        .map(|extension| {
+                            extension
+                                .trim()
+                                .trim_start_matches('.')
+                                .to_ascii_lowercase()
+                        })
+                        .collect(),
+                }),
+            };
             if !json {
                 println!("securitai agent — observe mode (no OS enforcement)");
                 println!("database    {}", engine.config().database_path.display());
@@ -919,7 +967,27 @@ async fn handle_agent(
                             .join(", ")
                     }
                 );
-                println!("policy      decisions are recorded, not enforced\n");
+                println!("policy      decisions are recorded, not enforced");
+                match containment.as_ref() {
+                    Some(policy) if policy.dry_run => {
+                        println!("containment dry run: would copy flagged files, nothing is moved")
+                    }
+                    Some(policy) => println!(
+                        "containment on: {} block decisions, original {}",
+                        if policy.trigger == ContainmentTrigger::Hold {
+                            "hold and"
+                        } else {
+                            ""
+                        },
+                        if policy.preserve_original {
+                            "kept"
+                        } else {
+                            "removed after a verified copy"
+                        }
+                    ),
+                    None => println!("containment off: decisions are only recorded"),
+                }
+                println!();
             }
 
             let options = securitai_agent_platform::AgentOptions {
@@ -932,6 +1000,7 @@ async fn handle_agent(
                 },
                 max_events,
                 observe_processes: !no_processes,
+                containment,
             };
 
             #[cfg(target_os = "macos")]
@@ -978,6 +1047,12 @@ async fn handle_agent(
                     "decisions   {} block / {} hold / {} allow",
                     summary.blocked, summary.held, summary.allowed
                 );
+                if summary.contained > 0 || summary.contained_dry_run > 0 {
+                    println!(
+                        "containment {} copied / {} dry run / {} error",
+                        summary.contained, summary.contained_dry_run, summary.containment_errors
+                    );
+                }
                 if let Some(error) = &summary.watcher_error {
                     println!("watcher     {error}");
                 }
