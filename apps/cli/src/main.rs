@@ -900,6 +900,8 @@ async fn handle_agent(
             contain_max_size_mb,
             contain_on_hold,
             contain_ttl_hours,
+            contain_repeats,
+            contain_repeat_window,
         } => {
             let engine = Arc::new(open_engine(db)?);
             let capabilities = platform_capabilities();
@@ -929,6 +931,8 @@ async fn handle_agent(
                         ContainmentTrigger::Block
                     },
                     ttl_hours: contain_ttl_hours,
+                    repeat_executions: contain_repeats,
+                    repeat_window_secs: contain_repeat_window,
                     extensions: contain_extensions
                         .iter()
                         .map(|extension| {
@@ -973,9 +977,9 @@ async fn handle_agent(
                         println!("containment dry run: would copy flagged files, nothing is moved")
                     }
                     Some(policy) => println!(
-                        "containment on: {} block decisions, original {}",
+                        "containment on: {}block decisions, original {}",
                         if policy.trigger == ContainmentTrigger::Hold {
-                            "hold and"
+                            "hold and "
                         } else {
                             ""
                         },
@@ -986,6 +990,14 @@ async fn handle_agent(
                         }
                     ),
                     None => println!("containment off: decisions are only recorded"),
+                }
+                if let Some(policy) = containment.as_ref() {
+                    if policy.repeat_executions > 0 {
+                        println!(
+                            "repeat watch: {} run(s) in {}s (copied, not blocked)",
+                            policy.repeat_executions, policy.repeat_window_secs
+                        );
+                    }
                 }
                 println!();
             }
@@ -1052,6 +1064,9 @@ async fn handle_agent(
                         "containment {} copied / {} dry run / {} error",
                         summary.contained, summary.contained_dry_run, summary.containment_errors
                     );
+                }
+                if summary.repeat_contained > 0 {
+                    println!("repeat watch  {} copied", summary.repeat_contained);
                 }
                 if let Some(error) = &summary.watcher_error {
                     println!("watcher     {error}");
@@ -1716,6 +1731,7 @@ async fn handle_proxy(
             mode,
             upstream,
             observe,
+            hold_downloads,
             adaptive_hold,
             throttle,
             mitm_hosts,
@@ -1734,6 +1750,7 @@ async fn handle_proxy(
             if observe {
                 config = config.observe();
             }
+            config = config.hold_downloads(hold_downloads);
             if !mitm_hosts.is_empty() {
                 config = config.mitm(mitm_hosts);
             }
@@ -1795,6 +1812,14 @@ async fn handle_proxy(
                     "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
                 );
                 println!("AI analysis  {ai_summary}");
+                println!(
+                    "downloads    {}",
+                    if hold_downloads {
+                        "complete fleet-blocked downloads are held in the vault"
+                    } else {
+                        "not held (use --hold-downloads)"
+                    }
+                );
                 if adaptive_hold {
                     println!("adaptive     on (beta: repeated holds per client escalate to block)");
                 }
@@ -1848,6 +1873,12 @@ async fn handle_proxy(
                     stats.tunnels,
                     stats.tls_failures
                 );
+                if stats.downloads_held > 0 || stats.downloads_would_hold > 0 {
+                    println!(
+                        "downloads held {}  would-hold {}",
+                        stats.downloads_held, stats.downloads_would_hold
+                    );
+                }
             }
             Ok(EXIT_OK)
         }

@@ -45,6 +45,17 @@ pub struct ContainmentPolicy {
     /// Release (restore) the file after this many hours. Zero means never.
     #[serde(default)]
     pub ttl_hours: u64,
+    /// Contain an executable after it runs this many times inside the window.
+    /// Zero disables the repeat watch.
+    #[serde(default)]
+    pub repeat_executions: u32,
+    /// Sliding window for the repeat watch, in seconds.
+    #[serde(default = "default_repeat_window")]
+    pub repeat_window_secs: u64,
+}
+
+fn default_repeat_window() -> u64 {
+    600
 }
 
 fn default_preserve() -> bool {
@@ -73,6 +84,8 @@ impl Default for ContainmentPolicy {
             max_size_bytes: DEFAULT_MAX_SIZE_BYTES,
             trigger: ContainmentTrigger::Block,
             ttl_hours: 0,
+            repeat_executions: 0,
+            repeat_window_secs: 600,
         }
     }
 }

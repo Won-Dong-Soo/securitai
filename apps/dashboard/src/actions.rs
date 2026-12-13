@@ -157,7 +157,9 @@ fn about_ko(name: &str) -> Option<&'static str> {
         "contain file" => "실행 권한을 제거합니다(선택적 시간 벌기, 커널 차단 아님).",
         "contain restore" => "저장된 권한 비트를 복원합니다.",
         "contain list" => "자동·수동 격리 조치와 드라이런 기록을 표시합니다.",
-        "contain release" => "격리된 원본을 복원하고 승인자와 사유를 감사 로그에 남깁니다.",
+        "contain release" => {
+            "격리된 원본을 복원하고 서로 다른 두 승인자와 사유를 감사 로그에 남깁니다."
+        }
         "contain expire" => "TTL이 지난 격리 조치를 해제하고 원본을 복원합니다.",
         "fleet export" => "이 호스트의 카운터와 격리 해시를 서명해 롤업 파일로 내보냅니다.",
         "fleet merge" => "롤업 파일들의 다이제스트·서명을 검증하고 합칩니다.",

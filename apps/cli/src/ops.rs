@@ -603,9 +603,14 @@ pub fn handle_contain(
             );
             Ok(EXIT_OK)
         }
-        ContainCommand::Release { id, by, reason } => {
+        ContainCommand::Release {
+            id,
+            by,
+            second,
+            reason,
+        } => {
             let engine = open_engine(db)?;
-            let record = engine.release_containment(&id, &by, &reason)?;
+            let record = engine.release_containment(&id, &by, &second, &reason)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {
@@ -619,7 +624,7 @@ pub fn handle_contain(
                         "was kept in place"
                     }
                 );
-                println!("approved by   {}", by);
+                println!("approved by   {} and {}", by, second);
             }
             Ok(EXIT_OK)
         }
@@ -633,6 +638,7 @@ pub fn handle_contain(
                 match engine.release_containment(
                     &item.containment_id,
                     "ttl",
+                    "system",
                     "containment ttl expired",
                 ) {
                     Ok(_) => released.push(item.containment_id.clone()),

@@ -167,6 +167,8 @@ pub struct ContainmentRecord {
     pub expires_at: Option<i64>,
     pub released_at: Option<i64>,
     pub released_by: Option<String>,
+    /// Second operator who approved the release. Both names are recorded.
+    pub second_approver: Option<String>,
     pub release_reason: Option<String>,
 }
 

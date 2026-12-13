@@ -155,6 +155,7 @@ impl Storage {
                  expires_at INTEGER,
                  released_at INTEGER,
                  released_by TEXT,
+                 second_approver TEXT,
                  release_reason TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_containment_created
@@ -171,6 +172,12 @@ impl Storage {
                  hits INTEGER NOT NULL DEFAULT 1
              );",
         )?;
+        // Additive column: a database created before dual approval keeps
+        // working, and an older build ignores the extra column.
+        let _ = conn.execute(
+            "ALTER TABLE containment_actions ADD COLUMN second_approver TEXT",
+            [],
+        );
         Ok(())
     }
 
@@ -1022,8 +1029,8 @@ impl Storage {
             "INSERT OR REPLACE INTO containment_actions
              (containment_id, detection_id, event_id, original_path, stored_path, sha256,
               size_bytes, original_mode, source, decision, reason, dry_run, original_removed,
-              created_at, expires_at, released_at, released_by, release_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+              created_at, expires_at, released_at, released_by, second_approver, release_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 record.containment_id,
                 record.detection_id,
@@ -1042,6 +1049,7 @@ impl Storage {
                 record.expires_at,
                 record.released_at,
                 record.released_by,
+                record.second_approver,
                 record.release_reason,
             ],
         )?;
@@ -1057,7 +1065,7 @@ impl Storage {
             .query_row(
                 "SELECT containment_id, detection_id, event_id, original_path, stored_path,
                         sha256, size_bytes, original_mode, source, decision, reason, dry_run,
-                        original_removed, created_at, expires_at, released_at, released_by,
+                        original_removed, created_at, expires_at, released_at, released_by, second_approver,
                         release_reason
                  FROM containment_actions WHERE containment_id = ?1",
                 params![containment_id],
@@ -1071,7 +1079,7 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT containment_id, detection_id, event_id, original_path, stored_path,
                     sha256, size_bytes, original_mode, source, decision, reason, dry_run,
-                    original_removed, created_at, expires_at, released_at, released_by,
+                    original_removed, created_at, expires_at, released_at, released_by, second_approver,
                     release_reason
              FROM containment_actions ORDER BY created_at DESC, rowid DESC LIMIT ?1",
         )?;
@@ -1098,7 +1106,7 @@ impl Storage {
         let sql = format!(
             "SELECT containment_id, detection_id, event_id, original_path, stored_path,
                     sha256, size_bytes, original_mode, source, decision, reason, dry_run,
-                    original_removed, created_at, expires_at, released_at, released_by,
+                    original_removed, created_at, expires_at, released_at, released_by, second_approver,
                     release_reason
              FROM containment_actions WHERE event_id IN ({placeholders})
              ORDER BY created_at ASC LIMIT 200"
@@ -1122,14 +1130,21 @@ impl Storage {
         containment_id: &str,
         released_at: i64,
         released_by: &str,
+        second_approver: &str,
         reason: &str,
     ) -> Result<bool, StorageError> {
         let conn = self.lock();
         Ok(conn.execute(
             "UPDATE containment_actions
-                SET released_at = ?2, released_by = ?3, release_reason = ?4
+                SET released_at = ?2, released_by = ?3, second_approver = ?4, release_reason = ?5
               WHERE containment_id = ?1 AND released_at IS NULL",
-            params![containment_id, released_at, released_by, reason],
+            params![
+                containment_id,
+                released_at,
+                released_by,
+                second_approver,
+                reason
+            ],
         )? > 0)
     }
 
@@ -1143,7 +1158,7 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT containment_id, detection_id, event_id, original_path, stored_path,
                     sha256, size_bytes, original_mode, source, decision, reason, dry_run,
-                    original_removed, created_at, expires_at, released_at, released_by,
+                    original_removed, created_at, expires_at, released_at, released_by, second_approver,
                     release_reason
              FROM containment_actions
              WHERE released_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1
@@ -2037,7 +2052,8 @@ fn containment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Containment
         expires_at: row.get(14)?,
         released_at: row.get(15)?,
         released_by: row.get(16)?,
-        release_reason: row.get(17)?,
+        second_approver: row.get(17)?,
+        release_reason: row.get(18)?,
     })
 }
 
@@ -2654,6 +2670,7 @@ mod containment_tests {
             expires_at: None,
             released_at: None,
             released_by: None,
+            second_approver: None,
             release_reason: None,
         }
     }
@@ -2686,14 +2703,15 @@ mod containment_tests {
         assert_eq!(summary.original_removed, 1);
 
         assert!(storage
-            .mark_containment_released("c-1", 200, "operator", "false positive")
+            .mark_containment_released("c-1", 200, "operator", "reviewer", "false positive")
             .unwrap());
         assert!(!storage
-            .mark_containment_released("c-1", 300, "operator", "again")
+            .mark_containment_released("c-1", 300, "operator", "reviewer", "again")
             .unwrap());
         let released = storage.containment_action("c-1").unwrap().unwrap();
         assert_eq!(released.released_at, Some(200));
         assert_eq!(released.released_by.as_deref(), Some("operator"));
+        assert_eq!(released.second_approver.as_deref(), Some("reviewer"));
         assert_eq!(storage.containment_summary().unwrap().released, 1);
     }
 

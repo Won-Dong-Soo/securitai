@@ -65,8 +65,10 @@ The agent can copy a flagged file into the quarantine store. This is a time-buyi
 - the original stays in place unless `--contain-remove-original` is given;
 - a moved file leaves a `*.securitai-quarantined.json` notice with its hash and restore command;
 - every action goes into the containment journal, including dry runs;
-- `contain release --by <name> --reason <why>` restores the file and records who approved it;
-- `contain expire` releases actions whose TTL has passed.
+- `contain release <ID> --by <name> --second <name> --reason <why>` restores the file and records two different approvers;
+- `contain expire` releases actions whose TTL has passed;
+- the repeat watch contains an executable after it runs too often in a window;
+- vault copies are sealed with AES-256-GCM.
 
 ```bash
 # Dry run first: record what would be contained
@@ -81,9 +83,15 @@ securitai agent run --watch ~/Downloads --contain \
 securitai agent run --watch ~/Downloads --contain \
   --contain-path ~/Downloads --contain-remove-original
 
+# Repeat watch: contain a binary after 5 runs in 10 minutes
+securitai agent run --watch ~/Downloads --contain \
+  --contain-path ~/Downloads --contain-repeats 5 \
+  --contain-repeat-window 600
+
 # Review, release or expire
 securitai contain list
-securitai contain release <ID> --by analyst --reason "signed vendor installer"
+securitai contain release <ID> --by analyst --second reviewer \
+  --reason "signed vendor installer"
 securitai contain expire
 
 # Or load the whole policy from a file
@@ -91,11 +99,30 @@ securitai agent run --watch ~/Downloads \
   --contain-policy examples/containment-policy.json
 ```
 
-A policy file can set `paths`, `extensions`, `max_size_bytes`, `trigger` (`block` or `hold`), `ttl_hours`, `dry_run` and `preserve_original`. See [examples/containment-policy.json](examples/containment-policy.json).
+A policy file can set `paths`, `extensions`, `max_size_bytes`, `trigger` (`block` or `hold`), `ttl_hours`, `repeat_executions`, `repeat_window_secs`, `dry_run` and `preserve_original`. See [examples/containment-policy.json](examples/containment-policy.json).
 
-Only file writes (`file_created`, `file_modified`) qualify. A running process is never moved. A hash imported with `fleet import` also triggers containment for a matching file, even when the event decision was `allow`.
+Only file writes (`file_created`, `file_modified`) qualify. A process is never stopped or moved. A hash imported with `fleet import` also triggers containment for a matching file, even when the event decision was `allow`. The repeat watch copies and can remove an executable after the policy threshold, whatever the per-event decision was. It is friction, not a block: the process keeps running from its already-open image, and the executable can finish before the copy.
+
+### Encrypted Vault
+
+Quarantine copies are sealed with AES-256-GCM (`SQV1` header, UUID nonce). The key is 32 random bytes, stored as 64 hex characters in `vault-key` inside the quarantine directory with mode `0600`, or supplied as 64 hex characters in `SECURITAI_VAULT_KEY`. Older plaintext copies still restore. Set `SECURITAI_VAULT_ENCRYPTION=off` to store plaintext copies. Files larger than 128 MiB are copied unencrypted because AES-GCM needs the whole body in memory.
+
+The key belongs to the same user as the vault. Encryption protects a copied file from casual readers. It does **not** protect it from that user, from malware running as that user, or from anyone who can copy the whole directory, because the key travels with it.
 
 The [noexec helper](scripts/download-noexec.sh) prints OS-level steps to make a download directory non-executable. It changes nothing by itself.
+
+### Gateway Download Hold
+
+`proxy run --hold-downloads` checks complete HTTP response bodies whose hash is on the fleet blocklist. A matching download is saved to the encrypted vault and answered with 403. The check is opt-in and hash-only: it does not scan for new malware at the gateway. Streaming, chunked and truncated bodies are not held because their hash is not known. In `--observe` mode the gateway counts `downloads_would_hold` and still forwards the response.
+
+```bash
+# Reverse proxy that holds fleet-blocked downloads
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 --hold-downloads
+
+# Inspect what was held
+securitai contain list
+```
 
 ### Controlled Decisions
 
@@ -264,6 +291,17 @@ securitai dashboard run --listen 127.0.0.1:8788
 
 Run `securitai --help` for the full command list. The default database path is under macOS Application Support. Pass `--db` to choose another location.
 
+### Deferred: Privileged Vault Daemon
+
+A root-owned vault daemon is not in this build. It cannot be built or verified safely from a normal user session:
+
+- it needs a privileged helper plus an install step (`launchd` on macOS, `systemd` on Linux);
+- macOS needs a Developer ID signature, notarisation and a hardened runtime; an ad-hoc binary cannot register a privileged helper;
+- the install flow asks an administrator for approval, and an agent must not trigger that prompt;
+- without those pieces, a test would only cover a non-root stub, not the real trust boundary.
+
+Verifiable alternatives that work today: keep the vault in a directory owned by a dedicated user, enable FileVault (or full-disk encryption), check `0700` on the directory and `0600` on the key, and use the AES-256-GCM vault key. The containment journal and release flow are unchanged by a future daemon, so its protocol can be tested as a normal user first and installed later with a signed package.
+
 ## Security Limitations
 
 Securitai is an evolving project. Observe-only endpoint mode is not a replacement for a firewall, endpoint protection or any other established control.
@@ -271,9 +309,9 @@ Securitai is an evolving project. Observe-only endpoint mode is not a replacemen
 - **Detection is not prevention.** A recorded decision does not stop an action on the endpoint.
 - **Containment is not a boundary.** It runs with the user's permissions. The user can restore the file, and a process that is already running is not stopped.
 - **Containment has a race.** The agent acts after the file event. A file can execute before the copy completes.
-- **No proxy download hold yet.** Only files the agent sees after they are written can be contained. A file that bypasses the HTTP proxy is not stopped at the network edge.
-- **No privileged vault and no vault encryption.** The quarantine store is `0700` but owned by the same user. A separate root daemon and encryption are not implemented.
-- **Approval is a record, not an identity check.** `contain release` stores the `--by` string and the reason in the audit chain. It does not verify a second person.
+- **Download hold is narrow.** It needs `--hold-downloads`, a complete body and a hash that is already on the fleet blocklist. Streaming, chunked, truncated and oversized bodies are forwarded. The gateway does not scan new files.
+- **The vault key is not a boundary.** Encryption uses a key owned by the same user. A privileged root daemon is not implemented. A separate user or full-disk encryption is the stronger control.
+- **Approval is a record, not an identity check.** `contain release` stores the `--by` and `--second` strings and the reason in the audit chain. It requires two different non-empty names, but it does not verify who typed them.
 - **TTL release is manual.** Run `contain expire`, or schedule it. Nothing expires in the background.
 - **AI can be wrong.** Models can produce false positives and false negatives. Measure your own traffic with `--observe` first.
 - **Pre-execution blocking is not implemented.** It needs the macOS endpoint security entitlement, a notarised system extension and root.
@@ -302,8 +340,10 @@ Securitai is an evolving project. Observe-only endpoint mode is not a replacemen
 - [x] Opt-in endpoint containment with journal and tombstone
 - [x] Dry-run containment and TTL release
 - [x] Fleet hash sharing
-- [ ] Proxy download hold
-- [ ] Privileged vault daemon and vault encryption
+- [x] Proxy download hold for fleet-blocked bodies
+- [x] AES-256-GCM vault encryption
+- [x] Two-name release approval
+- [ ] Privileged vault daemon (root, signed and notarised)
 - [ ] Identity-backed dual approval
 - [ ] Detection accuracy evaluation on real traffic
 - [ ] False-positive reduction on real traffic

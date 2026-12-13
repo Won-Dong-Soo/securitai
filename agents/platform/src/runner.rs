@@ -5,6 +5,7 @@ use securitai_adapter_file::{FileEventSource, WatchFilter};
 use securitai_core::{EventSource, EventType, SecurityEvent, Subject};
 use securitai_enforcement::ContainmentPolicy;
 use securitai_runtime::{EvaluatedEvent, PolicyDecision, SecurityEngine};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +50,8 @@ pub struct AgentSummary {
     pub contained: u64,
     /// Files the policy would have contained.
     pub contained_dry_run: u64,
+    /// Executables contained by the repeat watch.
+    pub repeat_contained: u64,
     pub containment_errors: u64,
     pub watcher_error: Option<String>,
     pub process_error: Option<String>,
@@ -74,6 +77,8 @@ where
     let started = Instant::now();
     let containment = options.containment.clone();
     let hook_engine = Arc::clone(&engine);
+    let mut execution_seen: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut repeat_contained: HashSet<String> = HashSet::new();
 
     let watch_paths = if options.watch_paths.is_empty() {
         agent.watch_roots()
@@ -161,6 +166,46 @@ where
                     summary.process_events += 1
                 }
                 _ => summary.file_events += 1,
+            }
+
+            // Repeat watch: an executable that runs again and again inside the
+            // window is copied out, even when each event was allowed. It is a
+            // friction measure, not a block.
+            if let Some(policy) = containment.as_ref() {
+                if policy.enabled && policy.repeat_executions > 0 {
+                    if let Some(path) = event.feature_str("path") {
+                        let now = securitai_core::time::now_millis();
+                        let window = (policy.repeat_window_secs.max(1) as i64) * 1000;
+                        let seen = execution_seen.entry(path.to_string()).or_default();
+                        seen.retain(|at| now - *at <= window);
+                        seen.push(now);
+                        let count = seen.len();
+                        if count >= policy.repeat_executions as usize
+                            && !repeat_contained.contains(path)
+                        {
+                            match hook_engine.force_contain(
+                                std::path::Path::new(path),
+                                policy,
+                                &format!(
+                                    "repeated execution: {count} times in {}s",
+                                    policy.repeat_window_secs
+                                ),
+                                "repeat",
+                            ) {
+                                Ok(Some(record)) => {
+                                    repeat_contained.insert(path.to_string());
+                                    if record.dry_run {
+                                        summary.contained_dry_run += 1;
+                                    } else {
+                                        summary.repeat_contained += 1;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(_) => summary.containment_errors += 1,
+                            }
+                        }
+                    }
+                }
             }
 
             let outcome = engine.ingest(event).await;

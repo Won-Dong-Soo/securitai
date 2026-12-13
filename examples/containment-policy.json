@@ -8,5 +8,7 @@
   "extensions": ["exe", "dmg", "pkg", "sh", "command", "js", "zip"],
   "max_size_bytes": 67108864,
   "trigger": "block",
-  "ttl_hours": 24
+  "ttl_hours": 24,
+  "repeat_executions": 5,
+  "repeat_window_secs": 600
 }

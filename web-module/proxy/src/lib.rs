@@ -71,6 +71,9 @@ pub struct ProxyConfig {
     pub max_inspect_body: usize,
     /// Temporary denial after repeated `allow_and_log` decisions.
     pub throttle: Option<ThrottleConfig>,
+    /// Hold a complete download whose body hash is on the fleet blocklist.
+    /// The body is saved to the encrypted vault and the client gets 403.
+    pub hold_downloads: bool,
 }
 
 impl ProxyConfig {
@@ -87,6 +90,7 @@ impl ProxyConfig {
             ca_dir: std::env::temp_dir().join("securitai-ca"),
             max_inspect_body: 1024 * 1024,
             throttle: None,
+            hold_downloads: false,
         }
     }
 
@@ -103,7 +107,13 @@ impl ProxyConfig {
             ca_dir: std::env::temp_dir().join("securitai-ca"),
             max_inspect_body: 1024 * 1024,
             throttle: None,
+            hold_downloads: false,
         }
+    }
+
+    pub fn hold_downloads(mut self, enabled: bool) -> Self {
+        self.hold_downloads = enabled;
+        self
     }
 
     pub fn observe(mut self) -> Self {
@@ -135,6 +145,8 @@ pub struct ProxyStats {
     pub upstream_errors: AtomicU64,
     pub responses_inspected: AtomicU64,
     pub responses_blocked: AtomicU64,
+    pub downloads_held: AtomicU64,
+    pub downloads_would_hold: AtomicU64,
     pub tunnels: AtomicU64,
     pub mitm: AtomicU64,
     pub tls_failures: AtomicU64,
@@ -153,6 +165,8 @@ pub struct ProxyStatsSnapshot {
     pub upstream_errors: u64,
     pub responses_inspected: u64,
     pub responses_blocked: u64,
+    pub downloads_held: u64,
+    pub downloads_would_hold: u64,
     pub tunnels: u64,
     pub mitm: u64,
     pub tls_failures: u64,
@@ -772,6 +786,74 @@ impl Proxy {
             return Ok(());
         }
 
+        // A complete download whose exact body hash is on the fleet blocklist
+        // is copied to the encrypted vault before it reaches the client. Only
+        // whole bodies qualify: a truncated prefix cannot prove what the file is.
+        let downloadable = self.config.hold_downloads
+            && !streaming
+            && !response.truncated
+            && response_complete
+            && !response.body.is_empty()
+            && is_download(&response, &request);
+        if downloadable {
+            let sha256 = securitai_core::hash::sha256_hex(&response.body);
+            if let Ok(true) = self.engine.is_blocked_hash(&sha256) {
+                if !self.config.enforce {
+                    self.stats
+                        .downloads_would_hold
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let name = format!("{host}{}", request.target);
+                    let reason =
+                        format!("fleet blocklist: hash {sha256} was contained on another host");
+                    match self
+                        .engine
+                        .hold_download(&name, &response.body, &reason, "proxy")
+                    {
+                        Ok(record) => {
+                            self.stats.downloads_held.fetch_add(1, Ordering::Relaxed);
+                            respond_blocked(
+                                &mut client,
+                                &format!(
+                                    "download held as {} (fleet blocklist)",
+                                    record.containment_id
+                                ),
+                            )
+                            .await;
+                            let _ = self.engine.finish_transaction(
+                                &meta,
+                                "download_held",
+                                started.elapsed().as_millis() as i64,
+                                Some("download body on the fleet blocklist"),
+                                request.body.len() as i64,
+                                0,
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            // Do not deliver a known-contained body when the
+                            // vault cannot take it: fail closed, not open.
+                            respond_error(
+                                &mut client,
+                                503,
+                                &format!("download hold failed: {error}"),
+                            )
+                            .await;
+                            let _ = self.engine.finish_transaction(
+                                &meta,
+                                "error",
+                                started.elapsed().as_millis() as i64,
+                                Some("download hold failed"),
+                                request.body.len() as i64,
+                                0,
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- deliver
         // `response.body` is only the inspected prefix when the upstream body
         // is larger than `max_inspect_body`. Preserve the upstream framing so
@@ -1330,6 +1412,8 @@ fn snapshot(stats: &ProxyStats) -> ProxyStatsSnapshot {
         upstream_errors: stats.upstream_errors.load(Ordering::Relaxed),
         responses_inspected: stats.responses_inspected.load(Ordering::Relaxed),
         responses_blocked: stats.responses_blocked.load(Ordering::Relaxed),
+        downloads_held: stats.downloads_held.load(Ordering::Relaxed),
+        downloads_would_hold: stats.downloads_would_hold.load(Ordering::Relaxed),
         tunnels: stats.tunnels.load(Ordering::Relaxed),
         mitm: stats.mitm.load(Ordering::Relaxed),
         tls_failures: stats.tls_failures.load(Ordering::Relaxed),
@@ -1497,6 +1581,42 @@ async fn respond_throttled<S: AsyncWrite + Unpin>(
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
+}
+
+/// True for bodies that are meant to be saved and run later.
+fn is_download(response: &ParsedResponse, request: &ParsedRequest) -> bool {
+    if let Some(disposition) = response.header("content-disposition") {
+        if disposition.to_ascii_lowercase().contains("attachment") {
+            return true;
+        }
+    }
+    let content_type = response
+        .header("content-type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if [
+        "application/octet-stream",
+        "application/x-msdownload",
+        "application/zip",
+        "application/x-apple-diskimage",
+        "application/vnd.microsoft.portable-executable",
+    ]
+    .iter()
+    .any(|prefix| content_type.starts_with(prefix))
+    {
+        return true;
+    }
+    let path = request
+        .target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        ".exe", ".dmg", ".pkg", ".msi", ".scr", ".zip", ".apk", ".bat", ".cmd", ".ps1", ".sh",
+    ]
+    .iter()
+    .any(|extension| path.ends_with(extension))
 }
 
 async fn respond_blocked<S: AsyncWrite + Unpin>(stream: &mut S, reason: &str) {

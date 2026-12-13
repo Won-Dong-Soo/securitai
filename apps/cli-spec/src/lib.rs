@@ -253,9 +253,12 @@ pub enum ContainCommand {
     /// Release a containment action and restore the original file.
     Release {
         id: String,
-        /// Operator who approved the release.
+        /// First operator who approved the release.
         #[arg(long)]
         by: String,
+        /// Second, different operator who approved the release.
+        #[arg(long)]
+        second: String,
         /// Why the release is safe.
         #[arg(long)]
         reason: String,
@@ -429,6 +432,12 @@ pub enum AgentCommand {
         /// Record an expiry after this many hours (0 = never).
         #[arg(long = "contain-ttl-hours", default_value_t = 0)]
         contain_ttl_hours: u64,
+        /// Contain an executable after it runs this many times (0 = off).
+        #[arg(long = "contain-repeats", default_value_t = 0)]
+        contain_repeats: u32,
+        /// Sliding window for the repeat watch, in seconds.
+        #[arg(long = "contain-repeat-window", default_value_t = 600)]
+        contain_repeat_window: u64,
     },
     /// Install, remove or inspect the macOS LaunchAgent (user scope).
     Service {
@@ -605,6 +614,9 @@ pub enum ProxyCommand {
         /// Record decisions without blocking (blocks become holds).
         #[arg(long, default_value_t = false)]
         observe: bool,
+        /// Hold complete downloads whose body hash is on the fleet blocklist.
+        #[arg(long = "hold-downloads", default_value_t = false)]
+        hold_downloads: bool,
         /// Beta: escalate repeated holds from the same client address to blocks.
         #[arg(long, default_value_t = false)]
         adaptive_hold: bool,

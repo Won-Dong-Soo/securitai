@@ -3901,6 +3901,7 @@ dependencies = [
 name = "securitai-enforcement"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "securitai-core",
  "serde",
  "serde_json",
