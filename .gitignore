@@ -1,4 +1,12 @@
 /target
+
+# Editor and tool files
+/.idea/
+.DS_Store
+
+# Installed dependencies and generated Tauri schemas
+node_modules/
+/apps/desktop/src-tauri/gen/
 # The desktop sidecar is compiled by apps/desktop/scripts/prepare-sidecar.sh
 # before every build; a committed copy goes stale against new storage schemas.
 /apps/desktop/src-tauri/binaries/
@@ -7,7 +15,6 @@
 *.db-shm
 *.corrupt-*
 /export.json
-.DS_Store
 
 # The 4.4 GB sklearn training source is distributed separately; the served
 # export and the NEXUS bundle are committed under models/.
