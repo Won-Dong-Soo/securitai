@@ -8,19 +8,24 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
 use securitai_core::hash;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// File magic for an encrypted vault copy.
+/// File magic for a stored-key AES-256-GCM vault copy.
 const MAGIC: &[u8; 4] = b"SQV1";
+/// File magic for a passphrase-derived AES-256-GCM vault copy.
+const MAGIC_V2: &[u8; 4] = b"SQV2";
 /// File magic for an intentionally plaintext vault copy.
 const PLAIN_MAGIC: &[u8; 4] = b"SQVP";
 const KEY_FILE: &str = "vault-key";
 const KEY_ENV: &str = "SECURITAI_VAULT_KEY";
+const PASSPHRASE_ENV: &str = "SECURITAI_VAULT_PASSPHRASE";
 const DISABLE_ENV: &str = "SECURITAI_VAULT_ENCRYPTION";
+const SALT_LEN: usize = 16;
 /// Larger files are copied unencrypted; AES-GCM needs the whole body in memory.
 const MAX_ENCRYPTED_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -57,10 +62,19 @@ pub struct QuarantineItem {
 
 /// Copy-based quarantine store rooted at a directory.
 ///
-/// Encrypted copies are sealed with AES-256-GCM. The key lives in `vault-key`
-/// inside the store (0600) unless `SECURITAI_VAULT_KEY` supplies 64 hex
-/// characters. That protects a copied file from casual readers. It does **not**
-/// protect it from the same user, who can read the key.
+/// Encrypted copies are sealed with AES-256-GCM. The key comes from one of two
+/// places:
+///
+/// * `SECURITAI_VAULT_PASSPHRASE` (recommended): each copy carries a random
+///   salt and a key is derived with Argon2id. No key file is created. The
+///   passphrase must be present to restore the copy.
+/// * `vault-key` inside the store (0600), or `SECURITAI_VAULT_KEY` with 64 hex
+///   characters. This is the default for compatibility. The key sits next to
+///   the copies, so it protects only against casual readers.
+///
+/// Older `SQV1` copies still open with the stored key after a passphrase is
+/// configured, as long as `vault-key` or `SECURITAI_VAULT_KEY` is still
+/// available.
 #[derive(Debug, Clone)]
 pub struct QuarantineStore {
     root: PathBuf,
@@ -69,7 +83,20 @@ pub struct QuarantineStore {
 
 impl QuarantineStore {
     /// Opens (creating if needed) a quarantine directory.
+    ///
+    /// A passphrase in `SECURITAI_VAULT_PASSPHRASE` selects passphrase mode.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, QuarantineError> {
+        let passphrase = std::env::var(PASSPHRASE_ENV)
+            .ok()
+            .filter(|value| !value.is_empty());
+        Self::open_with_passphrase(root, passphrase.as_deref())
+    }
+
+    /// Opens a store with an explicit passphrase. `None` uses the stored key.
+    pub fn open_with_passphrase(
+        root: impl Into<PathBuf>,
+        passphrase: Option<&str>,
+    ) -> Result<Self, QuarantineError> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
         restrict_dir(&root)?;
@@ -77,7 +104,7 @@ impl QuarantineStore {
         // produced for the quarantined file (macOS maps /var -> /private/var).
         let root = root.canonicalize().unwrap_or(root);
         let cipher = if encryption_enabled() {
-            Some(VaultCipher::load_or_create(&root)?)
+            Some(VaultCipher::load_or_create(&root, passphrase)?)
         } else {
             None
         };
@@ -254,7 +281,7 @@ impl QuarantineStore {
             file.read_to_end(&mut body)?;
             return Ok(body);
         }
-        if &magic != MAGIC {
+        if &magic != MAGIC && &magic != MAGIC_V2 {
             drop(file);
             return Ok(std::fs::read(path)?);
         }
@@ -265,7 +292,7 @@ impl QuarantineStore {
         })?;
         let mut rest = Vec::new();
         file.read_to_end(&mut rest)?;
-        cipher.open(&rest)
+        cipher.open(&magic, &rest)
     }
 
     fn stored_plaintext_hash(&self, path: &Path) -> Result<String, QuarantineError> {
@@ -278,7 +305,7 @@ impl QuarantineStore {
             drop(file);
             return Ok(hash::sha256_file(path)?);
         }
-        if &magic != MAGIC && &magic != PLAIN_MAGIC {
+        if &magic != MAGIC && &magic != MAGIC_V2 && &magic != PLAIN_MAGIC {
             drop(file);
             return Ok(hash::sha256_file(path)?);
         }
@@ -299,7 +326,10 @@ impl QuarantineStore {
 /// AES-256-GCM key and seal/open helpers for the vault.
 #[derive(Clone)]
 struct VaultCipher {
-    cipher: Aes256Gcm,
+    /// Stored key for `SQV1` copies. `None` when only a passphrase is set.
+    stored_key: Option<Vec<u8>>,
+    /// Passphrase for `SQV2` copies. `None` when only the stored key is set.
+    passphrase: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for VaultCipher {
@@ -309,16 +339,17 @@ impl std::fmt::Debug for VaultCipher {
 }
 
 const AAD: &[u8] = b"securitai-vault-v1";
+const AAD_V2: &[u8] = b"securitai-vault-v2";
 
 impl VaultCipher {
-    fn load_or_create(root: &Path) -> Result<Self, QuarantineError> {
-        let key = match std::env::var(KEY_ENV) {
-            Ok(value) if value.len() == 64 => decode_hex(&value)?,
+    fn load_or_create(root: &Path, passphrase: Option<&str>) -> Result<Self, QuarantineError> {
+        let stored_key = match std::env::var(KEY_ENV) {
+            Ok(value) if value.len() == 64 => Some(decode_hex(&value)?),
             _ => {
                 let path = root.join(KEY_FILE);
                 if path.exists() {
-                    decode_hex(std::fs::read_to_string(&path)?.trim())?
-                } else {
+                    Some(decode_hex(std::fs::read_to_string(&path)?.trim())?)
+                } else if passphrase.is_none() {
                     let key = random_key();
                     let mut options = std::fs::OpenOptions::new();
                     options.write(true).create_new(true);
@@ -329,56 +360,146 @@ impl VaultCipher {
                     }
                     let mut file = options.open(&path)?;
                     std::io::Write::write_all(&mut file, hex(&key).as_bytes())?;
-                    key
+                    Some(key)
+                } else {
+                    // The passphrase is the only secret; do not create a key
+                    // file that would sit next to the vault copies.
+                    None
                 }
             }
         };
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|error| QuarantineError::Crypto(error.to_string()))?;
-        Ok(Self { cipher })
+        let passphrase = passphrase
+            .filter(|value| !value.is_empty())
+            .map(|value| value.as_bytes().to_vec());
+        if stored_key.is_none() && passphrase.is_none() {
+            return Err(QuarantineError::Crypto(
+                "no vault key or passphrase is available".to_string(),
+            ));
+        }
+        Ok(Self {
+            stored_key,
+            passphrase,
+        })
     }
 
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, QuarantineError> {
-        let nonce = random_nonce();
-        let ciphertext = self
-            .cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: AAD,
-                },
-            )
-            .map_err(|_| QuarantineError::Crypto("encryption failed".to_string()))?;
-        let mut out = Vec::with_capacity(MAGIC.len() + nonce.len() + ciphertext.len());
+        if let Some(passphrase) = &self.passphrase {
+            let salt = random_salt();
+            let key = derive_key(passphrase, &salt)?;
+            let cipher = cipher_for(&key)?;
+            let sealed = seal_with(&cipher, plaintext, AAD_V2)?;
+            let mut out = Vec::with_capacity(MAGIC_V2.len() + salt.len() + sealed.len());
+            out.extend_from_slice(MAGIC_V2);
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(&sealed);
+            return Ok(out);
+        }
+        let key = self.stored_key.as_ref().ok_or_else(|| {
+            QuarantineError::Crypto("no stored vault key is available".to_string())
+        })?;
+        let cipher = cipher_for(key)?;
+        let sealed = seal_with(&cipher, plaintext, AAD)?;
+        let mut out = Vec::with_capacity(MAGIC.len() + sealed.len());
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ciphertext);
+        out.extend_from_slice(&sealed);
         Ok(out)
     }
 
-    /// Decrypts the body after the magic, which is nonce + ciphertext.
-    fn open(&self, body: &[u8]) -> Result<Vec<u8>, QuarantineError> {
-        if body.len() < 12 {
-            return Err(QuarantineError::Crypto(
-                "stored copy is truncated".to_string(),
-            ));
-        }
-        let (nonce, ciphertext) = body.split_at(12);
-        self.cipher
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: AAD,
-                },
-            )
-            .map_err(|_| {
+    /// Decrypts the body after `magic`.
+    fn open(&self, magic: &[u8], body: &[u8]) -> Result<Vec<u8>, QuarantineError> {
+        if magic == MAGIC {
+            let key = self.stored_key.as_ref().ok_or_else(|| {
                 QuarantineError::Crypto(
-                    "stored copy failed authentication (wrong key or modified file)".to_string(),
+                    "this copy uses the stored vault key; set SECURITAI_VAULT_KEY or restore vault-key"
+                        .to_string(),
                 )
-            })
+            })?;
+            let cipher = cipher_for(key)?;
+            return open_with(&cipher, body, AAD);
+        }
+        if magic == MAGIC_V2 {
+            let passphrase = self.passphrase.as_ref().ok_or_else(|| {
+                QuarantineError::Crypto(
+                    "this copy is sealed with a passphrase; set SECURITAI_VAULT_PASSPHRASE to open it"
+                        .to_string(),
+                )
+            })?;
+            if body.len() < SALT_LEN + 12 {
+                return Err(QuarantineError::Crypto(
+                    "stored copy is truncated".to_string(),
+                ));
+            }
+            let (salt, sealed) = body.split_at(SALT_LEN);
+            let key = derive_key(passphrase, salt)?;
+            let cipher = cipher_for(&key)?;
+            return open_with(&cipher, sealed, AAD_V2);
+        }
+        Err(QuarantineError::Crypto(
+            "stored copy has an unknown vault format".to_string(),
+        ))
     }
+}
+
+fn cipher_for(key: &[u8]) -> Result<Aes256Gcm, QuarantineError> {
+    Aes256Gcm::new_from_slice(key).map_err(|error| QuarantineError::Crypto(error.to_string()))
+}
+
+fn seal_with(cipher: &Aes256Gcm, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, QuarantineError> {
+    let nonce = random_nonce();
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| QuarantineError::Crypto("encryption failed".to_string()))?;
+    let mut out = Vec::with_capacity(nonce.len() + ciphertext.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn open_with(cipher: &Aes256Gcm, body: &[u8], aad: &[u8]) -> Result<Vec<u8>, QuarantineError> {
+    if body.len() < 12 {
+        return Err(QuarantineError::Crypto(
+            "stored copy is truncated".to_string(),
+        ));
+    }
+    let (nonce, ciphertext) = body.split_at(12);
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| {
+            QuarantineError::Crypto(
+                "stored copy failed authentication (wrong key or modified file)".to_string(),
+            )
+        })
+}
+
+fn derive_key(passphrase: &[u8], salt: &[u8]) -> Result<Vec<u8>, QuarantineError> {
+    // Argon2id with the interactive parameters (19 MiB, 2 passes).
+    let params = Params::new(19_456, 2, 1, Some(32))
+        .map_err(|error| QuarantineError::Crypto(format!("argon2 parameters: {error}")))?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = vec![0u8; 32];
+    argon
+        .hash_password_into(passphrase, salt, &mut key)
+        .map_err(|error| QuarantineError::Crypto(format!("argon2 derivation: {error}")))?;
+    Ok(key)
+}
+
+fn random_salt() -> [u8; SALT_LEN] {
+    let uuid = uuid::Uuid::new_v4();
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&uuid.as_bytes()[..SALT_LEN]);
+    salt
 }
 
 fn encryption_enabled() -> bool {
@@ -469,7 +590,7 @@ mod tests {
     #[test]
     fn quarantine_copies_and_records_the_hash() {
         let dir = workspace("copy");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let source = dir.join("suspect.bin");
         std::fs::write(&source, b"payload-bytes").unwrap();
 
@@ -491,7 +612,7 @@ mod tests {
     #[test]
     fn quarantine_can_remove_the_original_after_verifying_the_copy() {
         let dir = workspace("remove");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let source = dir.join("suspect.bin");
         std::fs::write(&source, b"payload").unwrap();
 
@@ -505,7 +626,7 @@ mod tests {
     #[test]
     fn restore_verifies_integrity_and_refuses_to_overwrite() {
         let dir = workspace("restore");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let source = dir.join("suspect.bin");
         std::fs::write(&source, b"payload").unwrap();
         let item = store.quarantine(&source, None, true).unwrap();
@@ -541,7 +662,7 @@ mod tests {
     #[test]
     fn quarantine_refuses_directories_and_its_own_store() {
         let dir = workspace("refuse");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         assert!(matches!(
             store.quarantine(&dir, None, false),
             Err(QuarantineError::NotAFile(_))
@@ -561,7 +682,7 @@ mod tests {
     #[test]
     fn delete_removes_only_the_stored_copy() {
         let dir = workspace("delete");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let source = dir.join("a.bin");
         std::fs::write(&source, b"x").unwrap();
         let item = store.quarantine(&source, None, false).unwrap();
@@ -590,7 +711,7 @@ mod encryption_tests {
     #[test]
     fn stored_copy_is_sealed_and_restores() {
         let dir = workspace("sealed");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let source = dir.join("payload.bin");
         std::fs::write(&source, b"secret-bytes").unwrap();
 
@@ -616,7 +737,7 @@ mod encryption_tests {
     #[test]
     fn bytes_are_sealed_and_restorable() {
         let dir = workspace("bytes");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let item = store
             .quarantine_bytes("https://example.test/setup.exe", b"mz-body", None)
             .unwrap();
@@ -651,9 +772,49 @@ mod encryption_tests {
     }
 
     #[test]
+    fn passphrase_copies_store_no_key_file_and_need_the_passphrase() {
+        let dir = workspace("passphrase");
+        let store = QuarantineStore::open_with_passphrase(
+            dir.join("quarantine"),
+            Some("correct horse battery staple"),
+        )
+        .unwrap();
+        let source = dir.join("payload.bin");
+        std::fs::write(&source, b"passphrase-secret").unwrap();
+        let item = store.quarantine(&source, None, true).unwrap();
+        let stored = std::fs::read(&item.stored_path).unwrap();
+        assert!(stored.starts_with(MAGIC_V2));
+        assert!(
+            !dir.join("quarantine").join(KEY_FILE).exists(),
+            "passphrase mode must not write a key file next to the vault"
+        );
+
+        let destination = dir.join("restored.bin");
+        store.restore(&item, Some(&destination)).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"passphrase-secret");
+        std::fs::remove_file(&destination).unwrap();
+
+        let wrong =
+            QuarantineStore::open_with_passphrase(dir.join("quarantine"), Some("wrong passphrase"))
+                .unwrap();
+        assert!(matches!(
+            wrong.restore(&item, None),
+            Err(QuarantineError::Crypto(_))
+        ));
+
+        let missing = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
+        assert!(matches!(
+            missing.restore(&item, None),
+            Err(QuarantineError::Crypto(_))
+        ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_plaintext_copy_still_restores() {
         let dir = workspace("plain");
-        let store = QuarantineStore::open(dir.join("quarantine")).unwrap();
+        let store = QuarantineStore::open_with_passphrase(dir.join("quarantine"), None).unwrap();
         let source = dir.join("legacy.bin");
         std::fs::write(&source, b"legacy").unwrap();
         let item = store.quarantine(&source, None, true).unwrap();

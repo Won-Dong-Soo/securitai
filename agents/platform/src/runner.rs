@@ -52,6 +52,8 @@ pub struct AgentSummary {
     pub contained_dry_run: u64,
     /// Executables contained by the repeat watch.
     pub repeat_contained: u64,
+    /// Containment actions released because their TTL passed.
+    pub expired: u64,
     pub containment_errors: u64,
     pub watcher_error: Option<String>,
     pub process_error: Option<String>,
@@ -96,9 +98,20 @@ where
 
     let mut diff = ProcessDiff::new();
     let mut next_poll = Instant::now();
+    let mut next_expiry = Instant::now();
     let mut processed_total = 0u64;
 
     loop {
+        // TTL release must not depend on a separate cron job. The agent owns
+        // the journal while it runs, so it expires due actions itself.
+        if Instant::now() >= next_expiry {
+            next_expiry = Instant::now() + Duration::from_secs(30);
+            match hook_engine.expire_due_containments(100) {
+                Ok(expiry) => summary.expired += expiry.released.len() as u64,
+                Err(_) => summary.containment_errors += 1,
+            }
+        }
+
         if let Some(duration) = options.duration {
             if started.elapsed() >= duration {
                 summary.stopped_by = "duration".to_string();

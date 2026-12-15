@@ -630,34 +630,14 @@ pub fn handle_contain(
         }
         ContainCommand::Expire { limit } => {
             let engine = open_engine(db)?;
-            let now = securitai_core::time::now_millis();
-            let expired = engine.storage().expired_containments(now, limit)?;
-            let mut released = Vec::new();
-            let mut failures = Vec::new();
-            for item in &expired {
-                match engine.release_containment(
-                    &item.containment_id,
-                    "ttl",
-                    "system",
-                    "containment ttl expired",
-                ) {
-                    Ok(_) => released.push(item.containment_id.clone()),
-                    Err(error) => failures.push(format!("{}: {error}", item.containment_id)),
-                }
-            }
+            let expiry = engine.expire_due_containments(limit)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "released": released,
-                        "failures": failures,
-                    }))?
-                );
-            } else if expired.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&expiry)?);
+            } else if expiry.released.is_empty() && expiry.failures.is_empty() {
                 println!("no containment action has passed its ttl");
             } else {
-                println!("released     {}", released.len());
-                for failure in &failures {
+                println!("released     {}", expiry.released.len());
+                for failure in &expiry.failures {
                     println!("failed       {failure}");
                 }
             }

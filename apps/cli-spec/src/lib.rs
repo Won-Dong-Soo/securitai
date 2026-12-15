@@ -253,10 +253,10 @@ pub enum ContainCommand {
     /// Release a containment action and restore the original file.
     Release {
         id: String,
-        /// First operator who approved the release.
+        /// First operator who approved the release (a local account name).
         #[arg(long)]
         by: String,
-        /// Second, different operator who approved the release.
+        /// Second, different operator who approved the release (a local account name).
         #[arg(long)]
         second: String,
         /// Why the release is safe.
@@ -617,6 +617,9 @@ pub enum ProxyCommand {
         /// Hold complete downloads whose body hash is on the fleet blocklist.
         #[arg(long = "hold-downloads", default_value_t = false)]
         hold_downloads: bool,
+        /// Largest download buffered for the hold check, in MiB.
+        #[arg(long = "hold-max-mb", default_value_t = 64)]
+        hold_max_mb: u64,
         /// Beta: escalate repeated holds from the same client address to blocks.
         #[arg(long, default_value_t = false)]
         adaptive_hold: bool,

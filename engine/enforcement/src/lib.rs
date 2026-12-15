@@ -22,6 +22,7 @@
 
 pub mod capabilities;
 pub mod containment;
+pub mod identity;
 pub mod quarantine;
 pub mod settings;
 pub mod tombstone;

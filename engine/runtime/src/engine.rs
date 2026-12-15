@@ -105,6 +105,13 @@ pub struct IngestSummary {
     pub rejections: Vec<String>,
 }
 
+/// Result of releasing containment actions whose TTL has passed.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContainmentExpiry {
+    pub released: Vec<String>,
+    pub failures: Vec<String>,
+}
+
 /// What the engine found when it looked for a local model bundle.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -1412,7 +1419,7 @@ impl SecurityEngine {
                 reason: item.reason.clone(),
                 contained_at: item.quarantined_at,
                 restore_command: format!(
-                    "securitai contain release {} --by <name> --second <name> --reason <why>",
+                    "securitai contain release {} --by <account> --second <account> --reason <why>",
                     item.quarantine_id
                 ),
                 execution_blocked: false,
@@ -1491,6 +1498,55 @@ impl SecurityEngine {
                 "release fields are too long (by/second <= 200, reason <= 2000 bytes)".to_string(),
             ));
         }
+        // Both names must belong to distinct accounts on this host. This is a
+        // stronger check than two different strings; it still does not prove
+        // who typed them when two people share one login.
+        let (by_uid, second_uid) =
+            securitai_enforcement::identity::verify_approvers(released_by, second_approver)
+                .map_err(EngineError::Containment)?;
+        self.release_containment_inner(
+            containment_id,
+            released_by,
+            second_approver,
+            reason,
+            "cli",
+            Some(&format!("by_uid={by_uid}; second_uid={second_uid}")),
+        )
+    }
+
+    /// Releases actions whose TTL has passed. The agent loop calls this on
+    /// every cycle, so a running agent expires entries without a command.
+    pub fn expire_due_containments(&self, limit: usize) -> Result<ContainmentExpiry, EngineError> {
+        let now = securitai_core::time::now_millis();
+        let expired = self.storage.expired_containments(now, limit)?;
+        let mut expiry = ContainmentExpiry::default();
+        for item in &expired {
+            match self.release_containment_inner(
+                &item.containment_id,
+                "ttl",
+                "system",
+                "containment ttl expired",
+                "agent",
+                None,
+            ) {
+                Ok(_) => expiry.released.push(item.containment_id.clone()),
+                Err(error) => expiry
+                    .failures
+                    .push(format!("{}: {error}", item.containment_id)),
+            }
+        }
+        Ok(expiry)
+    }
+
+    fn release_containment_inner(
+        &self,
+        containment_id: &str,
+        released_by: &str,
+        second_approver: &str,
+        reason: &str,
+        actor: &str,
+        approver_note: Option<&str>,
+    ) -> Result<ContainmentRecord, EngineError> {
         let record = self
             .storage
             .containment_action(containment_id)?
@@ -1555,12 +1611,15 @@ impl SecurityEngine {
             )));
         }
         self.storage.append_audit(
-            "cli",
+            actor,
             "containment.release",
             Some(containment_id),
             "success",
             Some(&format!(
-                "by={released_by}; second={second_approver}; reason={reason}"
+                "by={released_by}; second={second_approver}; reason={reason}{}",
+                approver_note
+                    .map(|note| format!("; {note}"))
+                    .unwrap_or_default()
             )),
         )?;
         self.storage
@@ -2544,6 +2603,59 @@ mod containment_tests {
         dir
     }
 
+    /// Two real accounts on this host, because release now resolves names.
+    #[cfg(unix)]
+    fn approvers() -> (String, String) {
+        use securitai_enforcement::identity::uid_of;
+        let candidate = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "root".to_string());
+        let first = if uid_of(&candidate).is_some() {
+            candidate
+        } else {
+            "root".to_string()
+        };
+        let first_uid = uid_of(&first);
+        for name in ["nobody", "daemon", "bin", "root"] {
+            if let Some(uid) = uid_of(name) {
+                if Some(uid) != first_uid {
+                    return (first, name.to_string());
+                }
+            }
+        }
+        panic!("no second local account is available for the test");
+    }
+
+    #[cfg(not(unix))]
+    fn approvers() -> (String, String) {
+        ("tester".to_string(), "reviewer".to_string())
+    }
+
+    fn sample_record(id: &str, expires_at: Option<i64>) -> ContainmentRecord {
+        let now = securitai_core::time::now_millis();
+        ContainmentRecord {
+            containment_id: id.to_string(),
+            detection_id: None,
+            event_id: None,
+            original_path: format!("/tmp/{id}.bin"),
+            stored_path: None,
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            original_mode: None,
+            source: "test".to_string(),
+            decision: PolicyDecision::Block,
+            reason: Some("test".to_string()),
+            dry_run: true,
+            original_removed: false,
+            created_at: now,
+            expires_at,
+            released_at: None,
+            released_by: None,
+            second_approver: None,
+            release_reason: None,
+        }
+    }
+
     #[test]
     fn auto_containment_copies_records_and_releases() {
         let dir = workspace();
@@ -2583,13 +2695,9 @@ mod containment_tests {
             .is_some());
         assert_eq!(engine.storage().containment_summary().unwrap().total, 1);
 
+        let (by, second) = approvers();
         let released = engine
-            .release_containment(
-                &record.containment_id,
-                "tester",
-                "reviewer",
-                "false positive",
-            )
+            .release_containment(&record.containment_id, &by, &second, "false positive")
             .unwrap();
         assert!(released.released_at.is_some());
         assert!(path.exists(), "release restores the original");
@@ -2678,6 +2786,52 @@ mod containment_tests {
         assert_eq!(record.decision, PolicyDecision::Block);
         assert!(!path.exists(), "the original is removed after the copy");
         assert!(std::path::Path::new(record.stored_path.as_ref().unwrap()).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_rejects_names_that_are_not_local_accounts() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let record = sample_record("release-identity", None);
+        engine.storage().insert_containment(&record).unwrap();
+        let (by, second) = approvers();
+
+        let error = engine
+            .release_containment(
+                &record.containment_id,
+                "securitai-no-such-account",
+                &second,
+                "review",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not a local account"));
+
+        engine
+            .release_containment(&record.containment_id, &by, &second, "review")
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expired_actions_are_released_without_a_manual_command() {
+        let dir = workspace();
+        let engine = SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).unwrap();
+        let now = securitai_core::time::now_millis();
+        let record = sample_record("ttl-expired", Some(now - 60_000));
+        engine.storage().insert_containment(&record).unwrap();
+
+        let expiry = engine.expire_due_containments(10).unwrap();
+        assert_eq!(expiry.released, vec![record.containment_id.clone()]);
+        assert!(expiry.failures.is_empty());
+        let stored = engine
+            .storage()
+            .containment_action(&record.containment_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.released_by.as_deref(), Some("ttl"));
+        assert!(stored.released_at.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

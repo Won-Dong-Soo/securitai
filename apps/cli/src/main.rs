@@ -1068,6 +1068,9 @@ async fn handle_agent(
                 if summary.repeat_contained > 0 {
                     println!("repeat watch  {} copied", summary.repeat_contained);
                 }
+                if summary.expired > 0 {
+                    println!("ttl release   {} restored", summary.expired);
+                }
                 if let Some(error) = &summary.watcher_error {
                     println!("watcher     {error}");
                 }
@@ -1732,6 +1735,7 @@ async fn handle_proxy(
             upstream,
             observe,
             hold_downloads,
+            hold_max_mb,
             adaptive_hold,
             throttle,
             mitm_hosts,
@@ -1750,7 +1754,9 @@ async fn handle_proxy(
             if observe {
                 config = config.observe();
             }
-            config = config.hold_downloads(hold_downloads);
+            config = config
+                .hold_downloads(hold_downloads)
+                .hold_max_bytes((hold_max_mb as usize).saturating_mul(1024 * 1024));
             if !mitm_hosts.is_empty() {
                 config = config.mitm(mitm_hosts);
             }
@@ -1812,14 +1818,13 @@ async fn handle_proxy(
                     "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
                 );
                 println!("AI analysis  {ai_summary}");
-                println!(
-                    "downloads    {}",
-                    if hold_downloads {
-                        "complete fleet-blocked downloads are held in the vault"
-                    } else {
-                        "not held (use --hold-downloads)"
-                    }
-                );
+                if hold_downloads {
+                    println!(
+                        "downloads    complete fleet-blocked downloads up to {hold_max_mb} MiB are held in the vault"
+                    );
+                } else {
+                    println!("downloads    not held (use --hold-downloads)");
+                }
                 if adaptive_hold {
                     println!("adaptive     on (beta: repeated holds per client escalate to block)");
                 }

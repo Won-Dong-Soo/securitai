@@ -74,6 +74,9 @@ pub struct ProxyConfig {
     /// Hold a complete download whose body hash is on the fleet blocklist.
     /// The body is saved to the encrypted vault and the client gets 403.
     pub hold_downloads: bool,
+    /// Largest complete body buffered for the hold check. A body above this
+    /// cap is forwarded without a hold decision.
+    pub hold_max_bytes: usize,
 }
 
 impl ProxyConfig {
@@ -91,6 +94,7 @@ impl ProxyConfig {
             max_inspect_body: 1024 * 1024,
             throttle: None,
             hold_downloads: false,
+            hold_max_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -108,11 +112,17 @@ impl ProxyConfig {
             max_inspect_body: 1024 * 1024,
             throttle: None,
             hold_downloads: false,
+            hold_max_bytes: 64 * 1024 * 1024,
         }
     }
 
     pub fn hold_downloads(mut self, enabled: bool) -> Self {
         self.hold_downloads = enabled;
+        self
+    }
+
+    pub fn hold_max_bytes(mut self, bytes: usize) -> Self {
+        self.hold_max_bytes = bytes.max(1);
         self
     }
 
@@ -717,26 +727,59 @@ impl Proxy {
         };
 
         let streaming = response.is_streaming();
+        let chunked = response
+            .header("transfer-encoding")
+            .map(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+            })
+            .unwrap_or(false);
         let response_length = declared_content_length(&response.headers).ok().flatten();
+        // A hold decision needs the whole body. When the feature is on, read
+        // up to its own (usually larger) cap so chunked and oversized
+        // downloads can be hashed; analysis still sees `max_inspect_body`.
+        let hold_check = self.config.hold_downloads && is_download(&response, &request);
+        let read_limit = if hold_check {
+            self.config.hold_max_bytes.max(self.config.max_inspect_body)
+        } else {
+            self.config.max_inspect_body
+        };
         let mut rest_stream = Vec::new();
         let mut response_complete = false;
+        let mut held_body: Option<Vec<u8>> = None;
         if streaming {
-            // Decide on the head, then relay the stream untouched.
+            // Event streams and upgrades never have a known end, so they are
+            // decided on the head and relayed untouched.
             rest_stream.extend_from_slice(&leftover);
         } else {
-            let (buffered, rest) = self
-                .read_body(&mut upstream, leftover, self.config.max_inspect_body)
-                .await;
+            let (buffered, rest) = self.read_body(&mut upstream, leftover, read_limit).await;
             response.body = buffered;
             rest_stream = rest;
-            // The inspected prefix alone does not prove EOF. With a declared
-            // length, compare against it; without one, an exactly-full prefix
+            // The buffered prefix alone does not prove EOF. With a declared
+            // length, compare against it; without one, an exactly-full read
             // may still have unread bytes, so keep copying until close.
             response_complete = match response_length {
                 Some(length) => response.body.len() + rest_stream.len() >= length,
-                None => response.body.len() < self.config.max_inspect_body,
+                None => response.body.len() < read_limit,
             };
-            if !response_complete {
+            if hold_check && response_complete {
+                let mut whole = response.body.clone();
+                whole.extend_from_slice(&rest_stream);
+                // Chunk framing is not file content; decode it before hashing.
+                held_body = if chunked {
+                    decode_chunked(&whole)
+                } else {
+                    Some(whole)
+                };
+                // Analyse at most the inspection budget, but keep every
+                // buffered byte for delivery.
+                if response.body.len() > self.config.max_inspect_body {
+                    let tail = response.body.split_off(self.config.max_inspect_body);
+                    rest_stream.splice(0..0, tail);
+                    response.truncated = true;
+                }
+            } else if !response_complete {
                 response.truncated = true;
             }
         }
@@ -789,14 +832,8 @@ impl Proxy {
         // A complete download whose exact body hash is on the fleet blocklist
         // is copied to the encrypted vault before it reaches the client. Only
         // whole bodies qualify: a truncated prefix cannot prove what the file is.
-        let downloadable = self.config.hold_downloads
-            && !streaming
-            && !response.truncated
-            && response_complete
-            && !response.body.is_empty()
-            && is_download(&response, &request);
-        if downloadable {
-            let sha256 = securitai_core::hash::sha256_hex(&response.body);
+        if let Some(body) = held_body.as_deref().filter(|body| !body.is_empty()) {
+            let sha256 = securitai_core::hash::sha256_hex(body);
             if let Ok(true) = self.engine.is_blocked_hash(&sha256) {
                 if !self.config.enforce {
                     self.stats
@@ -806,10 +843,7 @@ impl Proxy {
                     let name = format!("{host}{}", request.target);
                     let reason =
                         format!("fleet blocklist: hash {sha256} was contained on another host");
-                    match self
-                        .engine
-                        .hold_download(&name, &response.body, &reason, "proxy")
-                    {
+                    match self.engine.hold_download(&name, body, &reason, "proxy") {
                         Ok(record) => {
                             self.stats.downloads_held.fetch_add(1, Ordering::Relaxed);
                             respond_blocked(
@@ -1583,6 +1617,34 @@ async fn respond_throttled<S: AsyncWrite + Unpin>(
     let _ = stream.shutdown().await;
 }
 
+/// Decodes one complete HTTP/1.1 chunked body. Returns `None` when the stream
+/// is incomplete or malformed, so a partial body never looks like a whole file.
+fn decode_chunked(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut position = 0;
+    loop {
+        let line_end = raw[position..]
+            .windows(2)
+            .position(|window| window == b"\r\n")?
+            + position;
+        let size_line = std::str::from_utf8(&raw[position..line_end]).ok()?;
+        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        position = line_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = position.checked_add(size)?;
+        if end > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[position..end]);
+        if raw.get(end..end + 2)? != b"\r\n" {
+            return None;
+        }
+        position = end + 2;
+    }
+}
+
 /// True for bodies that are meant to be saved and run later.
 fn is_download(response: &ParsedResponse, request: &ParsedRequest) -> bool {
     if let Some(disposition) = response.header("content-disposition") {
@@ -1651,7 +1713,7 @@ fn status_text(status: u16) -> &'static str {
 
 #[cfg(test)]
 mod session_tests {
-    use super::{http_row, HttpSession, ParsedRequest};
+    use super::{decode_chunked, http_row, HttpSession, ParsedRequest};
 
     fn close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
@@ -1688,6 +1750,14 @@ mod session_tests {
         close(dt, 0.0);
         close(elapsed, 15.0);
         close(position as f64, 0.0);
+    }
+
+    #[test]
+    fn chunked_bodies_are_decoded_only_when_complete() {
+        let complete = b"4\r\nMZ f\r\n6;name=x\r\nake-bi\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(complete).unwrap(), b"MZ fake-bi");
+        assert!(decode_chunked(b"4\r\nMZ f\r\n").is_none());
+        assert!(decode_chunked(b"zz\r\n").is_none());
     }
 
     #[test]

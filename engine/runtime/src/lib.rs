@@ -16,8 +16,8 @@ pub mod status;
 pub mod transaction;
 
 pub use engine::{
-    CounterfactualFlip, CounterfactualReport, EvaluatedEvent, IngestSummary, SecurityEngine,
-    DEFAULT_POLICY_ID, VERSION,
+    ContainmentExpiry, CounterfactualFlip, CounterfactualReport, EvaluatedEvent, IngestSummary,
+    SecurityEngine, DEFAULT_POLICY_ID, VERSION,
 };
 pub use replay::{rules_digest, DecisionFingerprint, ReplayReport};
 pub use securitai_core::EngineConfig;
