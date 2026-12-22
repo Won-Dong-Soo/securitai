@@ -115,6 +115,32 @@ pub enum Command {
     },
     /// Integrity, audit chain, queue and platform report.
     Diagnostics,
+    /// Zero-day invariant posture and read-only self-check.
+    Zeroday {
+        #[command(subcommand)]
+        command: Option<ZeroDayCommand>,
+    },
+    /// Read-only attack surface inventory of local folders.
+    Surface {
+        #[command(subcommand)]
+        command: Option<SurfaceCommand>,
+    },
+    /// Time-limited virtual patch rules.
+    Patch {
+        #[command(subcommand)]
+        command: PatchCommand,
+    },
+    /// Software bill of materials (CycloneDX JSON from the embedded Cargo.lock).
+    Sbom {
+        /// Write the document here instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+    /// Guarded system-level controls that need administrator rights.
+    Privileged {
+        #[command(subcommand)]
+        command: PrivilegedCommand,
+    },
     /// Long-running observe-only agent (file + process monitoring).
     Agent {
         #[command(subcommand)]
@@ -197,6 +223,69 @@ pub enum IncidentsCommand {
         id: String,
         #[arg(long, default_value_t = 200)]
         limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ZeroDayCommand {
+    /// Six exploit-chain invariants checked against the current engine state.
+    Posture,
+    /// Replay fixed invariant probes through the current rules and policy (no writes).
+    SelfCheck,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SurfaceCommand {
+    /// Classify high-risk files in the given folders (default: user folders).
+    Scan {
+        /// Folder to scan (repeatable).
+        #[arg(long = "path", value_name = "DIR")]
+        paths: Vec<PathBuf>,
+        /// Maximum findings before the scan stops.
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PatchCommand {
+    /// Install a rule from a JSON file as a virtual patch with a TTL.
+    Add {
+        /// Rule JSON: one rule object, an array, or {"rules": [...]}.
+        rule: PathBuf,
+        /// Hours until the rule is removed (1..=8760).
+        #[arg(long, default_value_t = 24)]
+        ttl_hours: u64,
+    },
+    /// List virtual patches, soonest expiry first.
+    List,
+    /// Remove a virtual patch now.
+    Remove { id: String },
+    /// Remove virtual patches whose TTL has passed.
+    Expire,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrivilegedCommand {
+    /// Report elevation and privileged control availability.
+    Status,
+    /// Block domains through the system hosts file (needs administrator).
+    HostsBlock {
+        domains: Vec<String>,
+        /// Hosts file to edit (default: /etc/hosts).
+        #[arg(long, value_name = "PATH")]
+        hosts_file: Option<PathBuf>,
+        /// Show the resulting file without writing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the securitai block from the system hosts file.
+    HostsUnblock {
+        #[arg(long, value_name = "PATH")]
+        hosts_file: Option<PathBuf>,
+        /// Show the resulting file without writing it.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -635,6 +724,15 @@ pub enum ProxyCommand {
         /// models need the premium AI gate, so evaluations pass "premium".
         #[arg(long, value_name = "free|premium")]
         dev_tier: Option<String>,
+        /// Local application source file or directory for source-grounded zero-day analysis.
+        #[arg(long = "app-source")]
+        app_source: Option<PathBuf>,
+        /// Local port whose listener process supplies the source root (defaults to --upstream in reverse mode).
+        #[arg(long = "app-source-port")]
+        app_source_port: Option<u16>,
+        /// Do not auto-discover the upstream listener's source root.
+        #[arg(long = "no-app-source", default_value_t = false)]
+        no_app_source: bool,
         /// Stop after N seconds (0 = run until interrupted).
         #[arg(long, default_value_t = 0)]
         duration: u64,

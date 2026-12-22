@@ -5,8 +5,8 @@ use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
     ContainmentRecord, ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation,
     DecisionFilter, DetectionRecord, DeviceInfo, FleetBlockedHash, IncidentRecord,
-    LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, StorageStats,
-    StoredDetection, StoredEvent,
+    LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, RecoveryMetrics,
+    StorageStats, StoredDetection, StoredEvent, VirtualPatchRecord,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -20,11 +20,12 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
 /// Schema version this build understands.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_1: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_2: &str = include_str!("../migrations/002_transactions.sql");
 const MIGRATION_3: &str = include_str!("../migrations/003_query_indexes.sql");
+const MIGRATION_4: &str = include_str!("../migrations/004_virtual_patch_expiry.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -237,6 +238,17 @@ impl Storage {
                 params![time::now_millis()],
             )?;
             tx.execute_batch("PRAGMA user_version = 3;")?;
+            tx.commit()?;
+        }
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current < 4 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(MIGRATION_4)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
+                params![time::now_millis()],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 4;")?;
             tx.commit()?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -828,6 +840,73 @@ impl Storage {
         Ok(conn.execute("DELETE FROM rules WHERE rule_id = ?1", params![rule_id])? > 0)
     }
 
+    /// Sets or clears the expiry of one rule. `None` makes it permanent.
+    pub fn set_rule_expiry(
+        &self,
+        rule_id: &str,
+        expires_at: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE rules SET expires_at = ?2 WHERE rule_id = ?1",
+            params![rule_id, expires_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Rule ids whose virtual patch TTL has passed, oldest expiry first.
+    pub fn expired_rule_ids(&self, now: i64) -> Result<Vec<String>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT rule_id FROM rules
+              WHERE expires_at IS NOT NULL AND expires_at <= ?1
+              ORDER BY expires_at, rule_id",
+        )?;
+        let rows = stmt.query_map(params![now], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Rules installed with an expiry (virtual patches).
+    pub fn list_virtual_patches(&self) -> Result<Vec<VirtualPatchRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT rule_id, document_json, expires_at, installed_at, enabled
+               FROM rules WHERE expires_at IS NOT NULL
+              ORDER BY expires_at, rule_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut raw = Vec::new();
+        for row in rows {
+            raw.push(row?);
+        }
+        drop(stmt);
+        drop(conn);
+        let mut patches = Vec::new();
+        for (rule_id, document, expires_at, installed_at, enabled) in raw {
+            let rule: Rule = serde_json::from_str(&document)?;
+            patches.push(VirtualPatchRecord {
+                rule_id,
+                name: rule.name,
+                expires_at,
+                installed_at,
+                enabled: enabled != 0,
+            });
+        }
+        Ok(patches)
+    }
+
     // --------------------------------------------------------------- policies
 
     pub fn save_policy(&self, policy: &Policy) -> Result<(), StorageError> {
@@ -1195,6 +1274,43 @@ impl Storage {
             dry_run,
             released,
             original_removed,
+        })
+    }
+
+    /// Latency and exposure metrics used by the zero-day posture report.
+    ///
+    /// Averages are `None` until at least one matching row exists, so a fresh
+    /// database never reports a fake zero latency.
+    pub fn recovery_metrics(&self, now: i64) -> Result<RecoveryMetrics, StorageError> {
+        let conn = self.lock();
+        let mean_detection_latency_ms: Option<f64> = conn.query_row(
+            "SELECT AVG(d.decided_at - e.timestamp)
+               FROM detections d JOIN events e ON e.event_id = d.event_id
+              WHERE d.decided_at >= e.timestamp",
+            [],
+            |row| row.get(0),
+        )?;
+        let mean_time_to_contain_ms: Option<f64> = conn.query_row(
+            "SELECT AVG(c.created_at - d.decided_at)
+               FROM containment_actions c
+               JOIN detections d ON d.detection_id = c.detection_id
+              WHERE c.dry_run = 0 AND c.detection_id IS NOT NULL
+                AND c.created_at >= d.decided_at",
+            [],
+            |row| row.get(0),
+        )?;
+        let (open_containments, oldest_age_ms): (i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), MAX(?1 - created_at)
+               FROM containment_actions
+              WHERE released_at IS NULL AND dry_run = 0",
+            params![now],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(RecoveryMetrics {
+            mean_detection_latency_ms,
+            mean_time_to_contain_ms,
+            oldest_open_containment_ms: oldest_age_ms,
+            open_containments: open_containments.max(0) as usize,
         })
     }
 

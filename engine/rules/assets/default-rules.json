@@ -361,6 +361,219 @@
     }
   },
   {
+    "id": "sec.inv.exec-user-writable",
+    "name": "Execution from a user-writable directory",
+    "version": 1,
+    "description": "Exploit-chain invariant: a process runs from a download, shared or temporary directory that a local user can write. Detects the execution stage, not a named vulnerability.",
+    "enabled": true,
+    "priority": 58,
+    "event_types": [
+      "process_execution",
+      "process_created"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Downloads/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Users/Shared/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/var/tmp/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/dev/shm/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "\\AppData\\Local\\Temp\\"
+      }
+    ],
+    "risk_score": 70,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.inv.shell-download-pipe",
+    "name": "Download piped into a shell",
+    "version": 1,
+    "description": "Exploit-chain invariant: a process argument pipes downloaded content into a shell, the common delivery stage of an exploit or loader.",
+    "enabled": true,
+    "priority": 62,
+    "event_types": [
+      "process_execution",
+      "process_created"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "| sh"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "| bash"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "|sh"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "|bash"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "bash <(curl"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "bash <(wget"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "sh <(curl"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "sh <(wget"
+      }
+    ],
+    "risk_score": 74,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.inv.encoded-script",
+    "name": "Encoded or hidden script interpreter",
+    "version": 1,
+    "description": "Exploit-chain invariant: an interpreter is launched with encoded or hidden arguments, a payload-execution stage that does not depend on a named exploit.",
+    "enabled": true,
+    "priority": 60,
+    "event_types": [
+      "process_execution",
+      "process_created"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "powershell -enc"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "powershell.exe -enc"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "-encodedcommand"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "frombase64string"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "-w hidden"
+      },
+      {
+        "field": "features.arguments",
+        "op": "contains",
+        "value": "windowstyle hidden"
+      }
+    ],
+    "risk_score": 76,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
+    "id": "sec.inv.system-persistence",
+    "name": "System-wide persistence location written",
+    "version": 1,
+    "description": "Exploit-chain invariant: a file is written to a system start-up or scheduler directory (LaunchDaemons, cron, systemd, XDG autostart), the persistence stage of an intrusion.",
+    "enabled": true,
+    "priority": 57,
+    "event_types": [
+      "file_created",
+      "file_modified"
+    ],
+    "match_mode": "any",
+    "conditions": [
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/LaunchDaemons/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/etc/cron.d/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/etc/periodic/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/etc/systemd/system/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/.config/autostart/"
+      },
+      {
+        "field": "features.path",
+        "op": "contains",
+        "value": "/Library/Application Support/com.apple.backgroundtaskmanagementagent/"
+      }
+    ],
+    "risk_score": 70,
+    "severity": "high",
+    "action": "review",
+    "metadata": {
+      "source": "builtin:securitai",
+      "license": "Proprietary"
+    }
+  },
+  {
     "id": "sec.http.sqli",
     "name": "SQL injection pattern",
     "version": 3,

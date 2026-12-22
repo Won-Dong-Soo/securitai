@@ -32,7 +32,7 @@ The project emphasises:
 
 ### Hybrid Detection Engine
 
-Combines 47 built-in rules with AI analysis. Rules are JSON data, not code. They cannot execute commands, and field paths are limited to an allowlist.
+Combines 51 built-in rules with AI analysis. Rules are JSON data, not code. They cannot execute commands, and field paths are limited to an allowlist.
 
 ### AI-Assisted Network Analysis
 
@@ -138,6 +138,46 @@ securitai contain list
 | `hold` | Needs review or more inspection | Forward and mark as held |
 | `block` | Policy says stop | HTTP 403, TCP connection close, DNS NXDOMAIN; endpoints record it and can contain the file if enabled |
 
+### Zero-Day Invariant Defense
+
+A zero-day vulnerability is unknown, but every exploit chain still has to reach the bug, trigger it, bypass mitigations, run code, escalate and cause impact. `zeroday posture` maps the current engine to those six stages and lists the controls and gaps for each one. `zeroday self-check` replays ten fixed probes through the current rules and policy without writing events or detections, and exits with code 1 when a stage is no longer restricted. Four `sec.inv.*` rules cover exploit stages (user-writable execution paths, downloads piped into a shell, encoded interpreters, system persistence paths) without naming a vulnerability.
+
+`zeroday posture` also reports recovery metrics: mean time from an event to its decision, mean time from a block decision to the containment it triggered, and the age of the oldest containment that has not been released. A metric stays `n/a` until matching data exists; no fake zero is shown.
+
+**Embedded stage model.** An on-device six-stage classifier (`ai-zeroday`, `zeroday-hybrid-20261222`) scores file, process, HTTP request, network, DNS and behaviour events. It predicts `normal`, `reachability`, `trigger`, `execution`, `persistence` or `impact` with a hybrid ensemble: a sparse multinomial logistic model over 16,000 character 2–5-grams for payload syntax, plus a dense 167-feature ReLU MLP (128/64 hidden) for explicit cues such as double extensions, long DNS labels and encoded commands. The branches combine as a 0.75/0.25 weighted geometric mean. HTTP paths and queries are percent-decoded and split consistently in training and serving, and 1,800 benign HTTP query requests are added to training only. The embedded bundle is 1.6 MiB, its reliability is capped at 0.55, and it abstains below its calibrated threshold. A model-only positive can hold an event (risk 55) but cannot block it (the block band starts above 80); rules and corroboration still decide blocks. API requests with JSON bodies are left to the HTTP semantic model and rules. On the fixed benchmark (7,322 items): benign false positives 3/2,250 (0.13%), seen synthetic attacks 100% (2,300), unseen synthetic families 100% (800), and two unseen CAPEC HTTP families 83.55% (772). Details and limits are in `models/README.md`; rules remain the guardrail. This is a compact hybrid model (~120k parameters), not a 4B LLM: inline synchronous inspection needs sub-millisecond inference, and a 4B GGUF model would add gigabytes and seconds of latency per event.
+
+**Local source context.** `proxy run` can attach the local application source tree so the source-grounded analyzer (`source-context`) knows which routes reach risky sinks (`sql`, `command`, `file`, `template`, `deserialize`). Pass `--app-source <file-or-dir>` explicitly, or let a reverse proxy on a loopback upstream ask `lsof` for the process listening on that port (default) and use its working directory or executable path. `--app-source-port <port>` selects another local listener, and `--no-app-source` turns discovery off. When a request matches a route in a file with a risky sink and the payload carries a marker for that sink category, the analyzer contributes risk 100 with reliability capped at 0.50: a source-only hit can hold (risk 50) but cannot block. Scanning is read-only, files stay local and never appear in events or logs, only route, file and sink category are recorded as evidence. It is a heuristic: sinks are associated at file level, routes are extracted by pattern from common frameworks, and unsupported languages or dynamic routing will not match. Auto-discovery failure is a warning and the proxy continues; an explicit path error stops start-up. Use it as an extra hold signal, not as proof that a request is safe or malicious.
+
+**Attack surface scan.** `surface scan` walks the given folders (default: `~/Downloads`, `~/Desktop`, `~/Documents`) and lists high-risk file types: installers and loadable executables, scripts, macro documents, archives, and non-executable file types that carry an execute bit. The scan is read-only: it never deletes, blocks or executes a file. It prints reduction advice and writes an audit entry. Use `--path` to limit the scope and `--limit` to cap findings.
+
+**Virtual patches.** `patch add <rule.json> --ttl-hours N` installs one rule with an expiry (1 to 8760 hours). The rule takes effect in decisions at once, and its installation is audited. Expired patches are removed at engine start-up, every 30 seconds while `agent run` is active, and with `patch expire`. A long-running proxy or TCP gateway keeps the rule until it restarts or `patch expire` runs. `patch list` prints installed patches and `patch remove <id>` removes one now.
+
+**Offline SBOM.** `sbom` prints a CycloneDX 1.5 JSON document built from the `Cargo.lock` embedded at build time. Each crate has its name, version, `pkg:cargo` purl and checksum when Cargo recorded one. It is an inventory, not a vulnerability verdict: advisory matching needs a separate offline input.
+
+**Privileged controls.** `privileged status` reports whether the process is elevated and which system-level controls this build can use. One privileged action is implemented: `privileged hosts-block <domain...>` writes a marked `0.0.0.0` block into the system hosts file (default `/etc/hosts`), requires administrator rights, keeps unrelated lines, and is reversible with `privileged hosts-unblock`. Use `--dry-run` to preview and `--hosts-file` to target another file. This is DNS-level blocking only: it does not stop connections to a literal IP address and it is not a firewall. Controls that need a signed OS component stay unavailable and appear as gaps in `zeroday posture`: pre-execution blocking (Endpoint Security entitlement plus a notarised system extension), system-wide network filtering (Network Extension) and memory-mitigation enforcement (OS and toolchain).
+
+```bash
+securitai zeroday posture
+securitai zeroday self-check
+
+# Read-only attack surface review of downloads and documents
+securitai surface scan --path ~/Downloads --path ~/Documents
+
+# Time-limited virtual patch: install, inspect, expire
+securitai patch add rule.json --ttl-hours 24
+securitai patch list
+securitai patch expire
+
+# Offline software bill of materials
+securitai sbom --out sbom.json
+
+# Privileged controls: report, preview, then apply as administrator
+securitai privileged status
+securitai privileged hosts-block malware.example --dry-run
+sudo securitai privileged hosts-block malware.example
+sudo securitai privileged hosts-unblock
+```
+
 ### Structured Event Logging
 
 Every decision is stored in SQLite with a hash-chained audit log. You can inspect decisions in the dashboard, tail them in a terminal, replay them, or compare stored decisions with a candidate policy.
@@ -151,7 +191,7 @@ Rules, AI analysis, event handling, storage and policy are separate crates. `eng
 ```mermaid
 flowchart TD
     A[File, process, HTTP, TCP and DNS events] --> B[Normalise and validate]
-    B --> C[Rule engine: 47 built-in plus user rules]
+    B --> C[Rule engine: 51 built-in plus user rules]
     B --> D[Local AI: HTTP, TCP and SMB models]
     C --> E[Risk aggregation]
     D --> E
@@ -190,7 +230,11 @@ Rules and AI do different jobs. Rules are predictable and explainable. The model
 <summary>Current implementation snapshot</summary>
 
 - Phase 0–9 pipeline implemented
-- 47 built-in rules: 10 non-HTTP, 31 HTTP, 6 SMB
+- 51 built-in rules: 14 non-HTTP (10 general + 4 exploit-stage invariant), 31 HTTP, 6 SMB
+- Zero-day invariant posture (`zeroday posture`) and read-only self-check (`zeroday self-check`, 10 probes)
+- Embedded zero-day stage model (`ai-zeroday`, 6 classes, hybrid sparse n-gram + structured MLP, 1.6 MiB, hold-only, trained outside the repo in `~/securitai-aitraining`)
+- Attack surface inventory (`surface scan`), TTL virtual patches (`patch`, schema v4), offline CycloneDX SBOM (`sbom`) and recovery metrics in the posture report
+- Administrator-gated resolver block (`privileged hosts-block` / `hosts-unblock`) with dry run and reversible marker block
 - Bundled HTTP semantic, TCP semantic and SMB structural models
 - NEXUS A–F ONNX bundle
 - HTTP, TCP and SMB gateways with opt-in enforcement
@@ -278,6 +322,11 @@ securitai agent run --watch ~/Downloads --duration 60
 securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
   --upstream 127.0.0.1:8080 --observe
 
+# Reverse proxy with local app source context (explicit path, or omit
+# --app-source to discover the listener on the upstream port)
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 --app-source ~/src/my-app
+
 # Plaintext TCP gateway: enforce by default, close blocked flows
 securitai tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379
 
@@ -292,6 +341,25 @@ securitai fleet import fleet-a.json
 
 # Dashboard on loopback with a bearer token
 securitai dashboard run --listen 127.0.0.1:8788
+
+# Zero-day invariant posture and read-only self-check
+securitai zeroday posture
+securitai zeroday self-check
+
+# Attack surface review (read-only)
+securitai surface scan --path ~/Downloads --limit 200
+
+# Virtual patch with a 24 hour TTL
+securitai patch add examples/rules/custom-block.json --ttl-hours 24
+securitai patch list
+securitai patch expire
+
+# Offline CycloneDX SBOM
+securitai sbom --out sbom.json
+
+# Privileged control check and preview (apply needs administrator rights)
+securitai privileged status
+securitai privileged hosts-block malware.example --dry-run
 ```
 
 Run `securitai --help` for the full command list. The default database path is under macOS Application Support. Pass `--db` to choose another location.
@@ -318,6 +386,12 @@ Securitai is an evolving project. Observe-only endpoint mode is not a replacemen
 - **The vault key is not a boundary in stored-key mode.** The key belongs to the same user, and a privileged root daemon is not implemented. Passphrase mode (`SECURITAI_VAULT_PASSPHRASE`) removes the key at rest, but the process environment and memory are still readable by the same user. A separate user or full-disk encryption is the stronger control.
 - **Approval is a local-account check, not an identity check.** `contain release` now requires `--by` and `--second` to resolve to two different accounts on this host, and stores those names and uids in the audit chain. It still cannot tell who typed the names when two people share one login, and it has no MFA.
 - **TTL release needs a running agent.** `agent run` (or the user LaunchAgent) expires due actions every 30 seconds. A one-shot run must use `contain expire`; nothing expires while no agent runs.
+- **Virtual patch expiry is not instant.** Expired patches are removed at engine start-up, every 30 seconds while `agent run` runs, and with `patch expire`. A long-running proxy or TCP gateway keeps the rule until it restarts or `patch expire` runs.
+- **The zero-day stage model is statistical, not an oracle.** It was trained on CAPEC HTTP events and safe synthetic stage events. On the fixed benchmark, held-out recall was 100% for unseen synthetic families (which share explicit cues with training) and 83.55% for two unseen CAPEC HTTP families; benign false positives were 3 of 2,250 (0.13%), up from 1 of 2,250 in the earlier single linear model. Its reliability is capped at 0.55 so a model-only hit holds but never blocks, and JSON API requests are not scored by it. Treat it as one signal next to rules, not proof that a new attack is caught.
+- **Attack surface scan is advice, not enforcement.** `surface scan` only reads metadata and lists risky file types and execute-bit mismatches. It does not delete, move or block a file.
+- **The SBOM lists build-time crates only.** `sbom` covers the Rust libraries recorded in the embedded `Cargo.lock`. It does not list other software on the host and it does not match libraries to advisories.
+- **Hosts blocking is DNS-level and needs an administrator.** `privileged hosts-block` edits the Unix hosts file through a marked, reversible block. It does not stop connections to a literal IP address, it is not a firewall, and Windows support is not implemented. Use `privileged hosts-unblock` to remove the block.
+- **Signed OS components are still missing for some controls.** Pre-execution blocking needs the macOS Endpoint Security entitlement plus a notarised system extension. System-wide network filtering needs a Network Extension. Memory mitigations (W^X, CFI, PAC, ASLR) belong to the OS and toolchain. `privileged status` and `zeroday posture` report these as unavailable gaps; they are not faked.
 - **AI can be wrong.** Models can produce false positives and false negatives. Measure your own traffic with `--observe` first.
 - **Pre-execution blocking is not implemented.** It needs the macOS endpoint security entitlement, a notarised system extension and root.
 - **Quarantine is copy-based and opt-in.** It runs only with `--contain`, and only for a block decision or a fleet hash match; it does not scan files for new malware.
@@ -351,6 +425,11 @@ Securitai is an evolving project. Observe-only endpoint mode is not a replacemen
 - [x] Two-account release approval on the local host
 - [x] Automatic TTL release while the agent runs
 - [x] Chunked and large download hold (up to `--hold-max-mb`)
+- [x] Zero-day invariant posture and read-only self-check
+- [x] Attack surface inventory (`surface scan`)
+- [x] Virtual patches with TTL (`patch`)
+- [x] Offline CycloneDX SBOM (`sbom`)
+- [x] Administrator-gated resolver block (`privileged hosts-block`)
 - [ ] Privileged vault daemon (root, signed and notarised)
 - [ ] MFA-backed dual approval
 - [ ] Detection accuracy evaluation on real traffic

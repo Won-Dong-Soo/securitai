@@ -23,7 +23,7 @@ pub use records::{
     ContainmentRecord, ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation,
     DecisionFilter, DetectionRecord, DeviceInfo, FleetBlockedHash, HttpMessageRecord,
     IncidentRecord, LicenseCacheEntry, ModelInferenceRecord, ModelRegistryEntry,
-    QuarantinedFileRecord, RecentDecision, StorageStats, StoredDetection, StoredEvent,
-    TransactionFilter, TransactionRecord, TransactionSummary,
+    QuarantinedFileRecord, RecentDecision, RecoveryMetrics, StorageStats, StoredDetection,
+    StoredEvent, TransactionFilter, TransactionRecord, TransactionSummary, VirtualPatchRecord,
 };
 pub use storage::{Storage, StorageError, SUPPORTED_SCHEMA_VERSION};

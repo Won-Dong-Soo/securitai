@@ -83,11 +83,12 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 - `RuleAction::Block`은 근거(위험도)를 제공하고, 최종 결정은 정책 엔진이 내립니다. 규칙의 `risk_score`는 정책 임계값과 정합해야 합니다(내장 규칙의 block 규칙은 모두 82 이상).
 - Premium 전용 `advanced` 정책은 entitlement가 허용할 때만 적용되고, 무시된 경우 `advanced_ignored: true`로 응답과 로그에 남습니다.
 
-## 5. 저장소 스키마 (schema v3)
+## 5. 저장소 스키마 (schema v4)
 
 `events`, `detections`, `rules`, `policies`, `incidents`, `quarantined_files`, `device_info`, `license_cache`, `model_registry`, `audit_logs`, `application_settings` + `schema_migrations`.
 
 - v3 마이그레이션은 tail 필터용 인덱스 `idx_detections_decision_decided_at`, `idx_detections_event`, `idx_events_type_timestamp`를 추가합니다.
+- v4 마이그레이션은 `rules.expires_at`과 `idx_rules_expires_at`을 추가합니다. `expires_at`이 있는 행은 TTL 가상 패치이고 NULL이면 영구 규칙입니다.
 - SQLite 연결은 저사양 호스트에 맞춰 `cache_size=-8192`(8MiB), `mmap_size=64MiB`, `wal_autocheckpoint=512`, `journal_size_limit=32MiB`로 제한합니다.
 
 - 마이그레이션은 `PRAGMA user_version`과 `schema_migrations` 테이블을 함께 사용합니다. 이 빌드보다 최신 스키마를 만나면 조용히 열지 않고 오류를 냅니다.
@@ -183,3 +184,40 @@ netstat 수집  ─┘                                                   ├─�
                                                                    ├─► engine/context (문맥·폭주·사건)
                                                                    └─► 웹/TCP/DNS 게이트웨이가 그 결정을 소비
 ```
+
+## 9. 제로데이 불변 조건 방어 (`engine/runtime/src/zeroday.rs`)
+
+제로데이 취약점의 정체는 모르지만, 익스플로이트가 성립하려면 체인의 단계를 지나야 합니다: 도달 → 트리거 → 완화 우회 → 실행 → 권한 상승·지속 → 영향. 이 모듈은 그 단계를 기준으로 방어 상태를 설명합니다.
+
+- 내장 규칙 `sec.inv.*` 4종은 취약점 이름 없이 단계 자체를 겨냥합니다(사용자 쓰기 가능 경로 실행, 다운로드→셸 파이프, 인코딩/은닉 인터프리터, 시스템 지속성 경로).
+- `zeroday posture`(`SecurityEngine::zeroday_posture`)는 6개 `InvariantLayer`마다 `covered` / `partial` / `gap`과 통제·공백을 보고합니다. 구현되지 않은 OS 수준 통제(사전 실행 차단, W^X/CFI, 시스템 전역 필터)는 숨기지 않고 `gap`으로 표시합니다.
+- `zeroday self-check`(`SecurityEngine::self_check`)는 고정 프로브 10건을 `evaluate_with`로 현재 규칙·정책에 재평가합니다. DB에 이벤트·탐지·사건·감사를 쓰지 않으며, 제한되지 않는 프로브가 하나라도 있으면 종료 코드 1을 반환합니다.
+- `ZeroDayMetrics`는 규칙 수, 활성 불변 규칙 수, AI 상태, 정책 임계값, 제한 결정 수, 격리 미해제 수, 함대 차단 해시 수, 감사 체인 상태를 포함합니다.
+
+## 10. 나머지 제로데이 방어 기능
+
+- 공격면 목록 (`engine/runtime/src/surface.rs`): `surface scan`이 지정 폴더를 읽기 전용으로 걸어 실행 파일·스크립트·매크로 문서·아카이브와 실행 비트 불일치를 분류하고 축소 권고를 출력합니다. 파일을 삭제·차단·실행하지 않습니다. 심볼릭 링크와 숨김 디렉터리·`node_modules`·`target`은 건너뛰고, 파일 20,000개 또는 `--limit`에서 멈춰 `truncated`를 표시합니다.
+- 가상 패치 (schema v4): `engine.install_virtual_patch(rule, ttl_hours)`가 규칙을 검증·서명한 뒤 `rules.expires_at`을 설정합니다(1~8760시간). 만료 규칙은 엔진 시작, `agent run`의 30초 주기, `patch expire`에서 제거됩니다. 장시간 실행 중인 프록시/TCP 게이트웨이는 재시작하거나 `patch expire`를 실행할 때까지 규칙을 유지합니다.
+- 복구 지표 (`Storage::recovery_metrics`): 이벤트→결정 지연, 차단 결정→격리까지의 평균 시간, 미해제 격리 중 가장 오래된 나이를 계산해 `ZeroDayMetrics`에 넣습니다. 표본이 없으면 `None`(CLI는 `n/a`)입니다.
+- SBOM (`engine/runtime/src/sbom.rs`): 빌드 시 포함된 `Cargo.lock`에서 크레이트 이름·버전·체크섬을 파싱해 CycloneDX 1.5 JSON을 만듭니다. 취약점 자문 매칭은 포함하지 않습니다.
+- 권한 기반 통제 (`engine/enforcement/src/privileged.rs`): `privilege_status()`가 권한 상승 여부와 통제 가용성을 보고합니다. `apply_hosts_block`/`remove_hosts_block`은 Unix에서 관리자 권한을 확인한 뒤 hosts 파일의 표시 블록(`# BEGIN/END securitai-block`)만 원자적으로 교체합니다. 사전 실행 차단(Endpoint Security+공증된 시스템 확장), 시스템 전역 네트워크 필터(Network Extension), 메모리 완화 강제(W^X/CFI/PAC/ASLR)는 서명된 OS 구성요소가 없으므로 항상 `unavailable`로 보고합니다.
+
+## 11. 제로데이 단계 모델 (`ai-zeroday`)
+
+- 학습은 런타임 저장소 밖(`~/securitai-aitraining/securitai/train_zeroday.py`)에서 수행하고 `models/ai-zeroday/model.json`(1.6 MiB, schema 2)만 저장소에 둡니다. `engine/ai/src/zeroday.rs`의 `ZeroDayAnalyzer`가 `include_str!`로 내장 모델을 읽습니다.
+- 모델은 **하이브리드 앙상블**입니다: ① 16,000 character 2–5-gram sparse 멀티클래스 로지스틱(비영 가중치 89,831) ② 167개 구조화 특징을 입력으로 받는 167→128→64→6 ReLU MLP(파라미터 30,150). 두 branch의 클래스 확률을 가중 기하평균(0.75/0.25)으로 결합합니다.
+- 문서 표현(`event_document`)과 구조화 특징 추출기(`structured_features`)는 Python 학습 스크립트와 Rust 런타임이 동일해야 합니다. HTTP 경로/쿼리는 양쪽에서 같은 바이트 루프로 퍼센트 디코딩하고 분리합니다. `models/ai-zeroday/parity.json`이 문서, 구조화 특징 벡터, sparse/dense/앙상블 확률을 매 테스트마다 비교합니다.
+- 모델은 6개 단계(`normal`, `reachability`, `trigger`, `execution`, `persistence`, `impact`)를 출력합니다. 보정 임계값 0.9141515 미만이면 기권(risk 0, confidence 0)하고, 양성이면 `recommendation=Review`, `positive_risk=100`을 반환합니다. 보정 분할 FPR 목표는 0.15%(allowed_fp 3)입니다.
+- `reliability`는 0.55로 상한이 걸려 있어 집계 결과 `risk <= 55`이므로 모델 단독으로는 `hold`까지만 가능합니다. `block`은 규칙 매칭이나 다른 분석기와의 보강이 있어야 합니다.
+- 엔진 부트스트랩은 `--no-ai`가 아니고 entitlement가 AI를 허용하면 모델을 로드하고 `engine.zero_day` 감사 로그를 남깁니다. `status`의 `analysis_sources`와 `zeroday posture`의 `zero_day_model_active`에 표시됩니다. API 요청(`api_request`)은 JSON 직렬화 패턴 학습을 피하려고 모델 대상에서 제외합니다.
+- 데이터는 CAPEC HTTP canonical 이벤트와 합성 안전 행위 이벤트입니다. HTTP Request Smuggling·Input Data Manipulation 계열과 합성 변형 4종은 학습에서 제외해 미지 계열 지표를 측정했습니다. 벤치마크 분할은 고정하고 정상 HTTP 쿼리 1,800건만 학습에 추가했습니다. 고정 테스트 7,322건에서 정상 오탐 3/2,250(0.13%), 본 합성 공격 100%, 미지 합성 계열 100%, 미지 CAPEC HTTP 계열 83.55%입니다. 상세 수치와 한계는 `models/README.md`를 참조합니다.
+- 4B LLM은 채택하지 않았습니다. 프록시의 이벤트별 동기 판정에 수 GB 모델과 초 단위 지연을 추가하지 않기 위해서이며, 현재 구조에는 내장 가능한 이 하이브리드 모델이 맞습니다.
+
+## 12. 로컬 소스 컨텍스트 접지 (`source-context`)
+
+- `engine/runtime/src/source_context.rs`의 `SourceContext::analyze(path)`는 지정한 파일/디렉터리를 읽기 전용으로 스캔해(최대 400파일, 파일당 256 KiB, 전체 8 MiB, 깊이 12) 라우트 정의와 위험 sink(`sql`, `command`, `file`, `template`, `deserialize`)를 추출합니다. `node_modules`, `.git`, `target` 등은 제외하고 심볼릭 링크는 따라가지 않습니다. 소스 내용은 이벤트·로그·저장소에 쓰지 않습니다.
+- `SourceContext::from_listener_port(port)`는 같은 장비의 LISTEN 프로세스를 `lsof`로 찾아 PID·명령·cwd·실행파일을 얻고, cwd(없으면 실행파일이 속한 소스 루트)를 분석합니다. 루트가 소스 트리로 보이지 않으면 명시적 오류를 반환합니다.
+- `SecurityEngine::enable_source_context(context)`는 `SourceContextAnalyzer`를 위험 집계기에 동적으로 등록하고 `engine.source_context` 감사를 남깁니다. 한 엔진에 한 번만 붙일 수 있습니다. `zeroday posture`의 `ZeroDayMetrics.source_context_active`와 trigger 통제 문구에 반영됩니다.
+- 요청(HTTP/API)이 소스 라우트와 매칭되고, 같은 파일에 해당 sink가 있으며, 페이로드(query·body·semantic·analysis)가 그 sink 범주의 마커를 포함할 때만 기여합니다. 기여는 `risk 100`, `reliability 0.50`으로 상한이 걸려 집계 risk 최대 50, 즉 `hold`까지만 가능하고 `block`은 불가합니다. 규칙·다른 분석기의 매칭이 없으면 `hold`로 전달됩니다.
+- CLI: `proxy run --app-source <path>`가 명시 경로를 우선 사용하고, reverse 모드에서 loopback 업스트림이면 `--app-source-port` 또는 업스트림 포트로 자동 탐색합니다. `--no-app-source`는 자동 탐색을 끕니다. 자동 탐색 실패는 경고만 출력하고 프록시는 계속 동작하며, 명시 경로 오류는 시작을 중단합니다.
+- 한계: 파일 단위 sink 연관, 프레임워크 패턴 기반 라우트 추출이라는 휴리스틱입니다. 지원하지 않는 언어·동적 라우팅·간접 호출은 잡지 못하며, 정확도 보장이나 단독 차단 근거가 아닙니다. transformers/MLX 같은 별도 ML 런타임은 필요하지 않습니다.

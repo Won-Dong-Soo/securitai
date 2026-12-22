@@ -11,14 +11,16 @@ mod ops;
 
 use securitai_cli_spec::{
     AgentCommand, AgentServiceCommand, Cli, ColorMode, Command, DashboardCommand, EventsCommand,
-    LicenseCommand, ModelCommand, NetCommand, NexusCommand, PolicyCommand, ProxyCommand,
-    QuarantineCommand, RulesCommand, TailFormat, TcpCommand, ThrottleArgs, TransactionsCommand,
-    UpdateCommand,
+    LicenseCommand, ModelCommand, NetCommand, NexusCommand, PatchCommand, PolicyCommand,
+    PrivilegedCommand, ProxyCommand, QuarantineCommand, RulesCommand, SurfaceCommand, TailFormat,
+    TcpCommand, ThrottleArgs, TransactionsCommand, UpdateCommand, ZeroDayCommand,
 };
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
 use securitai_enforcement::{
-    platform_capabilities, ContainmentPolicy, ContainmentTrigger, QuarantineItem, QuarantineStore,
+    apply_hosts_block, is_elevated, platform_capabilities, privilege_status, remove_hosts_block,
+    render_hosts_with_blocks, ContainmentPolicy, ContainmentTrigger, QuarantineItem,
+    QuarantineStore,
 };
 use securitai_policy::PolicyDecision;
 use securitai_proxy::{Proxy, ProxyConfig, TcpProxy, TcpProxyConfig};
@@ -193,6 +195,11 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
             }
             Ok(EXIT_OK)
         }
+        Command::Zeroday { command } => handle_zeroday(db.as_deref(), command, json),
+        Command::Surface { command } => handle_surface(db.as_deref(), command, json),
+        Command::Patch { command } => handle_patch(db.as_deref(), command, json),
+        Command::Sbom { out } => handle_sbom(out.as_deref(), json),
+        Command::Privileged { command } => handle_privileged(db.as_deref(), command, json),
         Command::Decision { command } => ops::handle_decision(db.as_deref(), command, json),
         Command::Bench { command } => ops::handle_bench(db.as_deref(), command, json),
         Command::Contain { command } => ops::handle_contain(db.as_deref(), command, json),
@@ -1741,6 +1748,9 @@ async fn handle_proxy(
             mitm_hosts,
             ca_dir,
             dev_tier,
+            app_source,
+            app_source_port,
+            no_app_source,
             duration,
         } => {
             let mut config = match mode.as_str() {
@@ -1803,6 +1813,41 @@ async fn handle_proxy(
                     );
                 }
             }
+            // Local source context: explicit path wins; otherwise a reverse
+            // proxy on a loopback upstream asks the listener on that port.
+            let upstream_addr = config.upstream;
+            let mut source_summary: Option<String> = None;
+            let mut source_note: Option<String> = None;
+            if no_app_source {
+                source_note = Some("off (--no-app-source)".to_string());
+            } else if let Some(path) = app_source.as_ref() {
+                let context = securitai_runtime::SourceContext::analyze(path)?;
+                source_summary = Some(context.summary());
+                engine.enable_source_context(context)?;
+            } else if mode == "reverse" {
+                let port = app_source_port.or_else(|| upstream_addr.map(|addr| addr.port()));
+                let local_upstream = upstream_addr
+                    .map(|addr| addr.ip().is_loopback())
+                    .unwrap_or(false);
+                if let Some(port) = port.filter(|_| local_upstream || app_source_port.is_some()) {
+                    match securitai_runtime::SourceContext::from_listener_port(port) {
+                        Ok(context) => {
+                            source_summary = Some(context.summary());
+                            engine.enable_source_context(context)?;
+                        }
+                        Err(error) => {
+                            source_note = Some(format!("not available ({error})"));
+                        }
+                    }
+                } else {
+                    source_note = Some(
+                        "off (non-loopback upstream; pass --app-source <path> or --app-source-port <port>)"
+                            .to_string(),
+                    );
+                }
+            } else {
+                source_note = Some("off (pass --app-source <path> for forward mode)".to_string());
+            }
             let ai_summary = engine.ai_summary();
             let nexus_summary = engine.nexus_state().map(|state| state.summary());
             let proxy = Arc::new(Proxy::new(engine, config));
@@ -1818,6 +1863,11 @@ async fn handle_proxy(
                     "request and response are both inspected; BLOCK answers 403, HOLD is forwarded and recorded"
                 );
                 println!("AI analysis  {ai_summary}");
+                if let Some(summary) = &source_summary {
+                    println!("source context  {summary} (local only, read-only)");
+                } else if let Some(note) = &source_note {
+                    println!("source context  {note}");
+                }
                 if hold_downloads {
                     println!(
                         "downloads    complete fleet-blocked downloads up to {hold_max_mb} MiB are held in the vault"
@@ -3201,6 +3251,519 @@ fn handle_doctor(
         }
     }
     Ok(EXIT_OK)
+}
+
+fn handle_zeroday(
+    db: Option<&Path>,
+    command: Option<ZeroDayCommand>,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let engine = open_engine(db)?;
+    match command.unwrap_or(ZeroDayCommand::Posture) {
+        ZeroDayCommand::Posture => {
+            let posture = engine.zeroday_posture()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&posture)?);
+                return Ok(EXIT_OK);
+            }
+            println!(
+                "zero-day invariant posture  {}",
+                time::format_rfc3339_millis(posture.generated_at)
+            );
+            println!("  {}", posture.summary);
+            for layer in &posture.layers {
+                println!(
+                    "\n{:<9} {:<18} {}",
+                    format!("[{}]", layer.status.as_str()),
+                    layer.id,
+                    layer.name
+                );
+                for control in &layer.controls {
+                    println!("  + {control}");
+                }
+                for gap in &layer.gaps {
+                    println!("  - {gap}");
+                }
+            }
+            let metrics = &posture.metrics;
+            println!("\nmetrics");
+            println!(
+                "  rules            {} enabled / {} total ({} invariant rules)",
+                metrics.rules_enabled, metrics.rules_total, metrics.invariant_rules_enabled
+            );
+            println!(
+                "  AI               {}",
+                if metrics.ai_active {
+                    "active"
+                } else {
+                    "inactive"
+                }
+            );
+            println!(
+                "  zero-day model   {}",
+                if metrics.zero_day_model_active {
+                    "active (embedded, hold-only)"
+                } else {
+                    "inactive"
+                }
+            );
+            println!(
+                "  source context   {}",
+                if metrics.source_context_active {
+                    "active (local app source, hold-only)"
+                } else {
+                    "inactive"
+                }
+            );
+            println!(
+                "  policy           hold>{:.0}, block confidence>={:.2}",
+                metrics.hold_threshold, metrics.min_confidence_block
+            );
+            println!(
+                "  detections       {} restrictive (block+hold stored)",
+                metrics.restrictive_detections
+            );
+            println!(
+                "  detection time   {}",
+                metrics
+                    .mean_detection_latency_ms
+                    .map(|ms| format!("{ms:.0} ms (mean)"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!(
+                "  contain time     {}",
+                metrics
+                    .mean_time_to_contain_ms
+                    .map(|ms| format!("{ms:.0} ms (mean)"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!(
+                "  oldest open      {}",
+                metrics
+                    .oldest_open_containment_ms
+                    .map(|ms| format!("{ms} ms (containment not released)"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!(
+                "  containment      {} open / {} total",
+                metrics.containment_open, metrics.containment_total
+            );
+            println!(
+                "  fleet blocklist  {} hash(es)",
+                metrics.fleet_blocked_hashes
+            );
+            println!(
+                "  audit chain      {} entries, {}",
+                metrics.audit_entries,
+                if metrics.audit_valid {
+                    "verified"
+                } else {
+                    "BROKEN"
+                }
+            );
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::SelfCheck => {
+            let report = engine.self_check()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "zero-day invariant self-check  {}",
+                    time::format_rfc3339_millis(report.checked_at)
+                );
+                for probe in &report.probes {
+                    let matched = if probe.matched_rule_ids.is_empty() {
+                        "(no rule matched)".to_string()
+                    } else {
+                        probe.matched_rule_ids.join(",")
+                    };
+                    println!(
+                        "  {} {:<44} {:<13} risk {:>5.1}  expected >= {:<13} {}",
+                        if probe.passed { "PASS" } else { "FAIL" },
+                        probe.id,
+                        probe.decision.as_str(),
+                        probe.risk_score,
+                        probe.expected_at_least.as_str(),
+                        matched
+                    );
+                }
+                println!("\n{}", report.summary);
+            }
+            Ok(if report.passed { EXIT_OK } else { EXIT_ERROR })
+        }
+    }
+}
+
+fn handle_surface(
+    db: Option<&Path>,
+    command: Option<SurfaceCommand>,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let command = command.unwrap_or(SurfaceCommand::Scan {
+        paths: Vec::new(),
+        limit: 500,
+    });
+    match command {
+        SurfaceCommand::Scan { paths, limit } => {
+            let roots = if paths.is_empty() {
+                securitai_runtime::surface::default_roots()
+            } else {
+                paths
+            };
+            if roots.is_empty() {
+                return Err(boxed_error(
+                    "no folders to scan; pass --path <DIR> (the default user folders do not exist)",
+                ));
+            }
+            let report = securitai_runtime::surface::scan(&roots, limit);
+            if let Ok(engine) = open_engine(db) {
+                let _ = engine.storage().append_audit(
+                    "cli",
+                    "surface.scan",
+                    None,
+                    "success",
+                    Some(&format!(
+                        "files={}; findings={}; truncated={}",
+                        report.files_scanned,
+                        report.findings.len(),
+                        report.truncated
+                    )),
+                );
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(EXIT_OK);
+            }
+            println!(
+                "attack surface scan  {}",
+                time::format_rfc3339_millis(report.scanned_at)
+            );
+            println!("folders        {}", report.roots.join(", "));
+            println!(
+                "files scanned  {}{}",
+                report.files_scanned,
+                if report.truncated {
+                    " (stopped early: limit reached)"
+                } else {
+                    ""
+                }
+            );
+            if report.counts.is_empty() {
+                println!("categories     none of the tracked high-risk types found");
+            } else {
+                println!("categories");
+                for (category, count) in &report.counts {
+                    println!("  {category:<16} {count}");
+                }
+            }
+            if !report.findings.is_empty() {
+                println!("\nfindings ({} shown)", report.findings.len());
+                for finding in &report.findings {
+                    println!(
+                        "  {:<15} {:>9}  {}",
+                        finding.category, finding.size_bytes, finding.path
+                    );
+                }
+            }
+            println!("\nrecommendations");
+            for item in &report.recommendations {
+                println!("  - {item}");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn handle_patch(
+    db: Option<&Path>,
+    command: PatchCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let engine = open_engine(db)?;
+    match command {
+        PatchCommand::Add { rule, ttl_hours } => {
+            let raw = std::fs::read_to_string(&rule)?;
+            let single = match serde_json::from_str::<Rule>(&raw) {
+                Ok(rule) => rule,
+                Err(_) => {
+                    let rules = load_rules(&raw)?;
+                    if rules.len() != 1 {
+                        return Err(boxed_error(
+                            "a virtual patch file must contain exactly one rule",
+                        ));
+                    }
+                    rules
+                        .into_iter()
+                        .next()
+                        .expect("the rule count was checked")
+                }
+            };
+            let patch = engine.install_virtual_patch(single, ttl_hours)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&patch)?);
+            } else {
+                println!("virtual patch installed");
+                println!("  rule     {}", patch.rule_id);
+                println!("  name     {}", patch.name);
+                println!(
+                    "  expires  {} ({} hour(s))",
+                    time::format_rfc3339_millis(patch.expires_at),
+                    ttl_hours
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::List => {
+            let patches = engine.list_virtual_patches()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "virtual_patches": patches })
+                    )?
+                );
+            } else if patches.is_empty() {
+                println!("no virtual patches installed");
+            } else {
+                for patch in &patches {
+                    println!(
+                        "{}  expires {}  {:<8}  {}",
+                        patch.rule_id,
+                        time::format_rfc3339_millis(patch.expires_at),
+                        if patch.enabled { "enabled" } else { "disabled" },
+                        patch.name
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::Remove { id } => {
+            engine.remove_virtual_patch(&id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "removed": id }))?
+                );
+            } else {
+                println!("virtual patch '{id}' removed");
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::Expire => {
+            let expired = engine.expire_virtual_patches()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "expired": expired }))?
+                );
+            } else if expired.is_empty() {
+                println!("no expired virtual patches");
+            } else {
+                println!(
+                    "removed {} expired virtual patch rule(s): {}",
+                    expired.len(),
+                    expired.join(", ")
+                );
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn handle_sbom(out: Option<&Path>, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    let document = securitai_runtime::sbom::cyclonedx(
+        securitai_runtime::sbom::EMBEDDED_CARGO_LOCK,
+        securitai_runtime::VERSION,
+    );
+    let components = document["components"].as_array().map(Vec::len).unwrap_or(0);
+    let pretty = serde_json::to_string_pretty(&document)?;
+    match out {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(path, format!("{pretty}\n"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": path.display().to_string(),
+                        "components": components
+                    }))?
+                );
+            } else {
+                println!("wrote {components} components to {}", path.display());
+            }
+        }
+        None => println!("{pretty}"),
+    }
+    Ok(EXIT_OK)
+}
+
+fn handle_privileged(
+    db: Option<&Path>,
+    command: PrivilegedCommand,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        PrivilegedCommand::Status => {
+            let status = privilege_status();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("privileged controls");
+                println!("  elevated   {}", status.elevated);
+                println!("  platform   {}", status.platform);
+                println!("  note       {}", status.note);
+                for control in &status.controls {
+                    println!(
+                        "  {:<24} {:<14} {}",
+                        control.id,
+                        if control.available {
+                            "available"
+                        } else {
+                            "unavailable"
+                        },
+                        control.requirement
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        PrivilegedCommand::HostsBlock {
+            domains,
+            hosts_file,
+            dry_run,
+        } => {
+            if domains.is_empty() {
+                return Err(boxed_error("give at least one domain to block"));
+            }
+            let hosts = hosts_file.unwrap_or_else(default_hosts_path);
+            let existing = read_hosts_text(&hosts)?;
+            if dry_run {
+                let rendered = render_hosts_with_blocks(&existing, &domains)
+                    .map_err(|error| boxed_error(error))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "hosts_file": hosts.display().to_string(),
+                            "dry_run": true,
+                            "domains": domains,
+                            "content": rendered
+                        }))?
+                    );
+                } else {
+                    println!("dry run: {} would become:\n{}", hosts.display(), rendered);
+                }
+                return Ok(EXIT_OK);
+            }
+            let rendered =
+                apply_hosts_block(&hosts, &domains).map_err(|error| boxed_error(error))?;
+            if let Ok(engine) = open_engine(db) {
+                let _ = engine.storage().append_audit(
+                    "cli",
+                    "privileged.hosts_block",
+                    None,
+                    "success",
+                    Some(&format!(
+                        "hosts={}; domains={}",
+                        hosts.display(),
+                        domains.join(",")
+                    )),
+                );
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hosts_file": hosts.display().to_string(),
+                        "elevated": is_elevated(),
+                        "domains": domains,
+                        "content": rendered
+                    }))?
+                );
+            } else {
+                println!("blocked {} domain(s) in {}", domains.len(), hosts.display());
+            }
+            Ok(EXIT_OK)
+        }
+        PrivilegedCommand::HostsUnblock {
+            hosts_file,
+            dry_run,
+        } => {
+            let hosts = hosts_file.unwrap_or_else(default_hosts_path);
+            let existing = read_hosts_text(&hosts)?;
+            if dry_run {
+                let rendered =
+                    render_hosts_with_blocks(&existing, &[]).map_err(|error| boxed_error(error))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "hosts_file": hosts.display().to_string(),
+                            "dry_run": true,
+                            "content": rendered
+                        }))?
+                    );
+                } else {
+                    println!("dry run: {} would become:\n{}", hosts.display(), rendered);
+                }
+                return Ok(EXIT_OK);
+            }
+            let rendered = remove_hosts_block(&hosts).map_err(|error| boxed_error(error))?;
+            if let Ok(engine) = open_engine(db) {
+                let _ = engine.storage().append_audit(
+                    "cli",
+                    "privileged.hosts_unblock",
+                    None,
+                    "success",
+                    Some(&format!("hosts={}", hosts.display())),
+                );
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hosts_file": hosts.display().to_string(),
+                        "elevated": is_elevated(),
+                        "content": rendered
+                    }))?
+                );
+            } else {
+                println!("removed the securitai block from {}", hosts.display());
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn default_hosts_path() -> std::path::PathBuf {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"));
+        root.join("System32")
+            .join("drivers")
+            .join("etc")
+            .join("hosts")
+    } else {
+        std::path::PathBuf::from("/etc/hosts")
+    }
+}
+
+fn read_hosts_text(hosts: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    match std::fs::read_to_string(hosts) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(boxed_error(format!(
+            "cannot read {}: {error}",
+            hosts.display()
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,134 @@
+{
+  "model_version": "zeroday-hybrid-20261222",
+  "architecture": "hybrid sparse-char-ngram + dense-structured-MLP ensemble",
+  "trained_at": "2026-12-22T12:42:06.699019+00:00",
+  "threshold": 0.9141515069387288,
+  "reliability": 0.55,
+  "calibration": {
+    "recall": 0.946,
+    "false_positive_rate": 0.0013,
+    "allowed_fp": 3
+  },
+  "test": {
+    "benign": {
+      "total": 2250,
+      "false_positives": 3,
+      "false_positive_rate": 0.0013
+    },
+    "attack_seen": {
+      "total": 2300,
+      "detected": 2300,
+      "recall": 1.0,
+      "stage_correct_when_detected": 0.8752
+    },
+    "seen_http": {
+      "total": 1972,
+      "detected": 1649,
+      "recall": 0.8362,
+      "stage_correct_when_detected": 0.8575
+    },
+    "synth_holdout": {
+      "total": 800,
+      "detected": 800,
+      "recall": 1.0,
+      "stage_correct_when_detected": 0.7538
+    },
+    "http_holdout_family": {
+      "total": 772,
+      "detected": 645,
+      "recall": 0.8355,
+      "stage_correct_when_detected": 0.6682
+    },
+    "by_family": {
+      "behavior_burst": {
+        "total": 150,
+        "recall": 1.0
+      },
+      "cron": {
+        "total": 124,
+        "recall": 1.0
+      },
+      "dns_exfil": {
+        "total": 200,
+        "recall": 1.0
+      },
+      "dns_exfil_holdout": {
+        "total": 200,
+        "recall": 1.0
+      },
+      "double_ext": {
+        "total": 338,
+        "recall": 1.0
+      },
+      "double_ext_holdout": {
+        "total": 203,
+        "recall": 1.0
+      },
+      "download_exec": {
+        "total": 180,
+        "recall": 1.0
+      },
+      "download_pipe": {
+        "total": 202,
+        "recall": 1.0
+      },
+      "encoded_script": {
+        "total": 199,
+        "recall": 1.0
+      },
+      "launch_agent": {
+        "total": 134,
+        "recall": 1.0
+      },
+      "launch_daemon": {
+        "total": 145,
+        "recall": 1.0
+      },
+      "normal_behavior": {
+        "total": 144,
+        "fpr": 0.0
+      },
+      "normal_dns": {
+        "total": 147,
+        "fpr": 0.0
+      },
+      "normal_file": {
+        "total": 159,
+        "fpr": 0.0
+      },
+      "normal_network": {
+        "total": 145,
+        "fpr": 0.0
+      },
+      "normal_process": {
+        "total": 155,
+        "fpr": 0.0
+      },
+      "persistence_holdout": {
+        "total": 197,
+        "recall": 1.0
+      },
+      "reverse_port": {
+        "total": 200,
+        "recall": 1.0
+      },
+      "reverse_port_holdout": {
+        "total": 200,
+        "recall": 1.0
+      },
+      "ssh_key": {
+        "total": 138,
+        "recall": 1.0
+      },
+      "systemd": {
+        "total": 121,
+        "recall": 1.0
+      },
+      "tmp_exec": {
+        "total": 169,
+        "recall": 1.0
+      }
+    }
+  },
+  "train_seconds": 63.6
+}

@@ -12,8 +12,12 @@
 mod adaptive;
 pub mod engine;
 pub mod replay;
+pub mod sbom;
+pub mod source_context;
 pub mod status;
+pub mod surface;
 pub mod transaction;
+pub mod zeroday;
 
 pub use engine::{
     ContainmentExpiry, CounterfactualFlip, CounterfactualReport, EvaluatedEvent, IngestSummary,
@@ -21,8 +25,16 @@ pub use engine::{
 };
 pub use replay::{rules_digest, DecisionFingerprint, ReplayReport};
 pub use securitai_core::EngineConfig;
+pub use source_context::{
+    discover_listener, ListenerProcess, SourceContext, SourceContextAnalyzer, SourceContextError,
+    SourceContextReport, SourceGrounding, SourceOrigin, SOURCE_CONTEXT_ANALYZER_ID,
+};
 pub use status::{Diagnostics, PlatformInfo, StatusSnapshot};
+pub use surface::{scan as scan_surface, SurfaceFinding, SurfaceReport};
 pub use transaction::{Direction, DirectionOutcome, ProxyMode, TlsMode, TransactionMeta};
+pub use zeroday::{
+    InvariantLayer, InvariantStatus, ProbeResult, SelfCheckReport, ZeroDayMetrics, ZeroDayPosture,
+};
 
 pub use securitai_policy::{
     Entitlement, FreeEntitlement, PolicyDecision, PolicyOutcome, StaticEntitlement,
@@ -58,6 +70,10 @@ pub enum EngineError {
     Json(#[from] serde_json::Error),
     #[error("containment failed: {0}")]
     Containment(String),
+    #[error("virtual patch error: {0}")]
+    VirtualPatch(String),
+    #[error("source context error: {0}")]
+    SourceContext(String),
     #[error(
         "detection '{0}' has no decision fingerprint; it predates decision replay and cannot be replayed"
     )]

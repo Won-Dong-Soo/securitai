@@ -23,6 +23,7 @@
 pub mod capabilities;
 pub mod containment;
 pub mod identity;
+pub mod privileged;
 pub mod quarantine;
 pub mod settings;
 pub mod tombstone;
@@ -31,6 +32,10 @@ pub use capabilities::{platform_capabilities, EnforcementCapabilities};
 pub use containment::{
     apply as contain_file, execution_removed, restore as restore_file, ContainmentError,
     ContainmentOutcome,
+};
+pub use privileged::{
+    apply_hosts_block, is_elevated, privilege_status, remove_hosts_block, render_hosts_with_blocks,
+    PrivilegeStatus, PrivilegedControl,
 };
 pub use quarantine::{QuarantineError, QuarantineItem, QuarantineStore};
 pub use settings::{ContainmentPolicy, ContainmentTrigger, DEFAULT_MAX_SIZE_BYTES};

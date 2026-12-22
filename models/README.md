@@ -16,6 +16,30 @@
 
 학습 분할은 fit 13,478 / calibration 3,254 / held-out 4,843입니다. 이 수치는 자체 생성한 페이로드 코퍼스 기준이며, 실제 고객 트래픽 성능을 보장하지 않습니다. 규칙과 결합한 별도 10,000건 프록시 평가는 루트 `README.md`에 정리했습니다.
 
+## 제로데이 단계 모델 (`ai-zeroday`)
+
+`models/ai-zeroday/model.json`은 **`zeroday-hybrid-20261222`** 6단계 하이브리드 앙상블입니다(schema 2, 1.6 MiB, 바이너리에 내장). 학습은 `~/securitai-aitraining/securitai/train_zeroday.py`에서 하며, 런타임은 `engine/ai/src/zeroday.rs`의 `ZeroDayAnalyzer`입니다.
+
+- 출력 단계: `normal`, `reachability`, `trigger`, `execution`, `persistence`, `impact`.
+- **Sparse branch**: 16,000 character 2–5-gram feature에 대한 멀티클래스 로지스틱 회귀(비영 가중치 89,831개). 페이로드 문법과 변형을 학습합니다.
+- **Dense branch**: 167개 구조화 특징(이벤트 종류, 파일 이중 확장자·디렉터리·확장자, 포트·주소 분류, DNS 라벨 길이·개수, 행위 빈도, HTTP 메서드·마커·길이 등)을 표준화한 뒤 ReLU MLP(167→128→64→6, 파라미터 30,150개)로 분류합니다.
+- **앙상블**: 두 branch의 클래스 확률을 가중 기하평균(0.75 sparse, 0.25 dense)으로 결합합니다. 탐지는 앙상블을 사용하고, 단계 라벨은 HTTP면 sparse, 그 외는 dense branch를 사용합니다.
+- HTTP 입력은 경로와 쿼리를 분리하고 퍼센트 디코딩(`+`는 쿼리에서 공백)해 학습·서빙을 같게 맞춥니다. 학습 분할 구성은 고정한 채 정상 HTTP 쿼리 요청 1,800건을 학습에만 추가했습니다.
+- **신뢰도 상한 0.55**: 모델 단독 양성은 `hold`까지만 가능하고 `block`(80 초과)에는 도달하지 못합니다. 보정 임계값 **0.9141515** 미만이면 기권(risk 0, confidence 0)합니다. 보정 분할 FPR 목표 0.15%(allowed_fp 3)로 임계값을 정했습니다.
+- 데이터: CAPEC HTTP canonical 317,734건 중 학습·보정·테스트 샘플 + 합성 안전 행위 이벤트. CAPEC 두 계열(HTTP Request Smuggling, Input Data Manipulation)과 합성 변형 4종은 학습에서 제외한 미지 계열 테스트입니다.
+
+| 평가 (test 7,322건, 고정 벤치마크) | 결과 |
+|---|---:|
+| 정상 2,250건 | 오탐 3건, FPR **0.13%** (이전 선형 모델 1건, 0.04%) |
+| 학습에 본 합성 공격 2,300건 | 재현율 **100%**, 검출 시 단계 정확도 87.52% |
+| 미지 합성 계열 800건 | 재현율 **100%** (이중 확장자 100%, DNS 100%, 역방향 포트 100%, 지속성 100%) |
+| 미지 CAPEC HTTP 계열 772건 | 재현율 **83.55%**, 검출 시 단계 정확도 66.82% |
+| HTTP 학습+미지 합계 1,972건 | 재현율 **83.62%**, 검출 시 단계 정확도 85.75% |
+
+한계: 합성 행위 라벨과 CAPEC 데이터로 학습한 통계 모델이며 실제 트래픽 성능을 보장하지 않습니다. 미지 합성 계열은 학습과 구조화 특징을 공유하므로 100% 수치를 실제 제로데이 일반화로 해석하면 안 됩니다. 이 모델은 4B LLM이 아니라 바이너리에 내장 가능한 약 12만 파라미터(1.6 MiB) 하이브리드 모델입니다. 4B LLM은 요청마다 동기 판정하는 현재 프록시 구조에 수 GB 메모리와 초 단위 지연을 추가하므로 채택하지 않았고, transformers/MLX도 필요하지 않습니다.
+
+별도의 **로컬 소스 컨텍스트 접지 분석기(`source-context`)**는 학습된 가중치 파일이 아니라 실행 시 지정한 로컬 앱 소스에서 라우트·위험 sink를 읽어 요청과 대조하는 규칙 기반 분석기입니다. reliability 상한 0.50으로 `hold` 전용이며 이 모델(`ai-zeroday`)과 독립적으로 동작합니다.
+
 ## TCP / SMB 모델
 
 | 모델 | 버전 | 특징 | threshold | held-out |
@@ -43,6 +67,7 @@ TCP는 합성 protocol-aware payload 코퍼스, SMB는 합성 structured trace �
 | 파일 | 크기 | 내용 | 상태 |
 |---|---|---|---|
 | `ai-http-semantic/model.json` | 53,737 weights | 현재 HTTP semantic 모델 | **서빙** (`include_str!`) |
+| `ai-zeroday/model.json` | 16,000 sparse n-grams + 167 structured features + MLP(128/64) | 제로데이 6단계 하이브리드 판별 모델 | **서빙** (`include_str!`, hold-only, 1.6 MiB) |
 | `ai-tcp-semantic/model.json` | 24,844 weights | TCP semantic 모델 | **서빙** (`include_str!`) |
 | `ai-smb-structural/model.json` | 58 weights | SMB structural 모델 | **서빙** (`include_str!`) |
 | `nexus/nexus_bundle.json` | 8 모델 | NEXUS A–F ONNX 번들 | **서빙** (`nexus status/verify`) |
@@ -53,6 +78,7 @@ TCP는 합성 protocol-aware payload 코퍼스, SMB는 합성 structured trace �
 
 ```
 HTTP 요청 ─► features.semantic ─► ai-http-semantic (embedded)
+모든 주요 이벤트 ─► 구조화 문서 ─► ai-zeroday (embedded, 6단계, hold-only)
 TCP payload ─► ai-tcp-semantic (embedded)
 SMB parser ─► ai-smb-structural (embedded)
 NEXUS ─► nexus_bundle.json (ONNX Runtime, status/verify)

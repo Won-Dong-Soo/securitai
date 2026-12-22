@@ -115,6 +115,10 @@ let diagnostics = engine.diagnostics()?;
 
 `SecurityEngine::bootstrap`은 `enforcement = Enforce`를 거부합니다. `status()`와 `diagnostics()`는 미구현 기능 목록을 항상 포함합니다.
 
+`engine.zeroday_posture()`는 6개 불변 조건 계층(`InvariantLayer`)과 지표(`ZeroDayMetrics`)를 반환합니다. `engine.self_check()`는 `evaluate_with`로 프로브 10건을 평가한 `SelfCheckReport`를 반환하며 이벤트·탐지·감사 로그를 쓰지 않습니다. `engine.zero_day_active()`는 내장 제로데이 6단계 하이브리드 모델(`ai-zeroday`, sparse n-gram + 구조화 MLP, hold 전용)의 로드 여부를 반환합니다. `engine.enable_source_context(context)`는 로컬 앱 소스 접지 분석기(`source-context`, reliability 0.50, hold 전용)를 붙이고 `engine.source_context()`/`source_context_active()`로 조회합니다. `SourceContext::analyze(path)`와 `SourceContext::from_listener_port(port)`가 스캔·탐색을 제공하며, `ZeroDayMetrics.source_context_active`에 반영됩니다. CLI는 `proxy run --app-source <path> --app-source-port <port> --no-app-source`를 지원합니다.
+
+가상 패치는 `engine.install_virtual_patch(rule, ttl_hours)`, `list_virtual_patches()`, `remove_virtual_patch(id)`, `expire_virtual_patches()`로 관리합니다. 공각면 스캔은 `surface::scan(&roots, limit)`이 읽기 전용 `SurfaceReport`를 반환하고, SBOM은 `sbom::cyclonedx(lock_text, version)`이 CycloneDX 1.5 JSON 문서를 반환합니다.
+
 ## 2. CLI JSON 출력
 
 모든 구현 명령은 `--json`에서 JSON을 출력합니다.
@@ -150,11 +154,18 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | 명령 | 목적 |
 |---|---|
 | `events list/ingest/export/prune` | 이벤트 조회, JSON 인제스트, DB 전체 JSON 내보내기, 보존 기간 적용 |
-| `rules list/test/conflicts/install/enable/disable` | 내장·사용자 규칙 47종 조회, 이벤트 평가, 충돌 검사, 설치·활성화 |
+| `rules list/test/conflicts/install/enable/disable` | 내장·사용자 규칙 51종 조회, 이벤트 평가, 충돌 검사, 설치·활성화 |
 | `agent run --watch <dir> [--duration N]` | FSEvents + `ps` 관찰 에이전트(관찰 모드). `--json`은 `AgentSummary` |
 | `agent service install/status/uninstall` | macOS LaunchAgent plist 생성·확인·제거. 자동 로드하지 않음 |
 | `quarantine add/list/restore/delete` | 수동 격리(복사 + 해시 검증), 복원, 폐기 |
 | `incidents [--limit N]`, `incidents list`, `incidents timeline <id>` | 사건 그룹 목록, 사건 하나의 context 타임라인 |
+| `zeroday [posture]` | 익스플로이트 체인 6단계 불변 조건별 통제·공백과 지표(내장 `ai-zeroday` 모델·로컬 `source-context` 활성 여부 포함)를 보고 |
+| `zeroday self-check` | 고정 프로브 10건을 현재 규칙·정책으로 재평가(쓰기 없음). 하나라도 제한되지 않으면 종료 코드 1 |
+| `surface [scan] --path <dir> [--limit N]` | 읽기 전용 공격면 목록(실행 파일·스크립트·매크로 문서·아카이브·실행 비트 불일치)과 축소 권고 |
+| `patch add <rule.json> --ttl-hours N`, `patch list`, `patch remove <id>`, `patch expire` | TTL 가상 패치 규칙 설치·조회·제거·만료. 만료 규칙은 시작 시·에이전트 주기·명시 명령으로 제거 |
+| `sbom [--out FILE]` | 빌드에 포함된 Cargo.lock 기반 CycloneDX 1.5 JSON 생성 |
+| `privileged status` | 권한 상승 여부와 시스템 수준 통제 가용성 보고 |
+| `privileged hosts-block <domain...> [--hosts-file F] [--dry-run]`, `privileged hosts-unblock [--dry-run]` | 관리자 권한으로 hosts 파일에 표시된 0.0.0.0 차단 블록 추가·제거(Unix 전용). 비권한 실행은 거부 |
 | `decision replay <id>` | 저장된 결정을 현재 엔진으로 다시 평가해 지문 차이를 보고 |
 | `decision counterfactual <id>` | 결정을 뒤집는 최소 매칭 규칙 제거 집합 |
 | `bench reproduce <corpus> [--out]` | 라벨 코퍼스 평가 보고서(엔진·코퍼스 해시·tpr/fpr·p50/p95) |

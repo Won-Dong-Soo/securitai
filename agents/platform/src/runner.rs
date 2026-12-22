@@ -110,6 +110,9 @@ where
                 Ok(expiry) => summary.expired += expiry.released.len() as u64,
                 Err(_) => summary.containment_errors += 1,
             }
+            // Virtual patches share the same clock: a TTL must not depend on
+            // a human running `patch expire`.
+            let _ = hook_engine.expire_virtual_patches();
         }
 
         if let Some(duration) = options.duration {

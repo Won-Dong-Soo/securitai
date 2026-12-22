@@ -5,7 +5,7 @@
 
 use securitai_licensing::LicenseState;
 use securitai_policy::PolicyDecision;
-use securitai_runtime::{EngineConfig, SecurityEngine};
+use securitai_runtime::{EngineConfig, InvariantStatus, SecurityEngine};
 use securitai_tests::*;
 
 #[test]
@@ -153,7 +153,7 @@ fn behaviour_and_dns_events_flow_through_the_same_pipeline() {
         .contains(&"sec.net.suspicious-dns".to_string()));
     assert_eq!(
         long_dns.assessment.analysis_source,
-        "rules+ai-http-semantic+ai-tcp-semantic+ai-smb-structural"
+        "rules+ai-http-semantic+ai-tcp-semantic+ai-smb-structural+ai-zeroday"
     );
 }
 
@@ -413,4 +413,298 @@ fn diagnostics_report_a_pinned_audit_head() {
         "{:?}",
         diagnostics.audit.pin
     );
+}
+
+#[test]
+fn zero_day_posture_reports_all_six_invariants_and_honest_gaps() {
+    let workspace = TestWorkspace::new("zeroday-posture");
+    let engine = workspace.engine();
+    let posture = engine.zeroday_posture().unwrap();
+
+    let ids: Vec<&str> = posture.layers.iter().map(|layer| layer.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "reachability",
+            "trigger",
+            "mitigation-bypass",
+            "execution",
+            "escalation",
+            "impact"
+        ]
+    );
+    let mitigation = posture
+        .layers
+        .iter()
+        .find(|layer| layer.id == "mitigation-bypass")
+        .unwrap();
+    assert_eq!(mitigation.status, InvariantStatus::Gap);
+    assert!(!mitigation.gaps.is_empty());
+    assert!(
+        posture.metrics.invariant_rules_enabled >= 4,
+        "the built-in exploit-stage rules must be enabled"
+    );
+    assert!(posture.metrics.audit_valid);
+    assert!(!posture.summary.is_empty());
+    assert!(!posture
+        .layers
+        .iter()
+        .any(|layer| layer.status == InvariantStatus::Covered && layer.id == "mitigation-bypass"));
+}
+
+#[test]
+fn zero_day_self_check_passes_on_the_stock_install_without_writing() {
+    let workspace = TestWorkspace::new("zeroday-selfcheck");
+    let engine = workspace.engine();
+    let report = engine.self_check().unwrap();
+
+    assert!(report.passed, "{}", report.summary);
+    assert_eq!(report.probes_total, report.probes.len());
+    assert_eq!(report.probes_passed, report.probes_total);
+    assert!(report.probes_total >= 10);
+    assert_eq!(
+        engine.storage().stats().unwrap().detections,
+        0,
+        "self-check probes must not create detections"
+    );
+    // A second run must not add rows either; the check is read-only.
+    let _ = engine.self_check().unwrap();
+    assert_eq!(engine.storage().stats().unwrap().detections, 0);
+}
+
+#[test]
+fn zero_day_self_check_reports_a_disabled_invariant() {
+    let workspace = TestWorkspace::new("zeroday-gap");
+    let engine = workspace.engine();
+    engine.set_rule_enabled("sec.http.sqli", false).unwrap();
+
+    let report = engine.self_check().unwrap();
+    assert!(!report.passed);
+    let probe = report
+        .probes
+        .iter()
+        .find(|probe| probe.id == "invariant.trigger.sql-injection")
+        .unwrap();
+    assert!(!probe.passed);
+    assert!(report.summary.contains("invariant.trigger.sql-injection"));
+}
+
+#[test]
+fn existing_database_receives_new_builtin_invariant_rules() {
+    let workspace = TestWorkspace::new("zeroday-upgrade");
+    let engine = workspace.engine();
+    // Simulate an older database: remove a built-in invariant rule, then
+    // bootstrap again. The new built-in must be restored without touching the
+    // operator's choices for rules that were already there.
+    engine.remove_rule("sec.inv.exec-user-writable").unwrap();
+    drop(engine);
+
+    let upgraded = workspace.engine();
+    let ids: Vec<String> = upgraded
+        .storage()
+        .list_rules()
+        .unwrap()
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect();
+    assert!(ids.contains(&"sec.inv.exec-user-writable".to_string()));
+}
+
+#[test]
+fn virtual_patch_is_installed_expires_and_blocks_after_expiry() {
+    let workspace = TestWorkspace::new("vpatch");
+    let engine = workspace.engine();
+
+    let mut rule = securitai_rules::default_rules()
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == "sec.http.sqli")
+        .unwrap();
+    rule.id = "vpatch.local.test".to_string();
+    rule.name = "Virtual patch test".to_string();
+    rule.integrity = None;
+
+    let patch = engine.install_virtual_patch(rule.clone(), 24).unwrap();
+    assert_eq!(patch.rule_id, "vpatch.local.test");
+    assert!(patch.expires_at > patch.installed_at);
+    assert_eq!(engine.list_virtual_patches().unwrap().len(), 1);
+
+    let blocked = engine
+        .evaluate(&http_event("id=1' union select password from users"))
+        .unwrap();
+    assert!(blocked
+        .outcome
+        .matched_rule_ids
+        .contains(&"vpatch.local.test".to_string()));
+
+    // Move the stored expiry into the past: the patch is removed and stops
+    // contributing to decisions.
+    engine
+        .storage()
+        .set_rule_expiry("vpatch.local.test", Some(0))
+        .unwrap();
+    let expired = engine.expire_virtual_patches().unwrap();
+    assert_eq!(expired, vec!["vpatch.local.test".to_string()]);
+    assert!(engine.list_virtual_patches().unwrap().is_empty());
+    let after = engine
+        .evaluate(&http_event("id=2' union select password from users"))
+        .unwrap();
+    assert!(!after
+        .outcome
+        .matched_rule_ids
+        .contains(&"vpatch.local.test".to_string()));
+
+    // A patch that expires while the process is stopped is removed at start-up.
+    rule.id = "vpatch.local.boot".to_string();
+    engine.install_virtual_patch(rule, 1).unwrap();
+    engine
+        .storage()
+        .set_rule_expiry("vpatch.local.boot", Some(0))
+        .unwrap();
+    drop(engine);
+    let restarted = workspace.engine();
+    assert!(restarted.list_virtual_patches().unwrap().is_empty());
+    let ids: Vec<String> = restarted
+        .storage()
+        .list_rules()
+        .unwrap()
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect();
+    assert!(!ids.contains(&"vpatch.local.boot".to_string()));
+}
+
+#[test]
+fn virtual_patch_rejects_bad_ttl_and_non_patch_removal() {
+    let workspace = TestWorkspace::new("vpatch-bounds");
+    let engine = workspace.engine();
+    let rule = securitai_rules::default_rules()
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == "sec.http.sqli")
+        .unwrap();
+    assert!(engine.install_virtual_patch(rule.clone(), 0).is_err());
+    assert!(engine.install_virtual_patch(rule, 8761).is_err());
+    assert!(engine.remove_virtual_patch("sec.http.sqli").is_err());
+}
+
+#[test]
+fn posture_reports_recovery_metrics_without_fake_values() {
+    let workspace = TestWorkspace::new("zeroday-metrics");
+    let engine = workspace.engine();
+    let posture = engine.zeroday_posture().unwrap();
+    assert!(posture.metrics.mean_detection_latency_ms.is_none());
+    assert!(posture.metrics.mean_time_to_contain_ms.is_none());
+    assert!(posture.metrics.oldest_open_containment_ms.is_none());
+}
+
+#[test]
+fn zero_day_stage_model_holds_a_novel_behaviour_and_reports_in_posture() {
+    let workspace = TestWorkspace::new("zeroday-model");
+    let engine = workspace.engine();
+    assert!(engine.zero_day_active());
+
+    let posture = engine.zeroday_posture().unwrap();
+    assert!(posture.metrics.zero_day_model_active);
+    let trigger = posture
+        .layers
+        .iter()
+        .find(|layer| layer.id == "trigger")
+        .unwrap();
+    assert!(trigger
+        .controls
+        .iter()
+        .any(|control| control.contains("zero-day stage model")));
+
+    // `file_write_burst` at count 40 is not in any built-in rule, but the
+    // stage model learned the high-count behaviour pattern. The result must be
+    // a hold, not a block: a model-only signal cannot reach the block band.
+    let event = behavior_event("file_write_burst", 40);
+    let result = engine.evaluate(&event).unwrap();
+    assert!(
+        result.outcome.matched_rule_ids.is_empty(),
+        "unexpected rule match: {:?}",
+        result.outcome.matched_rule_ids
+    );
+    let contribution = result
+        .assessment
+        .contributions
+        .iter()
+        .find(|entry| entry.analyzer == "ai-zeroday")
+        .expect("zero-day stage model must contribute");
+    assert!(contribution.risk_score >= 90.0);
+    assert_eq!(result.decision(), PolicyDecision::Hold);
+    assert!(result.assessment.risk_score < 80.0);
+
+    // With --no-ai the embedded model is off and the same event is not held.
+    let off_workspace = TestWorkspace::new("zeroday-model-off");
+    let mut config = off_workspace.config();
+    config.no_ai = true;
+    let off = SecurityEngine::bootstrap(config).unwrap();
+    assert!(!off.zero_day_active());
+    let off_result = off.evaluate(&event).unwrap();
+    assert!(off_result.decision() <= PolicyDecision::AllowAndLog);
+}
+
+#[test]
+fn source_context_holds_a_grounded_request_without_rules_and_reports_in_posture() {
+    let workspace = TestWorkspace::new("source-context");
+    let mut config = workspace.config();
+    config.no_ai = true;
+    let engine = SecurityEngine::bootstrap(config).unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "securitai-source-context-it-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/app.py"),
+        "@app.get(\"/search\")\ndef search(q):\n    return render_template('search.html', q=q)\n",
+    )
+    .unwrap();
+
+    // With AI analysis off, the marker alone matches no rule and no model.
+    let event = http_event("q=hello}}");
+    let before = engine.evaluate(&event).unwrap();
+    assert!(before.outcome.matched_rule_ids.is_empty());
+    assert!(before.decision() <= PolicyDecision::AllowAndLog);
+    assert!(!engine.source_context_active());
+
+    let context = securitai_runtime::SourceContext::analyze(&root).unwrap();
+    engine.enable_source_context(context).unwrap();
+    assert!(engine.source_context_active());
+    assert!(engine
+        .enable_source_context(securitai_runtime::SourceContext::analyze(&root).unwrap())
+        .is_err());
+
+    let result = engine.evaluate(&event).unwrap();
+    assert!(result.outcome.matched_rule_ids.is_empty());
+    let contribution = result
+        .assessment
+        .contributions
+        .iter()
+        .find(|entry| entry.analyzer == "source-context")
+        .expect("source-context analyzer must contribute");
+    assert_eq!(contribution.risk_score, 100.0);
+    assert!(contribution.weight <= 0.50);
+    assert_eq!(result.decision(), PolicyDecision::Hold);
+    assert_eq!(result.assessment.risk_score, 50.0);
+    assert!(result.assessment.analysis_source.contains("source-context"));
+
+    let posture = engine.zeroday_posture().unwrap();
+    assert!(posture.metrics.source_context_active);
+    let trigger = posture
+        .layers
+        .iter()
+        .find(|layer| layer.id == "trigger")
+        .unwrap();
+    assert!(trigger
+        .controls
+        .iter()
+        .any(|control| control.contains("source context")));
+    std::fs::remove_dir_all(&root).unwrap();
 }

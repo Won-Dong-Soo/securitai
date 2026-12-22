@@ -221,6 +221,12 @@ impl RiskEngine {
         self.analyzers = analyzers;
     }
 
+    /// Adds one analyser at runtime (for example local source-context grounding
+    /// enabled when a gateway starts).
+    pub fn push_analyzer(&mut self, analyzer: Box<dyn RiskAnalyzer>) {
+        self.analyzers.push(analyzer);
+    }
+
     pub fn analyze(&self, event: &SecurityEvent, rules: &RuleEvaluation) -> RiskAssessment {
         if self.analyzers.is_empty() {
             return RiskAssessment::unavailable("no analyzer configured");

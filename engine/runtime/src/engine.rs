@@ -2,10 +2,13 @@
 
 use crate::adaptive::AdaptiveHoldTracker;
 use crate::replay::{DecisionFingerprint, ReplayReport};
+use crate::source_context::{SourceContext, SourceContextAnalyzer};
 use crate::status::{Diagnostics, PlatformInfo, StatusSnapshot};
+use crate::zeroday::{SelfCheckReport, ZeroDayPosture};
 use crate::EngineError;
 use securitai_ai::{
     SemanticHttpAnalyzer, SmbStructuralAnalyzer, StaticModelAnalyzer, TcpSemanticAnalyzer,
+    ZeroDayAnalyzer,
 };
 use securitai_context::{BehaviorAnalyzer, BehaviorConfig, ContextConfig, ContextStore};
 use securitai_core::{
@@ -21,7 +24,9 @@ use securitai_nexus::{analyzers_for, Runner};
 use securitai_policy::{Entitlement, Policy, PolicyDecision, PolicyEngine, PolicyOutcome};
 use securitai_risk::{RiskAnalyzer, RiskAssessment, RiskEngine, RuleAnalyzer};
 use securitai_rules::{Rule, RuleEvaluation, RuleMatch, RuleSet, SequenceTracker};
-use securitai_storage::{ContainmentRecord, DetectionRecord, QuarantinedFileRecord, Storage};
+use securitai_storage::{
+    ContainmentRecord, DetectionRecord, QuarantinedFileRecord, Storage, VirtualPatchRecord,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -170,6 +175,12 @@ pub struct SecurityEngine {
     /// The embedded structured SMB model scores parsed SMB event features and
     /// abstains for every non-SMB event.
     smb_structural_active: bool,
+    /// The embedded zero-day stage model scores events across file, process,
+    /// HTTP, network, DNS and behaviour types. Its reliability is capped, so
+    /// it can hold but never block on its own.
+    zero_day_active: bool,
+    /// Local application source context attached by a gateway at start-up.
+    source_context: RwLock<Option<Arc<SourceContext>>>,
     /// The A–F bundle, when one is configured and executable.
     nexus: Option<NexusState>,
     /// Bounded behaviour context used for incident grouping (Phase 5).
@@ -246,6 +257,25 @@ impl SecurityEngine {
 
         let storage = Arc::new(Storage::open(&config.database_path)?);
 
+        // A virtual patch must never outlive its TTL because nobody ran a
+        // command. Bootstrap removes expired rows before any rule is loaded.
+        let expired = storage.expired_rule_ids(securitai_core::time::now_millis())?;
+        if !expired.is_empty() {
+            for rule_id in &expired {
+                storage.delete_rule(rule_id)?;
+            }
+            storage.append_audit(
+                "engine",
+                "rules.expired",
+                None,
+                "success",
+                Some(&format!(
+                    "{} expired virtual patch rule(s) removed at start-up",
+                    expired.len()
+                )),
+            )?;
+        }
+
         let stored_rules = storage.list_rules()?;
         if stored_rules.is_empty() {
             let defaults = securitai_rules::default_rules()?;
@@ -262,10 +292,15 @@ impl SecurityEngine {
         } else {
             // Rule packs evolve independently of the database. A newer built-in
             // rule must reach existing installations without overwriting an
-            // operator's enable/disable choice.
+            // operator's enable/disable choice. A built-in rule that did not
+            // exist yet is added, because the operator never chose to disable
+            // it and an old database must still receive new exploit-stage rules.
+            let mut added = 0usize;
             let mut upgraded = 0usize;
             for rule in securitai_rules::default_rules()? {
                 let Some(existing) = stored_rules.iter().find(|stored| stored.id == rule.id) else {
+                    storage.upsert_rule(&rule)?;
+                    added += 1;
                     continue;
                 };
                 // Early builds wrote `builtin:seruritai` (the old product
@@ -282,6 +317,15 @@ impl SecurityEngine {
                 updated.enabled = existing.enabled;
                 storage.upsert_rule(&updated)?;
                 upgraded += 1;
+            }
+            if added > 0 {
+                storage.append_audit(
+                    "engine",
+                    "rules.add",
+                    None,
+                    "success",
+                    Some(&format!("{added} new built-in rules installed")),
+                )?;
             }
             if upgraded > 0 {
                 storage.append_audit(
@@ -587,6 +631,41 @@ impl SecurityEngine {
             }
         }
 
+        // Zero-day stage model: one learned signal across the exploit chain.
+        // It is embedded and bounded to review/hold; rules and corroboration
+        // still decide whether anything is blocked.
+        let mut zero_day_active = false;
+        if !config.no_ai && entitlement.allows_ai_analysis() {
+            match ZeroDayAnalyzer::from_embedded() {
+                Ok(analyzer) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.zero_day",
+                        None,
+                        "success",
+                        Some(&format!(
+                            "{} {} loaded from embedded weights (reliability {:.2}, stages: {})",
+                            analyzer.id(),
+                            analyzer.model_version(),
+                            analyzer.reliability(),
+                            analyzer.stages().join(",")
+                        )),
+                    )?;
+                    analyzers.push(Box::new(analyzer));
+                    zero_day_active = true;
+                }
+                Err(error) => {
+                    storage.append_audit(
+                        "engine",
+                        "engine.zero_day",
+                        None,
+                        "failure",
+                        Some(&error.to_string()),
+                    )?;
+                }
+            }
+        }
+
         // AI-only is not a degraded mode: starting without a model would
         // silently leave every HTTP transaction to the rule analyzer, which is
         // the opposite of what the operator asked for.
@@ -634,6 +713,8 @@ impl SecurityEngine {
             semantic_active,
             tcp_semantic_active,
             smb_structural_active,
+            zero_day_active,
+            source_context: RwLock::new(None),
             nexus,
             context: Mutex::new(ContextStore::new(ContextConfig::default())),
             behavior: Mutex::new(BehaviorAnalyzer::new(BehaviorConfig::default())),
@@ -678,7 +759,54 @@ impl SecurityEngine {
             || self.semantic_active
             || self.tcp_semantic_active
             || self.smb_structural_active
+            || self.zero_day_active
             || self.nexus.is_some()
+    }
+
+    /// Whether the embedded zero-day stage model is contributing.
+    pub fn zero_day_active(&self) -> bool {
+        self.zero_day_active
+    }
+
+    /// Attaches local application source context. Idempotent refusal protects
+    /// the analyzer list from duplicate registration in one process.
+    pub fn enable_source_context(&self, context: SourceContext) -> Result<(), EngineError> {
+        let mut slot = self
+            .source_context
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Err(EngineError::SourceContext(
+                "source context is already attached to this engine".to_string(),
+            ));
+        }
+        let context = Arc::new(context);
+        let summary = context.summary();
+        self.storage.append_audit(
+            "engine",
+            "engine.source_context",
+            None,
+            "success",
+            Some(&format!("local source context attached: {summary}")),
+        )?;
+        self.risk
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_analyzer(Box::new(SourceContextAnalyzer::new(context.clone())));
+        *slot = Some(context);
+        Ok(())
+    }
+
+    /// The attached application source context, when a gateway loaded one.
+    pub fn source_context(&self) -> Option<Arc<SourceContext>> {
+        self.source_context
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn source_context_active(&self) -> bool {
+        self.source_context().is_some()
     }
 
     /// Human-readable model state for status/diagnostics. The static HTTP
@@ -698,6 +826,10 @@ impl SecurityEngine {
             parts.push(
                 "active: ai-smb-structural (embedded structured SMB event model)".to_string(),
             );
+        }
+        if self.zero_day_active {
+            parts
+                .push("active: ai-zeroday (embedded six-stage event model, hold-only)".to_string());
         }
         let summary = parts.join("; ");
         match &self.nexus {
@@ -1803,6 +1935,103 @@ impl SecurityEngine {
         Ok(())
     }
 
+    /// Installs a rule as a time-limited virtual patch.
+    ///
+    /// The rule is validated and signed like any other rule, then given an
+    /// expiry. It is removed on the next bootstrap, agent cycle or explicit
+    /// `expire_virtual_patches` call once the TTL has passed. TTL bounds are
+    /// 1..=8760 hours so a patch cannot live forever by accident.
+    pub fn install_virtual_patch(
+        &self,
+        rule: Rule,
+        ttl_hours: u64,
+    ) -> Result<VirtualPatchRecord, EngineError> {
+        if !(1..=8760).contains(&ttl_hours) {
+            return Err(EngineError::VirtualPatch(
+                "ttl_hours must be within 1..=8760 (one year)".to_string(),
+            ));
+        }
+        rule.validate()?;
+        rule.verify_integrity()?;
+        let signed = if rule.integrity.is_some() {
+            rule
+        } else {
+            rule.with_integrity()
+        };
+        let now = securitai_core::time::now_millis();
+        let expires_at = now + (ttl_hours as i64) * 3_600_000;
+        self.storage.upsert_rule(&signed)?;
+        self.storage.set_rule_expiry(&signed.id, Some(expires_at))?;
+        self.reload_rules()?;
+        self.storage.append_audit(
+            "engine",
+            "rule.virtual_patch",
+            Some(&signed.id),
+            "success",
+            Some(&format!(
+                "ttl_hours={ttl_hours}; expires_at={expires_at}; risk={}",
+                signed.risk_score
+            )),
+        )?;
+        Ok(VirtualPatchRecord {
+            rule_id: signed.id,
+            name: signed.name,
+            expires_at,
+            installed_at: now,
+            enabled: signed.enabled,
+        })
+    }
+
+    /// Lists installed virtual patches, soonest expiry first.
+    pub fn list_virtual_patches(&self) -> Result<Vec<VirtualPatchRecord>, EngineError> {
+        Ok(self.storage.list_virtual_patches()?)
+    }
+
+    /// Removes a virtual patch now. Refuses rules that have no expiry.
+    pub fn remove_virtual_patch(&self, rule_id: &str) -> Result<(), EngineError> {
+        let is_patch = self
+            .storage
+            .list_virtual_patches()?
+            .iter()
+            .any(|patch| patch.rule_id == rule_id);
+        if !is_patch {
+            return Err(EngineError::VirtualPatch(format!(
+                "'{rule_id}' is not a virtual patch"
+            )));
+        }
+        self.storage.delete_rule(rule_id)?;
+        self.reload_rules()?;
+        self.storage.append_audit(
+            "engine",
+            "rule.virtual_patch.remove",
+            Some(rule_id),
+            "success",
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Removes every virtual patch whose TTL has passed.
+    pub fn expire_virtual_patches(&self) -> Result<Vec<String>, EngineError> {
+        let now = securitai_core::time::now_millis();
+        let expired = self.storage.expired_rule_ids(now)?;
+        if expired.is_empty() {
+            return Ok(expired);
+        }
+        for rule_id in &expired {
+            self.storage.delete_rule(rule_id)?;
+            self.storage.append_audit(
+                "engine",
+                "rule.virtual_patch.expired",
+                Some(rule_id),
+                "success",
+                Some("ttl passed; rule removed"),
+            )?;
+        }
+        self.reload_rules()?;
+        Ok(expired)
+    }
+
     pub fn save_policy(&self, policy: Policy) -> Result<(), EngineError> {
         policy.validate()?;
         if policy.advanced.is_some() && !self.entitlement.allows_advanced_policy() {
@@ -1872,6 +2101,28 @@ impl SecurityEngine {
             session_analysis_failures: counters.failed_analysis,
             device,
         })
+    }
+
+    /// Reports exploit-chain invariant coverage and the gaps this build leaves.
+    ///
+    /// The report is derived from the live rule set, policy, audit chain and
+    /// enforcement capabilities. A stage with no working control is reported as
+    /// a gap instead of being counted as defence.
+    pub fn zeroday_posture(&self) -> Result<ZeroDayPosture, EngineError> {
+        let rules = self.rules_snapshot();
+        let policy = self.policy_snapshot();
+        crate::zeroday::posture(self, &rules, &policy)
+    }
+
+    /// Replays fixed invariant probes with the current rules and policy.
+    ///
+    /// This is read-only: it calls `evaluate_with`, so no event, detection,
+    /// incident or audit row is written. A probe fails when the configured
+    /// engine no longer restricts that exploit stage.
+    pub fn self_check(&self) -> Result<SelfCheckReport, EngineError> {
+        let rules = self.rules_snapshot();
+        let policy = self.policy_snapshot();
+        crate::zeroday::self_check(self, &rules, &policy)
     }
 
     pub fn diagnostics(&self) -> Result<Diagnostics, EngineError> {
@@ -2279,7 +2530,7 @@ mod tests {
         // Premium bundles are not auto-discovered.
         assert_eq!(
             result.assessment.analysis_source,
-            "rules+ai-http-semantic+ai-tcp-semantic+ai-smb-structural"
+            "rules+ai-http-semantic+ai-tcp-semantic+ai-smb-structural+ai-zeroday"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2505,6 +2756,7 @@ mod tests {
                 "ai-http-semantic".to_string(),
                 "ai-tcp-semantic".to_string(),
                 "ai-smb-structural".to_string(),
+                "ai-zeroday".to_string(),
             ]
         );
         drop(engine);
@@ -2521,6 +2773,7 @@ mod tests {
                 "ai-http-semantic".to_string(),
                 "ai-tcp-semantic".to_string(),
                 "ai-smb-structural".to_string(),
+                "ai-zeroday".to_string(),
             ]
         );
         drop(engine);
@@ -2544,6 +2797,7 @@ mod tests {
                 "ai-http-semantic".to_string(),
                 "ai-tcp-semantic".to_string(),
                 "ai-smb-structural".to_string(),
+                "ai-zeroday".to_string(),
             ]
         );
         assert!(!status

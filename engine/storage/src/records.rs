@@ -172,6 +172,31 @@ pub struct ContainmentRecord {
     pub release_reason: Option<String>,
 }
 
+/// Latency and exposure metrics used by the zero-day posture report.
+///
+/// No field is fabricated when there is no data: an average is `None` until a
+/// matching row exists.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RecoveryMetrics {
+    /// Mean time between an event timestamp and its stored decision.
+    pub mean_detection_latency_ms: Option<f64>,
+    /// Mean time between a block decision and the containment it triggered.
+    pub mean_time_to_contain_ms: Option<f64>,
+    /// Age of the oldest containment that has not been released.
+    pub oldest_open_containment_ms: Option<i64>,
+    pub open_containments: usize,
+}
+
+/// A rule installed with an expiry (a virtual patch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VirtualPatchRecord {
+    pub rule_id: String,
+    pub name: String,
+    pub expires_at: i64,
+    pub installed_at: i64,
+    pub enabled: bool,
+}
+
 /// Counters for containment activity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ContainmentSummary {

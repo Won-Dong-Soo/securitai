@@ -20,6 +20,7 @@ pub mod semantic;
 pub mod smb_structural;
 pub mod tcp_semantic;
 pub mod text;
+pub mod zeroday;
 
 pub use analyzer::{
     applies_to, ClassProbability, ModelScore, ModelSummary, StaticModelAnalyzer, ANALYZER_ID,
@@ -29,6 +30,7 @@ pub use features::EventRow;
 pub use semantic::{request_document, SemanticError, SemanticHttpAnalyzer, SEMANTIC_ANALYZER_ID};
 pub use smb_structural::{SmbStructuralAnalyzer, SmbStructuralError, SMB_STRUCTURAL_ANALYZER_ID};
 pub use tcp_semantic::{TcpSemanticAnalyzer, TcpSemanticError, TCP_SEMANTIC_ANALYZER_ID};
+pub use zeroday::{ZeroDayAnalyzer, ZeroDayError, ZERODAY_ANALYZER_ID};
 
 use std::path::PathBuf;
 
