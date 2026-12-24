@@ -42,6 +42,67 @@ type Status = {
   license?: { state?: string };
 };
 
+
+type TriageCounts = {
+  observe: number;
+  review: number;
+  deterministic: number;
+};
+
+type TriageItem = {
+  detection_id: string;
+  decided_at: number;
+  event_type: string;
+  summary: string;
+  decision: string;
+  tier: string;
+  model_only: boolean;
+  block_gate: boolean;
+  block_ready: boolean;
+  evidence_classes: string[];
+  review_required: boolean;
+  risk_score: number;
+  confidence: number;
+  analysis_source: string;
+  matched_rule_ids: string[];
+  recommended_action: string;
+  feedback_label: string | null;
+};
+
+type ReviewQueueReport = {
+  generated_at: number;
+  total: number;
+  counts: TriageCounts;
+  items: TriageItem[];
+};
+
+type JudgmentCard = {
+  detection_id: string;
+  decided_at: number;
+  decision: string;
+  tier: { tier: string; model_only: boolean; block_gate: boolean } | string;
+  risk_score: number;
+  confidence: number;
+  uncertainty: number;
+  analysis_source: string;
+  analysis_status: string;
+  matched_rule_ids: string[];
+  reason: string;
+  evidence: unknown[];
+  event_type: string;
+  event_summary: string;
+  source_grounding?: unknown;
+  audit_entries: number;
+  recommended_action: string;
+  review_steps: string[];
+  block_readiness?: {
+    eligible: boolean;
+    evidence_classes: string[];
+    note: string;
+  } | null;
+  feedback?: { label: string; analyst: string; note: string; created_at: number } | null;
+};
+
 type TransactionSummary = {
   transaction_id: string;
   started_at: number;
@@ -158,7 +219,7 @@ type ProcessSummary = {
 };
 
 const TOKEN_KEY = "securitai.dashboard.token";
-const TABS = ["overview", "traffic", "detail", "models", "actions"];
+const TABS = ["overview", "traffic", "triage", "detail", "models", "actions"];
 
 function bootstrapToken(): string | null {
   const params = new URLSearchParams(location.hash.replace(/^#/, ""));
@@ -175,10 +236,12 @@ const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab
 const state: {
   tab: string;
   selected: string | null;
+  judgment: string | null;
   filter: { host: string; decision: string; status: string };
 } = {
   tab: "overview",
   selected: null,
+  judgment: null,
   filter: { host: "", decision: "", status: "" },
 };
 
@@ -283,6 +346,7 @@ async function loadTab(): Promise<void> {
   try {
     if (state.tab === "overview") await loadOverview();
     else if (state.tab === "traffic") await loadTraffic();
+    else if (state.tab === "triage") await loadTriage();
     else if (state.tab === "detail") await loadDetail();
     else if (state.tab === "models") await loadModels();
     else if (state.tab === "actions") await loadActions();
@@ -370,6 +434,115 @@ async function loadOverview(): Promise<void> {
 
   const diagnosticNode = document.getElementById("diagnostics");
   if (diagnosticNode) diagnosticNode.textContent = JSON.stringify(diagnostics, null, 2);
+}
+
+
+function selectJudgment(id: string): void {
+  state.judgment = id;
+  void loadJudgmentCard();
+}
+
+async function loadTriage(): Promise<void> {
+  const data = await api<ReviewQueueReport>("/api/triage?limit=50");
+  setText("triage-total", data.total);
+  setText("triage-review", data.counts.review);
+  setText("triage-deterministic", data.counts.deterministic);
+  setText("triage-observe", data.counts.observe);
+  const body = document.getElementById("triage-rows") as HTMLTableSectionElement;
+  body.replaceChildren();
+  if (data.items.length === 0) {
+    body.append(emptyRow(8, "검토할 항목이 없습니다. 이벤트가 평가되면 여기에 표시됩니다."));
+    return;
+  }
+  for (const item of data.items) {
+    const row = document.createElement("tr");
+    row.className = "clickable";
+    row.tabIndex = 0;
+    row.title = "판결 카드 보기";
+    fillRow(row, [
+      formatTime(item.decided_at),
+      item.decision,
+      item.tier,
+      Number(item.risk_score).toFixed(2),
+      item.event_type,
+      item.summary,
+      `${item.recommended_action}${item.block_gate ? " [게이트 차단]" : item.block_ready ? " [차단 준비]" : ""}`,
+      item.feedback_label ?? "—",
+    ]);
+    colorDecision(row.children[1], item.decision);
+    const open = () => selectJudgment(item.detection_id);
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        open();
+      }
+    });
+    body.append(row);
+  }
+}
+
+async function loadJudgmentCard(): Promise<void> {
+  const empty = document.getElementById("card-empty") as HTMLParagraphElement;
+  const content = document.getElementById("card-content") as HTMLDivElement;
+  if (!state.judgment) {
+    empty.hidden = false;
+    content.hidden = true;
+    return;
+  }
+  const card = await api<JudgmentCard>(
+    `/api/judgment/${encodeURIComponent(state.judgment)}`
+  );
+  empty.hidden = true;
+  content.hidden = false;
+  const meta = document.getElementById("card-meta") as HTMLElement;
+  meta.replaceChildren();
+  addMeta(meta, "탐지 ID", card.detection_id, true);
+  addMeta(meta, "시각", formatTime(card.decided_at));
+  addMeta(meta, "결정", card.decision);
+  const tier = typeof card.tier === "string" ? card.tier : card.tier.tier;
+  addMeta(
+    meta,
+    "등급",
+    typeof card.tier === "string"
+      ? tier
+      : `${tier}${card.tier.block_gate ? " · block gate" : ""}`
+  );
+  addMeta(meta, "위험도", Number(card.risk_score).toFixed(2));
+  addMeta(meta, "신뢰도", Number(card.confidence).toFixed(2));
+  addMeta(meta, "불확실성", Number(card.uncertainty).toFixed(2));
+  addMeta(meta, "분석 출처", card.analysis_source);
+  addMeta(meta, "규칙", card.matched_rule_ids.join(", ") || "없음");
+  addMeta(meta, "권고", card.recommended_action);
+  addMeta(
+    meta,
+    "블록 게이트",
+    card.block_readiness
+      ? `${card.block_readiness.eligible ? "준비됨" : "미충족"} · ${card.block_readiness.evidence_classes.join(", ") || "증거 없음"}`
+      : "—"
+  );
+  addMeta(meta, "이벤트", `${card.event_type}: ${card.event_summary}`);
+  const detail = document.getElementById("card-detail") as HTMLPreElement;
+  detail.textContent = JSON.stringify(
+    {
+      reason: card.reason,
+      evidence: card.evidence,
+      review_steps: card.review_steps,
+      source_grounding: card.source_grounding ?? null,
+      block_readiness: card.block_readiness ?? null,
+      feedback: card.feedback ?? null,
+    },
+    null,
+    2
+  );
+  if (card.feedback) {
+    const label = document.getElementById("feedback-label") as HTMLSelectElement;
+    label.value = card.feedback.label;
+    const analyst = document.getElementById("feedback-analyst") as HTMLInputElement;
+    if (!analyst.value) analyst.value = card.feedback.analyst;
+    const note = document.getElementById("feedback-note") as HTMLInputElement;
+    note.value = card.feedback.note;
+  }
 }
 
 async function loadTraffic(): Promise<void> {
@@ -914,6 +1087,28 @@ function renderActionResult(response: ActionResultEnvelope): string {
 for (const button of tabButtons) {
   button.addEventListener("click", () => showTab(button.dataset.tab));
 }
+
+
+const feedbackForm = document.getElementById("feedback-form") as HTMLFormElement;
+feedbackForm.addEventListener("submit", async (event: Event) => {
+  event.preventDefault();
+  if (!state.judgment) return;
+  const error = document.getElementById("feedback-error") as HTMLElement;
+  error.hidden = true;
+  try {
+    await post("/api/feedback", {
+      detection_id: state.judgment,
+      label: (document.getElementById("feedback-label") as HTMLSelectElement).value,
+      analyst: (document.getElementById("feedback-analyst") as HTMLInputElement).value.trim(),
+      note: (document.getElementById("feedback-note") as HTMLInputElement).value.trim(),
+    });
+    await loadJudgmentCard();
+    await loadTriage();
+  } catch (failure) {
+    error.textContent = (failure as Error).message;
+    error.hidden = false;
+  }
+});
 
 const filterForm = document.getElementById("traffic-filter") as HTMLFormElement;
 filterForm.addEventListener("submit", (event: Event) => {

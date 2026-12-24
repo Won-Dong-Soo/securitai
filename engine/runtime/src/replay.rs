@@ -234,6 +234,7 @@ mod tests {
             advanced_ignored: false,
             thresholds: PolicyThresholds::default(),
             matched_rule_ids: vec![],
+            applied_max_decision: None,
         }
     }
 

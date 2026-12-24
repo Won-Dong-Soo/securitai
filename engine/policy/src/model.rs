@@ -131,6 +131,77 @@ impl EventTypePolicy {
     }
 }
 
+/// Explicit opt-in block gate.
+///
+/// By default every model, context, canary, circuit, source-flow and imported
+/// signal contribution stays in the hold band. When this gate is enabled by an
+/// approved policy update, a `hold` decision can be promoted to `block` only
+/// when at least `min_evidence` independent evidence classes are present,
+/// at least one of them is a deterministic anchor (rule, complete 4-stage
+/// behaviour chain or source canary), risk/confidence reach the configured
+/// floors and no earlier policy ceiling caps the event below `block`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockGatePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Independent evidence classes required (2..=6).
+    #[serde(default = "default_block_gate_min_evidence")]
+    pub min_evidence: u8,
+    /// Minimum aggregate risk score required for promotion (0..=100).
+    #[serde(default = "default_block_gate_min_risk")]
+    pub min_risk: f32,
+    /// Minimum aggregate confidence required for promotion (0..=1).
+    #[serde(default = "default_block_gate_min_confidence")]
+    pub min_confidence: f32,
+}
+
+fn default_block_gate_min_evidence() -> u8 {
+    2
+}
+
+fn default_block_gate_min_risk() -> f32 {
+    60.0
+}
+
+fn default_block_gate_min_confidence() -> f32 {
+    0.70
+}
+
+impl Default for BlockGatePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_evidence: default_block_gate_min_evidence(),
+            min_risk: default_block_gate_min_risk(),
+            min_confidence: default_block_gate_min_confidence(),
+        }
+    }
+}
+
+impl BlockGatePolicy {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if !(2..=6).contains(&self.min_evidence) {
+            return Err(PolicyError::invalid(
+                "block_gate",
+                "min_evidence must be within 2..=6 (a single signal never blocks)",
+            ));
+        }
+        if !(0.0..=100.0).contains(&self.min_risk) || !self.min_risk.is_finite() {
+            return Err(PolicyError::invalid(
+                "block_gate",
+                "min_risk must be within 0..=100",
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.min_confidence) || !self.min_confidence.is_finite() {
+            return Err(PolicyError::invalid(
+                "block_gate",
+                "min_confidence must be within 0..=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Premium-only policy adjustments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvancedPolicy {
@@ -216,6 +287,11 @@ pub struct Policy {
     /// Premium adjustments; ignored unless the entitlement allows them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advanced: Option<AdvancedPolicy>,
+    /// Explicit opt-in gate that can promote a corroborated `hold` to `block`.
+    /// Absent or disabled by default, so every existing install keeps the
+    /// hold-only behaviour until an approved policy update turns it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_gate: Option<BlockGatePolicy>,
 }
 
 fn default_http_policy() -> HttpPolicy {
@@ -260,6 +336,7 @@ impl Policy {
                 EventTypePolicy::failure(EventType::SystemBehavior, AllowAndLog),
             ],
             advanced: None,
+            block_gate: None,
         }
     }
 
@@ -282,6 +359,16 @@ impl Policy {
                 return Err(PolicyError::invalid(
                     &self.id,
                     format!("analysis_failure lists {} twice", entry.event_type),
+                ));
+            }
+        }
+        if let Some(gate) = &self.block_gate {
+            gate.validate()
+                .map_err(|error| PolicyError::invalid(&self.id, error.to_string()))?;
+            if gate.enabled && gate.min_confidence < self.thresholds.min_confidence_block {
+                return Err(PolicyError::invalid(
+                    &self.id,
+                    "block_gate.min_confidence must be at least thresholds.min_confidence_block",
                 ));
             }
         }
@@ -375,6 +462,42 @@ mod tests {
             PolicyDecision::Block,
         ));
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn block_gate_is_disabled_by_default_and_validates_bounds() {
+        let policy = Policy::free_default();
+        assert!(policy.block_gate.is_none());
+        let mut policy = Policy::free_default();
+        policy.block_gate = Some(BlockGatePolicy {
+            enabled: true,
+            min_evidence: 1,
+            ..BlockGatePolicy::default()
+        });
+        assert!(policy.validate().is_err());
+        policy.block_gate = Some(BlockGatePolicy {
+            enabled: true,
+            min_evidence: 2,
+            min_risk: 60.0,
+            min_confidence: 0.70,
+        });
+        policy.validate().unwrap();
+        policy.block_gate.as_mut().unwrap().min_confidence = 0.50;
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn block_gate_roundtrips_through_json() {
+        let mut policy = Policy::free_default();
+        policy.block_gate = Some(BlockGatePolicy {
+            enabled: true,
+            min_evidence: 3,
+            min_risk: 65.0,
+            min_confidence: 0.75,
+        });
+        let raw = serde_json::to_string(&policy).unwrap();
+        let parsed: Policy = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.block_gate, policy.block_gate);
     }
 
     #[test]

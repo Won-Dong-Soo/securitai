@@ -148,6 +148,10 @@ A zero-day vulnerability is unknown, but every exploit chain still has to reach 
 
 **Local source context.** `proxy run` can attach the local application source tree so the source-grounded analyzer (`source-context`) knows which routes reach risky sinks (`sql`, `command`, `file`, `template`, `deserialize`). Pass `--app-source <file-or-dir>` explicitly, or let a reverse proxy on a loopback upstream ask `lsof` for the process listening on that port (default) and use its working directory or executable path. `--app-source-port <port>` selects another local listener, and `--no-app-source` turns discovery off. When a request matches a route in a file with a risky sink and the payload carries a marker for that sink category, the analyzer contributes risk 100 with reliability capped at 0.50: a source-only hit can hold (risk 50) but cannot block. Scanning is read-only, files stay local and never appear in events or logs, only route, file and sink category are recorded as evidence. It is a heuristic: sinks are associated at file level, routes are extracted by pattern from common frameworks, and unsupported languages or dynamic routing will not match. Auto-discovery failure is a warning and the proxy continues; an explicit path error stops start-up. Use it as an extra hold signal, not as proof that a request is safe or malicious.
 
+**Explicit corroborated block gate.** By default every model, source-flow, canary, circuit-breaker and imported-signal contribution stays in the hold band. `zeroday block-gate` is an explicit opt-in policy gate: `enable` needs two distinct local accounts plus the configured Argon2id passphrase factor, increments the policy version and writes `block_gate.enable` and `policy.update.approval` audit entries. When enabled, a `hold` becomes a `block` only if all of these hold: the base decision is still `hold`; no analysis failure occurred; no HTTP direction or advanced policy ceiling caps the event below `block`; at least two independent evidence classes are present; at least one is a deterministic anchor (matched rule, complete four-stage `download → execute → persist → exfil` behaviour chain, or source canary route); and aggregate risk/confidence reach `--min-risk`/`--min-confidence` (defaults 60.0 and 0.70, confidence may not be below the policy block-confidence floor). A model (`ai-zeroday`, `ai-http-semantic`, `ai-tcp-semantic`, `ai-smb-structural`), imported hashed signal or tainted source flow is a corroborator only and can never satisfy the gate alone. Promotions carry a `block-gate:` reason, a `block_gate.promote` audit entry and a `BlockGateReport` in the evaluation result; gate blocks are enforced by the HTTP proxy as 403 before upstream contact, by the TCP gateway as a closed flow and by the DNS gateway as NXDOMAIN. `zeroday triage`, `zeroday card`, the dashboard review queue and `zeroday block-gate status` show evidence classes and `[BLOCK-READY]`/`[GATE BLOCK]` state. `disable` returns the install to hold-only behaviour. This is a local policy control, not OS kernel enforcement, and dynamic evidence is not reconstructed by offline replay. See [examples/policy-block-gate.json](examples/policy-block-gate.json) and [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md).
+
+**Operations layer.** Twelve zero-day operations features and their follow-up roadmap sit on top of the engine without weakening its observe-first rules. `zeroday triage` labels recent decisions as observe, review or deterministic, and the dashboard has a review-queue tab with judgment cards and local analyst labels (`zeroday feedback set/list`, `POST /api/feedback`, audited). The circuit breaker persists its per-context chain state in SQLite schema v5 so a restart resumes the download → execute chain. `zeroday map` now adds lightweight route-local data-flow evidence (`tainted_flows`, `reachable`, `flow_sinks`, unsupported-language counts) alongside routes and canaries; reaching a canary path is a bounded hold (a deterministic anchor only under the explicit block gate) and the proxy can answer it locally with `--serve-canary`, with salt rotation via `--rotate-canary-salt`. `proxy run --shadow-patch` evaluates a candidate virtual patch on live traffic in recording-only mode, optionally limited by `--shadow-scope` and `--shadow-client`. `zeroday exposure --advisory-feed` matches an offline, digest/HMAC-verified CVE/VEX feed against the embedded SBOM and flags patches expiring within a window; no online CVE lookup is performed. `zeroday signals publish/fetch/revoke` moves signed, expiring, hash-only bundles and a signed revocation list through a local feed directory, supports `--min-hits`, preview-before-apply and seen-digest deduplication; a matched hash is a corroborator only, never a block anchor. Dual-control patch, policy, renewal and playbook actions accept an optional Argon2id approval-passphrase factor; break-glass removal uses a single-use, time-limited token with post-review (`patch break-glass-issue/remove/list/review`). `zeroday playbook` runs dry-run/approved virtual-patch and hosts-block actions with rollback. `zeroday fuzz` adds deterministic read-only mutation fuzzing with CI gates, `zeroday survival` reports normal/rules-only/restricted mode, and the proxy returns 503 in restricted mode before contacting upstream. `zeroday backup` and `zeroday restore --confirm` validate integrity, schema and the audit chain on a restored copy. See [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md) and [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md) for limits, partial areas and externally blocked platform checks.
+
 **Attack surface scan.** `surface scan` walks the given folders (default: `~/Downloads`, `~/Desktop`, `~/Documents`) and lists high-risk file types: installers and loadable executables, scripts, macro documents, archives, and non-executable file types that carry an execute bit. The scan is read-only: it never deletes, blocks or executes a file. It prints reduction advice and writes an audit entry. Use `--path` to limit the scope and `--limit` to cap findings.
 
 **Virtual patches.** `patch add <rule.json> --ttl-hours N` installs one rule with an expiry (1 to 8760 hours). The rule takes effect in decisions at once, and its installation is audited. Expired patches are removed at engine start-up, every 30 seconds while `agent run` is active, and with `patch expire`. A long-running proxy or TCP gateway keeps the rule until it restarts or `patch expire` runs. `patch list` prints installed patches and `patch remove <id>` removes one now.
@@ -159,6 +163,29 @@ A zero-day vulnerability is unknown, but every exploit chain still has to reach 
 ```bash
 securitai zeroday posture
 securitai zeroday self-check
+securitai zeroday triage --limit 20
+securitai zeroday card <detection_id>
+securitai zeroday map --app-source ~/src/my-app
+securitai zeroday exposure --app-source ~/src/my-app
+securitai zeroday drift
+securitai zeroday redteam
+securitai zeroday survival
+securitai zeroday signals export --out bundle.json --days 7 --key key.bin --min-hits 1
+securitai zeroday signals import bundle.json --key key.bin
+securitai zeroday signals publish --out-dir feed --days 7 --key key.bin --min-hits 2
+securitai zeroday signals fetch --dir feed --key key.bin --apply
+securitai zeroday feedback set <detection_id> --label confirmed_threat --analyst alice
+securitai zeroday approval status
+securitai zeroday block-gate status
+securitai zeroday block-gate enable --min-evidence 2 --min-risk 60 --min-confidence 0.70 --by alice --second bob
+securitai zeroday block-gate disable --by alice --second bob
+securitai zeroday playbook run-patch candidate-rule.json --by alice --second bob --dry-run
+securitai zeroday fuzz --iterations 64 --seed 20261224 --min-recall 0.70 --fail-on-benign-block
+securitai patch lab candidate-rule.json --events 200
+securitai patch add candidate-rule.json --ttl-hours 24 --by alice --second bob
+securitai patch break-glass-issue <rule_id> --operator root --reason "emergency"
+securitai zeroday backup --out backup.db
+securitai zeroday restore backup.db --to restored.db --confirm
 
 # Read-only attack surface review of downloads and documents
 securitai surface scan --path ~/Downloads --path ~/Documents
@@ -430,6 +457,14 @@ Securitai is an evolving project. Observe-only endpoint mode is not a replacemen
 - [x] Virtual patches with TTL (`patch`)
 - [x] Offline CycloneDX SBOM (`sbom`)
 - [x] Administrator-gated resolver block (`privileged hosts-block`)
+- [x] Three-colour triage queue and analyst judgment cards (`zeroday triage/card`)
+- [x] Source API map, route priorities and canary routes (`zeroday map`)
+- [x] Virtual-patch shadow lab (`patch lab`)
+- [x] Behaviour circuit breaker and hybrid drift monitor (`zeroday drift`)
+- [x] Explicit corroborated block gate with dual-control enable/disable (`zeroday block-gate`)
+- [x] Hashed zero-day signal bundles with preview/apply and HMAC (`zeroday signals`)
+- [x] Dual-control patch/policy approval and elevated break-glass removal
+- [x] Read-only local red-team harness and defense survival budget (`zeroday redteam/survival`)
 - [ ] Privileged vault daemon (root, signed and notarised)
 - [ ] MFA-backed dual approval
 - [ ] Detection accuracy evaluation on real traffic
@@ -466,6 +501,8 @@ Security changes must prioritise correctness, reliability and transparency.
 - [docs/RULES.md](docs/RULES.md) — rule format, operators and integrity
 - [docs/API.md](docs/API.md) — Rust API, CLI and dashboard HTTP API
 - [docs/PHASES.md](docs/PHASES.md) — Phase 0–9 status
+- [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md) — zero-day operations implementation status and limits
+- [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md) — verified CI gates and externally blocked platform checks
 - [models/README.md](models/README.md) — model files, serving paths and metrics
 
 ## License

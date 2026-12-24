@@ -69,6 +69,9 @@ pub struct ZeroDayMetrics {
     pub source_context_active: bool,
     pub hold_threshold: f32,
     pub min_confidence_block: f32,
+    /// True when the explicit corroborated block gate is enabled in policy.
+    pub block_gate_enabled: bool,
+    pub block_gate_configured: bool,
     pub fleet_blocked_hashes: usize,
     pub containment_total: usize,
     pub containment_open: usize,
@@ -221,6 +224,24 @@ pub(crate) fn posture(
             "local application source context is active: {} (source-grounded hits hold, never block)",
             context.summary()
         ));
+        trigger_controls.push(
+            "the source map exposes route priorities and deterministic canary routes; canary hits are bounded holds"
+                .to_string(),
+        );
+    }
+    trigger_controls.push(
+        "three-colour triage, analyst judgment cards, behaviour circuit breaker, hybrid drift monitor and imported hashed signals contribute review context or bounded holds"
+            .to_string(),
+    );
+    match policy.block_gate.as_ref() {
+        Some(gate) if gate.enabled => trigger_controls.push(format!(
+            "explicit block gate is ENABLED: a hold with >= {} independent evidence classes, a deterministic anchor (rule, full 4-stage chain or canary), risk >= {:.1} and confidence >= {:.2} can become block",
+            gate.min_evidence, gate.min_risk, gate.min_confidence
+        )),
+        _ => trigger_controls.push(
+            "explicit block gate is disabled: model, source-flow, canary, circuit, signal and drift evidence remain hold-only"
+                .to_string(),
+        ),
     }
     let mut trigger_gaps = Vec::new();
     if !ai_active {
@@ -377,6 +398,8 @@ pub(crate) fn posture(
             source_context_active: engine.source_context_active(),
             hold_threshold: policy.thresholds.hold_max,
             min_confidence_block: policy.thresholds.min_confidence_block,
+            block_gate_enabled: policy.block_gate.as_ref().is_some_and(|gate| gate.enabled),
+            block_gate_configured: policy.block_gate.is_some(),
             fleet_blocked_hashes: blocked_hashes,
             containment_total: containment.total,
             containment_open,

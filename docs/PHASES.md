@@ -89,3 +89,20 @@
 6. **Windows 실행 검증**: 실제 Windows에서 `tasklist` 출력·FSEvents 동등 동작 확인. 부모 PID가 필요하면 `Get-CimInstance Win32_Process`로 교체.
 7. **감사 핀 운용**: 사이드카 삭제가 의심될 때의 복구 절차(운영자 승인 후 재고정)를 CLI로 제공.
 8. **릴리스 서명 키**: `SECURITAI_LICENSE_PUBKEY`, `SECURITAI_UPDATE_PUBKEY`를 넣은 릴리스 빌드와 키 관리 절차.
+
+
+## 제로데이 운영 계층 (확장 완료)
+
+12개 구상과 후속 로드맵 13개 항목을 구현했습니다. 항목별 상태·한계·외부 차단은 `docs/ZERODAY_ROADMAP.md`, 릴리스 검증 현황은 `docs/RELEASE_VERIFICATION.md`에 있습니다.
+
+- `zeroday triage/card/feedback`: 3색 보류 큐, 판결 카드, 로컬 분석가 라벨(감사 기록) 및 대시보드 검토 큐 탭.
+- `zeroday map/exposure`: 라우트·경량 데이터 흐름·미지원 확장자 보고, 카나리 경로, 가상 패치 만료 알림, 오프라인 자문 피드 SBOM 매칭.
+- `patch lab`, `patch add/renew`, `proxy run --shadow-patch/--shadow-scope/--shadow-client`: 저장 이벤트 실험과 실트래픽 섀도 평가(판정 불변).
+- 영속 회로 차단기(schema v5 `circuit_state`, 재시작 복원)와 하이브리드 드리프트 권고.
+- `zeroday signals export/import/publish/fetch/revoke`: 해시 전용 서명 번들·철회 목록, `--min-hits`, 미리보기/적용 분리, 로컬 디렉터리 피드.
+- `zeroday approval` Argon2id 패스프레이즈 요소, `patch break-glass-issue/remove/list/review` 단일 사용 토큰·사후 검토, `zeroday playbook` dry-run/실행/롤백.
+- `zeroday fuzz` 결정론적 읽기 전용 변이 퍼징과 CI 게이트, `zeroday redteam` 회귀 하네스.
+- `zeroday block-gate status/enable/disable`: 이인 승인(+패스프레이즈) 후 독립 증거 2종 이상과 결정론적 앵커가 갖춰진 hold만 block으로 승격하는 명시적 게이트. `triage/card`, 대시보드, 프록시 403, 감사·policy 버전·백업에 연결.
+- `proxy run --serve-canary --rotate-canary-salt`, 제한 생존 모드 503 게이트, `zeroday backup` / `zeroday restore --confirm` 감사 체인 검증 복원.
+
+검증: `securitai-policy` 26개, `securitai-runtime` 라이브러리 92개, `integration_pipeline` 33개, `zeroday_ops` 10개, 프록시 `zeroday_ops` 3개, 대시보드 8개 통과. `scripts/ci-gates.sh`가 fmt·전체 타깃 check·테스트·redteam·fuzz 게이트·백업/복원을 실행합니다. macOS Endpoint Security/Network Extension entitlement, 공증, Windows 실제 실행, 릴리스 서명 키는 이 호스트에서 검증할 수 없어 외부 차단으로 기록했습니다.

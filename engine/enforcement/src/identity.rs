@@ -64,6 +64,76 @@ pub fn verify_approvers(first: &str, second: &str) -> Result<(u32, u32), String>
     }
 }
 
+/// Hashes an approval passphrase with Argon2id and a random 16-byte salt.
+/// Format: `v1$<salt_hex>$<hash_hex>`. The passphrase itself is never stored.
+pub fn hash_approval_passphrase(passphrase: &str) -> Result<String, String> {
+    if passphrase.len() < 8 {
+        return Err("approval passphrase must be at least 8 characters".to_string());
+    }
+    if passphrase.len() > 256 {
+        return Err("approval passphrase must be at most 256 bytes".to_string());
+    }
+    let salt_bytes = *uuid::Uuid::new_v4().as_bytes();
+    let params = argon2::Params::new(19_456, 2, 1, Some(32))
+        .map_err(|error| format!("argon2 parameters: {error}"))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon
+        .hash_password_into(passphrase.as_bytes(), &salt_bytes, &mut out)
+        .map_err(|error| format!("argon2 hash failed: {error}"))?;
+    Ok(format!(
+        "v1${}${}",
+        securitai_core::hash::to_hex(&salt_bytes),
+        securitai_core::hash::to_hex(&out)
+    ))
+}
+
+/// Verifies a passphrase against a stored `v1$salt$hash` value in constant time.
+pub fn verify_approval_passphrase(stored: &str, passphrase: &str) -> bool {
+    let mut parts = stored.split('$');
+    if parts.next() != Some("v1") {
+        return false;
+    }
+    let (Some(salt_hex), Some(hash_hex), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(salt), Ok(expected)) = (
+        decode_hex_fixed::<16>(salt_hex),
+        decode_hex_fixed::<32>(hash_hex),
+    ) else {
+        return false;
+    };
+    let Ok(params) = argon2::Params::new(19_456, 2, 1, Some(32)) else {
+        return false;
+    };
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    if argon
+        .hash_password_into(passphrase.as_bytes(), &salt, &mut out)
+        .is_err()
+    {
+        return false;
+    }
+    out.iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+        == 0
+}
+
+fn decode_hex_fixed<const N: usize>(value: &str) -> Result<[u8; N], ()> {
+    if value.len() != N * 2 {
+        return Err(());
+    }
+    let mut out = [0u8; N];
+    let bytes = value.as_bytes();
+    for (index, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[index * 2] as char).to_digit(16).ok_or(())?;
+        let lo = (bytes[index * 2 + 1] as char).to_digit(16).ok_or(())?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

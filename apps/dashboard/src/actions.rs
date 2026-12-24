@@ -208,6 +208,51 @@ fn about_ko(name: &str) -> Option<&'static str> {
         "update apply" => "스테이징된 아티팩트를 검증하고 교체합니다.",
         "update rollback" => "이전 바이너리로 복구합니다.",
         "update sign-dev" => "개발 키로 매니페스트를 생성합니다(테스트 전용).",
+        "policy set" => "정책 JSON을 두 계정(+패스프레이즈) 승인 후 저장합니다.",
+        "sbom" => "내장 Cargo.lock에서 CycloneDX SBOM JSON을 생성합니다.",
+        "surface scan" => "로컬 폴더의 읽기 전용 공격 표면 인벤토리를 만듭니다.",
+        "privileged status" => "관리자 권한과 사용 가능한 시스템 제어를 표시합니다.",
+        "privileged hosts-block" => "관리자 권한으로 hosts 파일에 표시된 도메인 차단을 추가합니다.",
+        "privileged hosts-unblock" => "관리자 권한으로 hosts 파일의 차단 표시를 제거합니다.",
+        "patch add" => "시간 제한 가상 패치를 설치합니다(선택적 이인 승인).",
+        "patch renew" => "두 계정(+패스프레이즈) 승인 후 가상 패치 TTL을 연장합니다.",
+        "patch lab" => "후보 가상 패치를 저장 이벤트에 섀도 재생합니다(설치 없음).",
+        "patch list" => "설치된 가상 패치와 만료 시각을 표시합니다.",
+        "patch remove" => "가상 패치 규칙을 제거합니다.",
+        "patch expire" => "TTL이 지난 가상 패치를 만료 처리합니다.",
+        "patch break-glass-issue" => "관리자 권한으로 단일 사용 브레이크글래스 토큰을 발급합니다.",
+        "patch break-glass-remove" => "단일 사용 토큰으로 가상 패치를 긴급 제거합니다(관리자 권한).",
+        "patch break-glass-list" => "브레이크글래스 토큰과 사후 검토 상태를 나열합니다.",
+        "patch break-glass-review" => "사용한 브레이크글래스 토큰의 사후 검토를 기록합니다.",
+        "zeroday posture" => "제로데이 불변 조건 6단계의 통제와 공백을 표시합니다.",
+        "zeroday self-check" => "고정 프로브 10건을 읽기 전용으로 재생해 불변 조건을 확인합니다.",
+        "zeroday triage" => "최근 결정을 관찰·검토·결정적 3색으로 분류해 표시합니다.",
+        "zeroday card" => "탐지 하나의 근거·규칙·감사·권고·피드백을 판결 카드로 표시합니다.",
+        "zeroday map" => "소스 라우트·sink 우선순위·데이터 흐름·카나리 경로를 표시합니다.",
+        "zeroday exposure" => "노출 우선순위·가상 패치 만료 알림·오프라인 자문 매칭을 표시합니다.",
+        "zeroday drift" => "하이브리드 모델 불일치와 상태별 권고를 표시합니다.",
+        "zeroday redteam" => "고정 공격/정상 코퍼스로 읽기 전용 회귀 평가를 실행합니다.",
+        "zeroday fuzz" => "결정론적 변이 퍼징을 읽기 전용으로 실행하고 게이트를 적용합니다.",
+        "zeroday survival" => "방어 시간 예산과 오프라인 생존 모드를 표시합니다.",
+        "zeroday block-gate status" => "명시적 블록 게이트 설정과 최근 게이트 차단을 표시합니다.",
+        "zeroday block-gate enable" => "이인 승인(+패스프레이즈) 후 블록 게이트를 켭니다.",
+        "zeroday block-gate disable" => "이인 승인(+패스프레이즈) 후 블록 게이트를 끕니다.",
+        "zeroday backup" => "SQLite 데이터베이스를 오프라인 백업 파일로 복사합니다.",
+        "zeroday restore" => "백업을 검증하고 새 데이터베이스 파일로 복원합니다.",
+        "zeroday approval set-passphrase" => "Argon2id 해시로 승인 패스프레이즈 요소를 설정합니다.",
+        "zeroday approval clear-passphrase" => "승인 패스프레이즈 요소를 제거합니다.",
+        "zeroday approval status" => "승인 패스프레이즈 설정과 대기 중 사후 검토를 표시합니다.",
+        "zeroday feedback set" => "탐지 하나에 분석가 라벨을 기록하고 감사 로그를 남깁니다.",
+        "zeroday feedback list" => "최근 분석가 라벨과 라벨별 집계를 표시합니다.",
+        "zeroday playbook run-patch" => "승인 후 가상 패치 플레이북을 실행하거나 dry-run 합니다.",
+        "zeroday playbook run-hosts-block" => "승인 후 hosts 차단 플레이북을 실행하거나 dry-run 합니다.",
+        "zeroday playbook list" => "승인된 플레이북 실행 기록을 나열합니다.",
+        "zeroday playbook rollback" => "활성 플레이북 실행을 롤백합니다.",
+        "zeroday signals export" => "해시 지표와 서명·만료를 담은 신호 번들을 내보냅니다.",
+        "zeroday signals import" => "신호 번들을 검증하고 미리보기 후 선택적으로 적용합니다.",
+        "zeroday signals publish" => "서명된 신호 번들을 로컬 피드 디렉터리에 게시합니다.",
+        "zeroday signals fetch" => "로컬 피드의 번들·철회 목록을 검증하고 선택적으로 적용합니다.",
+        "zeroday signals revoke" => "해시 지표를 철회하고 서명 철회 목록을 게시합니다.",
         _ => return None,
     })
 }
@@ -613,9 +658,14 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("게이트웨이"));
+        let missing: Vec<&str> = actions
+            .iter()
+            .filter(|spec| spec.about_ko.is_none())
+            .map(|spec| spec.name.as_str())
+            .collect();
         assert!(
-            actions.iter().all(|spec| spec.about_ko.is_some()),
-            "every command needs a Korean description for the dashboard"
+            missing.is_empty(),
+            "every command needs a Korean description for the dashboard: {missing:?}"
         );
     }
 

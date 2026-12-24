@@ -9,7 +9,7 @@
 // fragment is removed so the token never reaches the server, a log or a
 // Referer header.
 const TOKEN_KEY = "securitai.dashboard.token";
-const TABS = ["overview", "traffic", "detail", "models", "actions"];
+const TABS = ["overview", "traffic", "triage", "detail", "models", "actions"];
 function bootstrapToken() {
     const params = new URLSearchParams(location.hash.replace(/^#/, ""));
     if (params.has("token")) {
@@ -24,6 +24,7 @@ const tabButtons = Array.from(document.querySelectorAll(".tab"));
 const state = {
     tab: "overview",
     selected: null,
+    judgment: null,
     filter: { host: "", decision: "", status: "" },
 };
 function setBanner(message, isError = false) {
@@ -117,6 +118,8 @@ async function loadTab() {
             await loadOverview();
         else if (state.tab === "traffic")
             await loadTraffic();
+        else if (state.tab === "triage")
+            await loadTriage();
         else if (state.tab === "detail")
             await loadDetail();
         else if (state.tab === "models")
@@ -200,6 +203,99 @@ async function loadOverview() {
     const diagnosticNode = document.getElementById("diagnostics");
     if (diagnosticNode)
         diagnosticNode.textContent = JSON.stringify(diagnostics, null, 2);
+}
+
+function selectJudgment(id) {
+    state.judgment = id;
+    void loadJudgmentCard();
+}
+async function loadTriage() {
+    const data = await api("/api/triage?limit=50");
+    setText("triage-total", data.total);
+    setText("triage-review", data.counts.review);
+    setText("triage-deterministic", data.counts.deterministic);
+    setText("triage-observe", data.counts.observe);
+    const body = document.getElementById("triage-rows");
+    body.replaceChildren();
+    if (data.items.length === 0) {
+        body.append(emptyRow(8, "검토할 항목이 없습니다. 이벤트가 평가되면 여기에 표시됩니다."));
+        return;
+    }
+    for (const item of data.items) {
+        const row = document.createElement("tr");
+        row.className = "clickable";
+        row.tabIndex = 0;
+        row.title = "판결 카드 보기";
+        fillRow(row, [
+            formatTime(item.decided_at),
+            item.decision,
+            item.tier,
+            Number(item.risk_score).toFixed(2),
+            item.event_type,
+            item.summary,
+            `${item.recommended_action}${item.block_gate ? " [게이트 차단]" : item.block_ready ? " [차단 준비]" : ""}`,
+            item.feedback_label ?? "—",
+        ]);
+        colorDecision(row.children[1], item.decision);
+        const open = () => selectJudgment(item.detection_id);
+        row.addEventListener("click", open);
+        row.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                open();
+            }
+        });
+        body.append(row);
+    }
+}
+async function loadJudgmentCard() {
+    const empty = document.getElementById("card-empty");
+    const content = document.getElementById("card-content");
+    if (!state.judgment) {
+        empty.hidden = false;
+        content.hidden = true;
+        return;
+    }
+    const card = await api(`/api/judgment/${encodeURIComponent(state.judgment)}`);
+    empty.hidden = true;
+    content.hidden = false;
+    const meta = document.getElementById("card-meta");
+    meta.replaceChildren();
+    addMeta(meta, "탐지 ID", card.detection_id, true);
+    addMeta(meta, "시각", formatTime(card.decided_at));
+    addMeta(meta, "결정", card.decision);
+    const tier = typeof card.tier === "string" ? card.tier : card.tier.tier;
+    addMeta(meta, "등급", typeof card.tier === "string"
+        ? tier
+        : `${tier}${card.tier.block_gate ? " · block gate" : ""}`);
+    addMeta(meta, "위험도", Number(card.risk_score).toFixed(2));
+    addMeta(meta, "신뢰도", Number(card.confidence).toFixed(2));
+    addMeta(meta, "불확실성", Number(card.uncertainty).toFixed(2));
+    addMeta(meta, "분석 출처", card.analysis_source);
+    addMeta(meta, "규칙", card.matched_rule_ids.join(", ") || "없음");
+    addMeta(meta, "권고", card.recommended_action);
+    addMeta(meta, "블록 게이트", card.block_readiness
+        ? `${card.block_readiness.eligible ? "준비됨" : "미충족"} · ${card.block_readiness.evidence_classes.join(", ") || "증거 없음"}`
+        : "—");
+    addMeta(meta, "이벤트", `${card.event_type}: ${card.event_summary}`);
+    const detail = document.getElementById("card-detail");
+    detail.textContent = JSON.stringify({
+        reason: card.reason,
+        evidence: card.evidence,
+        review_steps: card.review_steps,
+        source_grounding: card.source_grounding ?? null,
+        block_readiness: card.block_readiness ?? null,
+        feedback: card.feedback ?? null,
+    }, null, 2);
+    if (card.feedback) {
+        const label = document.getElementById("feedback-label");
+        label.value = card.feedback.label;
+        const analyst = document.getElementById("feedback-analyst");
+        if (!analyst.value)
+            analyst.value = card.feedback.analyst;
+        const note = document.getElementById("feedback-note");
+        note.value = card.feedback.note;
+    }
 }
 async function loadTraffic() {
     const params = new URLSearchParams({ limit: "50" });
@@ -701,6 +797,29 @@ document.getElementById("action-form").addEventListener("submit", async (event) 
 for (const button of tabButtons) {
     button.addEventListener("click", () => showTab(button.dataset.tab));
 }
+
+const feedbackForm = document.getElementById("feedback-form");
+feedbackForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!state.judgment)
+        return;
+    const error = document.getElementById("feedback-error");
+    error.hidden = true;
+    try {
+        await post("/api/feedback", {
+            detection_id: state.judgment,
+            label: document.getElementById("feedback-label").value,
+            analyst: document.getElementById("feedback-analyst").value.trim(),
+            note: document.getElementById("feedback-note").value.trim(),
+        });
+        await loadJudgmentCard();
+        await loadTriage();
+    }
+    catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+    }
+});
 const filterForm = document.getElementById("traffic-filter");
 filterForm.addEventListener("submit", (event) => {
     event.preventDefault();

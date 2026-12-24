@@ -379,3 +379,58 @@ pub struct StorageStats {
     pub transactions: usize,
     pub stored_bodies: usize,
 }
+
+/// Analyst disposition stored next to a detection (local feedback only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalystFeedbackRecord {
+    pub detection_id: String,
+    /// `confirmed_threat`, `false_positive` or `needs_more_info`.
+    pub label: String,
+    pub note: String,
+    pub analyst: String,
+    pub created_at: i64,
+}
+
+/// A time-limited break-glass token grant. The token hash is never returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BreakGlassTokenRecord {
+    pub token_id: String,
+    pub patch_id: String,
+    pub operator: String,
+    pub reason: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub used_at: Option<i64>,
+    pub used_operator: Option<String>,
+    pub used_reason: Option<String>,
+    /// `unused`, `pending` (used, post-review required), `reviewed` or `expired`.
+    pub review_status: String,
+    pub reviewed_by: Option<String>,
+    pub reviewed_at: Option<i64>,
+    pub review_note: Option<String>,
+}
+
+/// Persistent behaviour-chain state for one context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CircuitStateRecord {
+    pub context_key: String,
+    pub stages: Vec<String>,
+    pub last_seen: i64,
+    pub updated_at: i64,
+}
+
+/// One approved response playbook run that can be inspected and rolled back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlaybookRunRecord {
+    pub run_id: String,
+    pub action: String,
+    pub target: String,
+    pub status: String,
+    pub detail_json: String,
+    pub created_at: i64,
+    pub created_by: String,
+    pub second_approver: String,
+    pub rolled_back_at: Option<i64>,
+    pub rolled_back_by: Option<String>,
+    pub rollback_reason: Option<String>,
+}

@@ -3,6 +3,7 @@
 //! These tests exercise the real engine over a real SQLite database; only the
 //! inputs and the enforcement layer are simulated. No malware is executed.
 
+use securitai_core::{EventSource, EventType, SecurityEvent};
 use securitai_licensing::LicenseState;
 use securitai_policy::PolicyDecision;
 use securitai_runtime::{EngineConfig, InvariantStatus, SecurityEngine};
@@ -707,4 +708,341 @@ fn source_context_holds_a_grounded_request_without_rules_and_reports_in_posture(
         .iter()
         .any(|control| control.contains("source context")));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn source_canary_holds_without_a_rule_and_never_blocks() {
+    let workspace = TestWorkspace::new("canary");
+    let mut config = workspace.config();
+    config.no_ai = true;
+    let engine = SecurityEngine::bootstrap(config).unwrap();
+    let root = workspace.path().join("source");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/app.py"),
+        "@app.get(\"/search\")\ndef search(q):\n    return render_template('search.html', q=q)\n",
+    )
+    .unwrap();
+    let context = securitai_runtime::SourceContext::analyze(&root).unwrap();
+    let canary = context
+        .canaries()
+        .into_iter()
+        .next()
+        .expect("a canary route");
+    engine.enable_source_context(context).unwrap();
+
+    let event = SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
+        .with_feature("method", "GET")
+        .with_feature("path", canary.path.clone())
+        .with_feature("url", format!("https://example.test{}", canary.path));
+    let result = engine.evaluate(&event).unwrap();
+    assert!(result.outcome.matched_rule_ids.is_empty());
+    let contribution = result
+        .assessment
+        .contributions
+        .iter()
+        .find(|entry| entry.analyzer == "source-canary")
+        .expect("canary signal must contribute");
+    assert_eq!(contribution.risk_score, 61.0);
+    assert!(contribution.weight <= 0.80);
+    assert_eq!(result.decision(), PolicyDecision::Hold);
+    assert!(result.assessment.risk_score < 80.0);
+    assert!(result.assessment.analysis_source.contains("source-canary"));
+}
+
+#[test]
+fn behaviour_chain_breaker_holds_after_download_and_execute() {
+    let workspace = TestWorkspace::new("circuit");
+    let mut config = workspace.config();
+    config.no_ai = true;
+    let engine = SecurityEngine::bootstrap(config).unwrap();
+    let download = SecurityEvent::new(EventSource::Endpoint, EventType::FileCreated)
+        .with_context_id("ctx-it-chain")
+        .with_feature("path", "/Users/example/Downloads/update.sh");
+    let first = engine.evaluate(&download).unwrap();
+    assert!(!first
+        .assessment
+        .contributions
+        .iter()
+        .any(|entry| entry.analyzer == "circuit-breaker"));
+
+    let execute = SecurityEvent::new(EventSource::Endpoint, EventType::ProcessExecution)
+        .with_context_id("ctx-it-chain")
+        .with_feature("path", "/bin/sh");
+    let second = engine.evaluate(&execute).unwrap();
+    let contribution = second
+        .assessment
+        .contributions
+        .iter()
+        .find(|entry| entry.analyzer == "circuit-breaker")
+        .expect("the chain breaker must contribute");
+    assert_eq!(contribution.risk_score, 62.0);
+    assert!(second.assessment.risk_score <= 79.0);
+    assert_eq!(second.decision(), PolicyDecision::Hold);
+    assert!(second
+        .assessment
+        .analysis_source
+        .contains("circuit-breaker"));
+    assert!(second
+        .assessment
+        .evidence
+        .iter()
+        .any(|evidence| evidence.origin == "circuit-breaker:chain"));
+    let report = engine.circuit_report();
+    assert!(report.breaches_total >= 1);
+    assert!(report
+        .recent_breaches
+        .iter()
+        .any(|breach| breach.trigger_stage == "execute"));
+}
+
+#[test]
+fn signal_bundle_export_preview_apply_and_persistence() {
+    let producer = TestWorkspace::new("signals-a");
+    let source_engine = producer.engine();
+    let attack = http_event("id=1' union select password from users");
+    let blocked = source_engine.evaluate(&attack).unwrap();
+    assert_eq!(blocked.decision(), PolicyDecision::Block);
+    let key = b"integration-signal-key";
+    let bundle = source_engine.export_signal_bundle(7, Some(key)).unwrap();
+    assert!(bundle.signature.is_some());
+    assert!(!bundle.items.is_empty());
+    let raw = serde_json::to_string(&bundle).unwrap();
+
+    let consumer = TestWorkspace::new("signals-b");
+    let mut config = consumer.config();
+    config.no_ai = true;
+    let engine = SecurityEngine::bootstrap(config.clone()).unwrap();
+    let baseline = engine.evaluate(&attack).unwrap();
+    assert!(!baseline
+        .assessment
+        .analysis_source
+        .contains("signal-exchange"));
+
+    let mut tampered = bundle.clone();
+    tampered.items.clear();
+    assert!(engine
+        .import_signal_bundle(&serde_json::to_string(&tampered).unwrap(), Some(key), false)
+        .is_err());
+    assert!(engine
+        .import_signal_bundle(&raw, Some(b"wrong-key"), false)
+        .is_err());
+
+    let preview = engine.import_signal_bundle(&raw, Some(key), false).unwrap();
+    assert!(!preview.applied);
+    assert!(preview.signed);
+    assert_eq!(preview.items, bundle.items.len());
+    assert_eq!(engine.signal_status().items, 0);
+
+    let applied = engine.import_signal_bundle(&raw, Some(key), true).unwrap();
+    assert!(applied.applied);
+    assert!(engine.signal_status().active);
+    assert_eq!(engine.signal_status().items, bundle.items.len());
+    let matched = engine.evaluate(&attack).unwrap();
+    let contribution = matched
+        .assessment
+        .contributions
+        .iter()
+        .find(|entry| entry.analyzer == "signal-exchange")
+        .expect("imported signal must contribute on a matching event");
+    assert_eq!(contribution.risk_score, 58.0);
+    assert!(matched.assessment.risk_score <= 100.0);
+    assert!(matched
+        .assessment
+        .analysis_source
+        .contains("signal-exchange"));
+
+    drop(engine);
+    let reopened = SecurityEngine::bootstrap(config).unwrap();
+    assert!(reopened.signal_status().active);
+    assert_eq!(reopened.signal_status().items, bundle.items.len());
+}
+
+#[cfg(unix)]
+fn two_local_accounts() -> (String, String) {
+    use securitai_enforcement::identity::uid_of;
+    let candidate = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "root".to_string());
+    let first = if uid_of(&candidate).is_some() {
+        candidate
+    } else {
+        "root".to_string()
+    };
+    let first_uid = uid_of(&first);
+    for name in ["nobody", "daemon", "bin", "root"] {
+        if let Some(uid) = uid_of(name) {
+            if Some(uid) != first_uid {
+                return (first, name.to_string());
+            }
+        }
+    }
+    panic!("no second local account is available for the test");
+}
+
+#[cfg(not(unix))]
+fn two_local_accounts() -> (String, String) {
+    ("tester".to_string(), "reviewer".to_string())
+}
+
+fn sample_patch_rule() -> securitai_rules::Rule {
+    let json = r#"[{
+        "id": "it.approved.patch",
+        "name": "Approved test patch",
+        "event_types": ["file_created"],
+        "conditions": [{"field": "features.path", "op": "equals", "value": "/tmp/approved-test"}],
+        "risk_score": 70,
+        "action": "review"
+    }]"#;
+    securitai_rules::load_rules(json)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn virtual_patch_dual_approval_and_break_glass_guards() {
+    let workspace = TestWorkspace::new("approval");
+    let engine = workspace.engine();
+    assert!(engine
+        .install_virtual_patch_with_approval(
+            sample_patch_rule(),
+            24,
+            "securitai-no-such-account",
+            "root"
+        )
+        .is_err());
+    assert!(engine.list_virtual_patches().unwrap().is_empty());
+
+    let (first, second) = two_local_accounts();
+    let patch = engine
+        .install_virtual_patch_with_approval(sample_patch_rule(), 24, &first, &second)
+        .unwrap();
+    assert_eq!(patch.rule_id, "it.approved.patch");
+    assert!(engine
+        .list_virtual_patches()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.rule_id == "it.approved.patch"));
+    let audit = engine.storage().list_audit(50).unwrap();
+    assert!(audit
+        .iter()
+        .any(|entry| entry.action == "rule.virtual_patch.approval"));
+
+    let mut policy = securitai_policy::Policy::free_default();
+    policy.version += 1;
+    assert!(engine
+        .save_policy_with_approval(policy.clone(), "securitai-no-such-account", "root")
+        .is_err());
+    engine
+        .save_policy_with_approval(policy, &first, &second)
+        .unwrap();
+    let audit = engine.storage().list_audit(50).unwrap();
+    assert!(audit
+        .iter()
+        .any(|entry| entry.action == "policy.update.approval"));
+
+    if !securitai_enforcement::is_elevated() {
+        let error = engine
+            .break_glass_remove_virtual_patch(
+                "it.approved.patch",
+                &first,
+                "integration test emergency removal",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("administrator rights"), "{error}");
+        assert!(!engine.list_virtual_patches().unwrap().is_empty());
+    } else {
+        // Elevated path: a time-limited, single-use token is required and the
+        // removal leaves a pending post-review item.
+        assert!(engine
+            .break_glass_remove_virtual_patch(
+                "it.approved.patch",
+                &first,
+                "integration test emergency removal",
+            )
+            .is_err());
+        let grant = engine
+            .issue_break_glass_token(
+                "it.approved.patch",
+                &first,
+                "integration test emergency removal",
+                15,
+            )
+            .unwrap();
+        let removed = engine
+            .break_glass_remove_virtual_patch_with_token(
+                "it.approved.patch",
+                &first,
+                "integration test emergency removal",
+                &grant.token,
+            )
+            .unwrap();
+        assert_eq!(removed.review_status, "pending");
+        assert!(engine.list_virtual_patches().unwrap().is_empty());
+        assert!(engine
+            .break_glass_remove_virtual_patch_with_token(
+                "it.approved.patch",
+                &first,
+                "reuse",
+                &grant.token,
+            )
+            .is_err());
+        let reviewed = engine
+            .review_break_glass_token(&grant.token_id, &second, "post-incident review")
+            .unwrap();
+        assert_eq!(reviewed.review_status, "reviewed");
+        let audit = engine.storage().list_audit(50).unwrap();
+        assert!(audit
+            .iter()
+            .any(|entry| entry.action == "rule.virtual_patch.break_glass"));
+    }
+}
+
+#[test]
+fn exposure_map_includes_patch_expiry_and_sbom_without_cve_claims() {
+    let workspace = TestWorkspace::new("exposure");
+    let engine = workspace.engine();
+    let patch = engine
+        .install_virtual_patch(sample_patch_rule(), 12)
+        .unwrap();
+    assert_eq!(patch.rule_id, "it.approved.patch");
+    let report = engine.exposure_map().unwrap();
+    assert!(report.source_context.is_none());
+    assert_eq!(report.virtual_patches.len(), 1);
+    assert_eq!(report.virtual_patches[0].rule_id, "it.approved.patch");
+    assert!(!report.virtual_patches[0].expired);
+    assert!(report.virtual_patches[0].hours_remaining > 0.0);
+    assert!(report.sbom.components > 0);
+    assert!(report
+        .limitations
+        .iter()
+        .any(|item| item.contains("no CVE")));
+    assert!(report
+        .limitations
+        .iter()
+        .any(|item| item.contains("source context is not attached")));
+}
+
+#[test]
+fn drift_monitor_observes_zero_day_contributions_in_the_real_pipeline() {
+    let workspace = TestWorkspace::new("drift");
+    let engine = workspace.engine();
+    engine
+        .evaluate(&http_event("id=1' union select password from users"))
+        .unwrap();
+    engine.evaluate(&http_event("q=hello+world")).unwrap();
+    let report = engine.drift_report();
+    assert!(
+        report.observations >= 2,
+        "expected zero-day detail observations, got {:?}",
+        report
+    );
+    assert!(report.window >= report.observations);
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.contains("does not change")));
 }

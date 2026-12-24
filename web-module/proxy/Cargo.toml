@@ -24,5 +24,6 @@ rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 thiserror = "2"
 
 [dev-dependencies]
+securitai-enforcement.workspace = true
 securitai-tests = { path = "../../tests" }
 securitai-rules.workspace = true

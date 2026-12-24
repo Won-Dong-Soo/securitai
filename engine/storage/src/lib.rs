@@ -20,9 +20,10 @@ pub mod transactions;
 pub use audit::{AuditChainStatus, AuditEntry, AuditPin};
 pub use export::ExportSummary;
 pub use records::{
-    ContainmentRecord, ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation,
-    DecisionFilter, DetectionRecord, DeviceInfo, FleetBlockedHash, HttpMessageRecord,
-    IncidentRecord, LicenseCacheEntry, ModelInferenceRecord, ModelRegistryEntry,
+    AnalystFeedbackRecord, BreakGlassTokenRecord, CircuitStateRecord, ContainmentRecord,
+    ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation, DecisionFilter,
+    DetectionRecord, DeviceInfo, FleetBlockedHash, HttpMessageRecord, IncidentRecord,
+    LicenseCacheEntry, ModelInferenceRecord, ModelRegistryEntry, PlaybookRunRecord,
     QuarantinedFileRecord, RecentDecision, RecoveryMetrics, StorageStats, StoredDetection,
     StoredEvent, TransactionFilter, TransactionRecord, TransactionSummary, VirtualPatchRecord,
 };

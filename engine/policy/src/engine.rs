@@ -20,6 +20,9 @@ pub struct PolicyOutcome {
     pub advanced_ignored: bool,
     pub thresholds: PolicyThresholds,
     pub matched_rule_ids: Vec<String>,
+    /// Ceiling that limited this event, when one applied. A block gate may
+    /// not promote a hold above this ceiling.
+    pub applied_max_decision: Option<PolicyDecision>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -95,6 +98,7 @@ impl PolicyEngine {
             advanced_ignored,
             thresholds: thresholds.clone(),
             matched_rule_ids,
+            applied_max_decision: max_decision,
         };
 
         if assessment.status == AnalysisStatus::Failed {

@@ -14,6 +14,6 @@ pub use decision::PolicyDecision;
 pub use engine::{PolicyEngine, PolicyOutcome};
 pub use entitlement::{Entitlement, FreeEntitlement, StaticEntitlement};
 pub use model::{
-    default_failure_decision, AdvancedPolicy, DirectionPolicy, EventTypePolicy, HttpPolicy, Policy,
-    PolicyError, PolicyThresholds,
+    default_failure_decision, AdvancedPolicy, BlockGatePolicy, DirectionPolicy, EventTypePolicy,
+    HttpPolicy, Policy, PolicyError, PolicyThresholds,
 };

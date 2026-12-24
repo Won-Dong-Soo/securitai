@@ -1,0 +1,11 @@
+{
+  "id": "free-default",
+  "name": "Free default policy with corroborated block gate",
+  "version": 2,
+  "block_gate": {
+    "enabled": true,
+    "min_evidence": 2,
+    "min_risk": 60.0,
+    "min_confidence": 0.70
+  }
+}

@@ -236,6 +236,7 @@
         <nav class="nav" id="tabs" aria-label="대시보드 탭">
           <button type="button" class="tab active" data-tab="overview">개요</button>
           <button type="button" class="tab" data-tab="traffic">트래픽</button>
+          <button type="button" class="tab" data-tab="triage">검토 큐</button>
           <button type="button" class="tab" data-tab="detail">상세</button>
           <button type="button" class="tab" data-tab="models">모델</button>
           <button type="button" class="tab" data-tab="actions">제어</button>
@@ -329,6 +330,45 @@
             </thead>
             <tbody id="transactions"><tr><td colspan="7" class="empty">불러오는 중…</td></tr></tbody>
           </table>
+        </section>
+      </div>
+
+      <div class="panel" id="panel-triage" hidden>
+        <section>
+          <h2>검토 큐</h2>
+          <dl class="cards">
+            <div class="card"><dt>전체</dt><dd id="triage-total">—</dd></div>
+            <div class="card"><dt>검토 필요</dt><dd id="triage-review">—</dd></div>
+            <div class="card"><dt>결정적 규칙</dt><dd id="triage-deterministic">—</dd></div>
+            <div class="card"><dt>관찰</dt><dd id="triage-observe">—</dd></div>
+          </dl>
+          <p class="empty">판결 카드는 근거·권고·검토 단계를 보여줍니다. 분석가 라벨은 로컬 기록일 뿐 결정을 자동 변경하지 않습니다.</p>
+          <table>
+            <thead>
+              <tr><th>시각</th><th>결정</th><th>등급</th><th>위험도</th><th>유형</th><th>요약</th><th>권고</th><th>라벨</th></tr>
+            </thead>
+            <tbody id="triage-rows"><tr><td colspan="8" class="empty">불러오는 중…</td></tr></tbody>
+          </table>
+        </section>
+
+        <section>
+          <h2>판결 카드</h2>
+          <p id="card-empty" class="empty">검토 큐에서 항목을 선택하세요.</p>
+          <div id="card-content" hidden>
+            <dl class="meta" id="card-meta"></dl>
+            <pre id="card-detail"></pre>
+            <form class="filters" id="feedback-form">
+              <select id="feedback-label">
+                <option value="confirmed_threat">confirmed_threat</option>
+                <option value="false_positive">false_positive</option>
+                <option value="needs_more_info">needs_more_info</option>
+              </select>
+              <input id="feedback-analyst" placeholder="분석가" autocomplete="off" />
+              <input id="feedback-note" placeholder="메모" autocomplete="off" />
+              <button type="submit">라벨 기록</button>
+            </form>
+            <p id="feedback-error" class="banner error" hidden></p>
+          </div>
         </section>
       </div>
 

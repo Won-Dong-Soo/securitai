@@ -312,6 +312,17 @@ impl Dashboard {
                     Err(error) => (404, json!({ "error": error })),
                 };
             }
+            ("GET", other) if other.starts_with("/api/judgment/") => {
+                let id = &other["/api/judgment/".len()..];
+                return match self.engine.judgment_card(id) {
+                    Ok(card) => match serde_json::to_value(card) {
+                        Ok(value) => (200, value),
+                        Err(error) => (500, json!({ "error": error.to_string() })),
+                    },
+                    Err(error) => (404, json!({ "error": error.to_string() })),
+                };
+            }
+            ("POST", "/api/feedback") => return self.submit_feedback(body),
             ("GET", _) => {}
             _ => return (405, json!({ "error": "method not allowed" })),
         }
@@ -369,6 +380,41 @@ impl Dashboard {
         )
     }
 
+    /// Records a local analyst label for one stored detection. The label is a
+    /// reviewer disposition only; it never changes stored decisions or rules.
+    fn submit_feedback(&self, body: &[u8]) -> (u16, serde_json::Value) {
+        let payload: serde_json::Value = match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(error) => {
+                return (
+                    400,
+                    json!({ "error": format!("invalid feedback body: {error}") }),
+                )
+            }
+        };
+        let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+        let detection_id = text("detection_id").unwrap_or("");
+        let label = text("label").unwrap_or("");
+        let analyst = text("analyst").unwrap_or("");
+        let note = text("note").unwrap_or("");
+        match self
+            .engine
+            .record_feedback(detection_id, label, analyst, note)
+        {
+            Ok(record) => {
+                let card = self.engine.judgment_card(&record.detection_id).ok();
+                (
+                    200,
+                    json!({
+                        "feedback": record,
+                        "card": card,
+                    }),
+                )
+            }
+            Err(error) => (400, json!({ "error": error.to_string() })),
+        }
+    }
+
     fn csrf_ok(&self, request: &securitai_waf::ParsedRequest) -> bool {
         match request.header(actions::CSRF_HEADER) {
             Some(value) => {
@@ -389,6 +435,9 @@ impl Dashboard {
         match path {
             "/api/status" => serde_json::to_value(self.engine.status().map_err(err)?).map_err(err),
             "/api/diagnostics" => self.cached_diagnostics(),
+            "/api/triage" => {
+                serde_json::to_value(self.engine.review_queue(limit).map_err(err)?).map_err(err)
+            }
             "/api/events" => {
                 let detections = storage.list_detections(limit).map_err(err)?;
                 let events = storage.list_events(limit).map_err(err)?;
@@ -800,6 +849,102 @@ mod tests {
         .await;
         assert!(catalog.starts_with("HTTP/1.1 200"), "{catalog}");
         assert!(catalog.contains("proxy run"), "{catalog}");
+
+        handle.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn triage_queue_judgment_card_and_feedback_api() {
+        use securitai_core::{EventSource, EventType, SecurityEvent};
+        let dir = workspace("triage");
+        let engine =
+            Arc::new(SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"));
+        let event = SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
+            .with_feature("method", "GET")
+            .with_feature("url", "https://example.test/search")
+            .with_feature("path", "/search")
+            .with_feature("query", "' OR 1=1 --");
+        let evaluated = engine.evaluate(&event).expect("evaluate");
+        let detection_id = evaluated.detection_id.clone();
+        let dashboard = Arc::new(Dashboard::new(
+            engine,
+            DashboardConfig::new("127.0.0.1:0".parse().unwrap(), token()),
+        ));
+        let handle = dashboard.bind().await.unwrap();
+        let addr = handle.local_addr;
+
+        let queue = request(
+            addr,
+            &format!(
+                "GET /api/triage?limit=5 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        assert!(queue.starts_with("HTTP/1.1 200"), "{queue}");
+        assert!(queue.contains("\"items\""), "{queue}");
+        assert!(queue.contains(&detection_id), "{queue}");
+        assert!(queue.contains("\"block_ready\""), "{queue}");
+        assert!(queue.contains("\"evidence_classes\""), "{queue}");
+
+        let card = request(
+            addr,
+            &format!(
+                "GET /api/judgment/{detection_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        assert!(card.starts_with("HTTP/1.1 200"), "{card}");
+        assert!(card.contains("recommended_action"), "{card}");
+        assert!(card.contains("block_readiness"), "{card}");
+
+        let missing = request(
+            addr,
+            &format!(
+                "GET /api/judgment/no-such-detection HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        let body = format!(
+            "{{\"detection_id\":\"{detection_id}\",\"label\":\"confirmed_threat\",\"analyst\":\"reviewer1\",\"note\":\"verified\"}}"
+        );
+        let without_csrf = request(
+            addr,
+            &format!(
+                "POST /api/feedback HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                token(),
+                body.len()
+            ),
+        )
+        .await;
+        assert!(without_csrf.starts_with("HTTP/1.1 403"), "{without_csrf}");
+
+        let accepted = request(
+            addr,
+            &format!(
+                "POST /api/feedback HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nX-Securitai-Csrf: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                token(),
+                body.len()
+            ),
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+        assert!(accepted.contains("confirmed_threat"), "{accepted}");
+
+        let refreshed = request(
+            addr,
+            &format!(
+                "GET /api/triage?limit=5 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        assert!(refreshed.contains("confirmed_threat"), "{refreshed}");
 
         handle.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();

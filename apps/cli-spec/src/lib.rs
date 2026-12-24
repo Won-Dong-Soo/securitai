@@ -232,6 +232,279 @@ pub enum ZeroDayCommand {
     Posture,
     /// Replay fixed invariant probes through the current rules and policy (no writes).
     SelfCheck,
+    /// Three-colour triage view of recent stored decisions.
+    Triage {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Full analyst judgment card for one stored detection.
+    Card { detection_id: String },
+    /// Source-grounded API map and deterministic canary routes.
+    Map {
+        /// Local source path to attach for this read-only view.
+        #[arg(long, value_name = "PATH")]
+        app_source: Option<PathBuf>,
+    },
+    /// Attack-surface expiry map: routes, virtual patches and SBOM size.
+    Exposure {
+        /// Local source path to attach for this read-only view.
+        #[arg(long, value_name = "PATH")]
+        app_source: Option<PathBuf>,
+        /// Offline advisory feed JSON (SBOM matching; no network query).
+        #[arg(long = "advisory-feed", value_name = "PATH")]
+        advisory_feed: Option<PathBuf>,
+        /// HMAC key file for a signed advisory feed.
+        #[arg(long = "feed-key", value_name = "PATH")]
+        feed_key: Option<PathBuf>,
+        /// Reject advisory feeds older than this many days (1..=365).
+        #[arg(long = "max-feed-age-days", default_value_t = 30)]
+        max_feed_age_days: u32,
+        /// Alert when a virtual patch expires within this many hours (1..=720).
+        #[arg(long = "expiring-hours", default_value_t = 24)]
+        expiring_hours: u32,
+    },
+    /// Hybrid zero-day sparse/dense disagreement telemetry.
+    Drift,
+    /// Read-only local adversarial regression harness.
+    Redteam,
+    /// Defense time budget and offline survival mode.
+    Survival,
+    /// Explicit corroborated block gate: status, enable or disable.
+    BlockGate {
+        #[command(subcommand)]
+        command: BlockGateCommand,
+    },
+    /// Export or import privacy-preserving hashed signal bundles.
+    Signals {
+        #[command(subcommand)]
+        command: SignalCommand,
+    },
+    /// Approval passphrase factor configuration and break-glass review status.
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
+    /// Local analyst feedback labels for stored detections.
+    Feedback {
+        #[command(subcommand)]
+        command: FeedbackCommand,
+    },
+    /// Approval-gated, reversible local response playbooks.
+    Playbook {
+        #[command(subcommand)]
+        command: PlaybookCommand,
+    },
+    /// Deterministic local mutation fuzzing (read-only).
+    Fuzz {
+        /// Number of attack cases and benign cases to generate (1..=2000).
+        #[arg(long, default_value_t = 64)]
+        iterations: usize,
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 20261224)]
+        seed: u64,
+        /// CI gate: fail when attack recall is below this value (0..=1).
+        #[arg(long)]
+        min_recall: Option<f64>,
+        /// CI gate: fail when any benign mutation is restricted.
+        #[arg(long, default_value_t = false)]
+        fail_on_benign_block: bool,
+    },
+    /// Copy the SQLite database to an offline backup file.
+    Backup {
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// Validate a backup and restore it to a new database file (offline).
+    Restore {
+        input: PathBuf,
+        /// Destination database path; it must not already exist.
+        #[arg(long, value_name = "PATH")]
+        to: PathBuf,
+        /// Required confirmation flag for the restore operation.
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BlockGateCommand {
+    /// Show block-gate policy, recent gate blocks and evidence classes.
+    Status {
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Enable the gate after two-account (+passphrase) approval.
+    Enable {
+        /// Independent evidence classes required (2..=6).
+        #[arg(long, default_value_t = 2)]
+        min_evidence: u8,
+        /// Minimum aggregate risk score required (0..=100).
+        #[arg(long, default_value_t = 60.0)]
+        min_risk: f32,
+        /// Minimum aggregate confidence required (0..=1).
+        #[arg(long, default_value_t = 0.70)]
+        min_confidence: f32,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        second: String,
+    },
+    /// Disable the gate after two-account (+passphrase) approval.
+    Disable {
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        second: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApprovalCommand {
+    /// Configure the shared approval passphrase. Reads SECURITAI_APPROVAL_PASSPHRASE unless --stdin is given.
+    SetPassphrase {
+        /// Read the passphrase from standard input instead of the environment variable.
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+    },
+    /// Remove the approval passphrase factor (dual control falls back to two local accounts).
+    ClearPassphrase,
+    /// Show whether the passphrase factor is configured and list pending reviews.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FeedbackCommand {
+    /// Record an analyst disposition for one stored detection.
+    Set {
+        detection_id: String,
+        /// confirmed_threat, false_positive or needs_more_info.
+        #[arg(long)]
+        label: String,
+        /// Local analyst name recorded in the audit log.
+        #[arg(long)]
+        analyst: String,
+        /// Short note (local only, not sent anywhere).
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// List recorded analyst feedback, newest first.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlaybookCommand {
+    /// Install a time-limited virtual patch after two-account (+passphrase) approval.
+    RunPatch {
+        rule: PathBuf,
+        #[arg(long, default_value_t = 24)]
+        ttl_hours: u64,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        second: String,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Add marked domain blocks to a hosts file after approval (real run needs root).
+    RunHostsBlock {
+        domains: Vec<String>,
+        #[arg(long, value_name = "PATH")]
+        hosts_file: Option<PathBuf>,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        second: String,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// List approved playbook runs.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Roll back an active playbook run.
+    Rollback {
+        run_id: String,
+        /// Local account performing the rollback.
+        #[arg(long)]
+        operator: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SignalCommand {
+    /// Write hashed indicators from recent restrictive detections.
+    Export {
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Validity in days (1..=30).
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// HMAC key file; signs the bundle when given.
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+        /// Export only indicators seen at least this many times (1..=100).
+        #[arg(long, default_value_t = 1)]
+        min_hits: u32,
+    },
+    /// Validate a signal bundle, and optionally apply its hashes locally.
+    Import {
+        input: PathBuf,
+        /// HMAC key file for a signed bundle.
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+        /// Store the validated hashes; without this flag the import is a preview.
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+    },
+    /// Publish a signed hashed bundle into a local feed directory.
+    Publish {
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// HMAC key file; required for feed transport.
+        #[arg(long, value_name = "PATH")]
+        key: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        min_hits: u32,
+    },
+    /// Validate and optionally apply every bundle in a local feed directory.
+    Fetch {
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        /// HMAC key file for signed bundles and revocations.
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+        /// Merge validated bundles locally; without this flag it is a preview.
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+    },
+    /// Revoke one hashed indicator locally and optionally publish the signed revocation list.
+    Revoke {
+        /// Signal kind (http_payload, dns_query, process_command, ...).
+        #[arg(long)]
+        kind: String,
+        /// 64 hex character indicator hash.
+        #[arg(long)]
+        hash: String,
+        /// Local account recording the revocation.
+        #[arg(long)]
+        by: String,
+        /// Optional feed directory where revocations.json should be written.
+        #[arg(long, value_name = "DIR")]
+        feed: Option<PathBuf>,
+        /// HMAC key file required when --feed is given.
+        #[arg(long, value_name = "PATH")]
+        key: Option<PathBuf>,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -256,11 +529,75 @@ pub enum PatchCommand {
         /// Hours until the rule is removed (1..=8760).
         #[arg(long, default_value_t = 24)]
         ttl_hours: u64,
+        /// First local account approving a dual-control install.
+        #[arg(long)]
+        by: Option<String>,
+        /// Second, different local account approving the install.
+        #[arg(long)]
+        second: Option<String>,
+    },
+    /// Replay stored events against a candidate patch without installing it.
+    Lab {
+        /// Rule JSON: one rule object, an array, or {"rules": [...]}.
+        rule: PathBuf,
+        /// Maximum stored events to replay (1..=500).
+        #[arg(long, default_value_t = 200)]
+        events: usize,
     },
     /// List virtual patches, soonest expiry first.
     List,
     /// Remove a virtual patch now.
     Remove { id: String },
+    /// Extend a virtual patch TTL through two-account (+passphrase) approval.
+    Renew {
+        id: String,
+        #[arg(long, default_value_t = 24)]
+        ttl_hours: u64,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        second: String,
+    },
+    /// Issue a single-use, time-limited break-glass removal token (needs root).
+    BreakGlassIssue {
+        id: String,
+        /// Elevated operator requesting the token.
+        #[arg(long)]
+        operator: String,
+        /// Why the emergency removal is necessary.
+        #[arg(long)]
+        reason: String,
+        /// Token validity in minutes (1..=60).
+        #[arg(long, default_value_t = 15)]
+        ttl_minutes: u32,
+    },
+    /// Emergency elevated removal of a virtual patch using a break-glass token.
+    BreakGlassRemove {
+        id: String,
+        /// Elevated operator performing the emergency removal.
+        #[arg(long)]
+        operator: String,
+        /// Why the emergency removal is necessary.
+        #[arg(long)]
+        reason: String,
+        /// Single-use token (or set SECURITAI_BREAK_GLASS_TOKEN).
+        #[arg(long, env = "SECURITAI_BREAK_GLASS_TOKEN")]
+        token: Option<String>,
+    },
+    /// List break-glass tokens and their post-review status.
+    BreakGlassList {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Record the required post-review of a used break-glass token.
+    BreakGlassReview {
+        token_id: String,
+        /// Local account performing the post-review (must differ from the operator).
+        #[arg(long)]
+        reviewer: String,
+        #[arg(long)]
+        note: String,
+    },
     /// Remove virtual patches whose TTL has passed.
     Expire,
 }
@@ -426,6 +763,14 @@ pub enum RulesCommand {
 pub enum PolicyCommand {
     /// Show the active policy.
     Show,
+    /// Save a policy JSON file after two-account (+passphrase) approval.
+    Set {
+        policy: PathBuf,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        second: String,
+    },
     /// Compile enabled HTTP rules to an external WAF ruleset.
     Export {
         /// coraza, modsecurity or cloudflare.
@@ -733,6 +1078,21 @@ pub enum ProxyCommand {
         /// Do not auto-discover the upstream listener's source root.
         #[arg(long = "no-app-source", default_value_t = false)]
         no_app_source: bool,
+        /// Candidate virtual-patch rule JSON evaluated in shadow mode on live traffic (never changes decisions).
+        #[arg(long = "shadow-patch", value_name = "PATH")]
+        shadow_patch: Option<PathBuf>,
+        /// Limit shadow evaluation to requests whose path starts with this prefix.
+        #[arg(long = "shadow-scope", value_name = "PREFIX")]
+        shadow_scope: Option<String>,
+        /// Limit shadow evaluation to one client IP address.
+        #[arg(long = "shadow-client", value_name = "IP")]
+        shadow_client: Option<String>,
+        /// Answer matched source canary routes locally with a decoy 404 instead of forwarding.
+        #[arg(long = "serve-canary", default_value_t = false)]
+        serve_canary: bool,
+        /// Rotate the canary route salt for this proxy start (requires source context).
+        #[arg(long = "rotate-canary-salt", default_value_t = false)]
+        rotate_canary_salt: bool,
         /// Stop after N seconds (0 = run until interrupted).
         #[arg(long, default_value_t = 0)]
         duration: u64,

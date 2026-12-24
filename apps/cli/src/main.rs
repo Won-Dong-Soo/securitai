@@ -10,10 +10,11 @@ use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
 mod ops;
 
 use securitai_cli_spec::{
-    AgentCommand, AgentServiceCommand, Cli, ColorMode, Command, DashboardCommand, EventsCommand,
-    LicenseCommand, ModelCommand, NetCommand, NexusCommand, PatchCommand, PolicyCommand,
-    PrivilegedCommand, ProxyCommand, QuarantineCommand, RulesCommand, SurfaceCommand, TailFormat,
-    TcpCommand, ThrottleArgs, TransactionsCommand, UpdateCommand, ZeroDayCommand,
+    AgentCommand, AgentServiceCommand, ApprovalCommand, BlockGateCommand, Cli, ColorMode, Command,
+    DashboardCommand, EventsCommand, FeedbackCommand, LicenseCommand, ModelCommand, NetCommand,
+    NexusCommand, PatchCommand, PlaybookCommand, PolicyCommand, PrivilegedCommand, ProxyCommand,
+    QuarantineCommand, RulesCommand, SignalCommand, SurfaceCommand, TailFormat, TcpCommand,
+    ThrottleArgs, TransactionsCommand, UpdateCommand, ZeroDayCommand,
 };
 use securitai_core::{time, EngineConfig, SecurityEvent, AI_ONLY_ENV, NO_AI_ENV};
 use securitai_dashboard::{load_or_create_token, Dashboard, DashboardConfig};
@@ -84,6 +85,37 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
         Command::Events { command } => handle_events(db.as_deref(), command, json).await,
         Command::Rules { command } => handle_rules(db.as_deref(), command, json),
         Command::Policy { command } => match command {
+            PolicyCommand::Set { policy, by, second } => {
+                let engine = open_engine(db.as_deref())?;
+                let raw = std::fs::read_to_string(&policy)?;
+                let parsed: securitai_policy::Policy =
+                    serde_json::from_str(&raw).map_err(|error| {
+                        boxed_error(format!(
+                            "invalid policy JSON '{}': {error}",
+                            policy.display()
+                        ))
+                    })?;
+                let passphrase = approval_passphrase_from_env()?;
+                engine.save_policy_with_approval_and_passphrase(
+                    parsed,
+                    &by,
+                    &second,
+                    passphrase.as_deref(),
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "saved": true,
+                            "by": by,
+                            "second": second
+                        }))?
+                    );
+                } else {
+                    println!("policy saved after two-account approval (+ passphrase factor when configured)");
+                }
+                Ok(EXIT_OK)
+            }
             PolicyCommand::Show => {
                 let engine = open_engine(db.as_deref())?;
                 let policy = engine
@@ -108,6 +140,16 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
                         policy.thresholds.min_confidence_block
                     );
                     println!("tier        {}", engine.entitlement().tier());
+                    match &policy.block_gate {
+                        None => println!("block gate  disabled (not configured)"),
+                        Some(gate) => println!(
+                            "block gate  {} (min_evidence>={}, risk>={:.1}, confidence>={:.2})",
+                            if gate.enabled { "ENABLED" } else { "disabled" },
+                            gate.min_evidence,
+                            gate.min_risk,
+                            gate.min_confidence
+                        ),
+                    }
                     println!(
                         "advanced    {}",
                         match (
@@ -1751,6 +1793,11 @@ async fn handle_proxy(
             app_source,
             app_source_port,
             no_app_source,
+            shadow_patch,
+            shadow_scope,
+            shadow_client,
+            serve_canary,
+            rotate_canary_salt,
             duration,
         } => {
             let mut config = match mode.as_str() {
@@ -1773,6 +1820,16 @@ async fn handle_proxy(
             if let Some(dir) = ca_dir {
                 config = config.with_ca_dir(dir);
             }
+            if let Some(prefix) = shadow_scope.clone() {
+                config = config.shadow_scope_path(Some(prefix));
+            }
+            if let Some(client) = shadow_client.as_deref() {
+                let parsed: std::net::IpAddr = client
+                    .parse()
+                    .map_err(|_| boxed_error(format!("invalid --shadow-client IP '{client}'")))?;
+                config = config.shadow_scope_client(Some(parsed));
+            }
+            config = config.serve_canaries(serve_canary);
             let mut throttle = throttle_config_from(&throttle)?;
             if observe {
                 if let Some(config) = throttle.as_mut() {
@@ -1793,6 +1850,17 @@ async fn handle_proxy(
                     Some(other) => return Err(format!("unknown --dev-tier '{other}'").into()),
                 };
             let engine = Arc::new(open_engine_with(db, entitlement, adaptive_hold)?);
+            if let Some(path) = shadow_patch.as_deref() {
+                let rule = parse_patch_rule(path)?;
+                let report = engine.set_shadow_patch(&rule)?;
+                if !json {
+                    println!(
+                        "shadow patch   {} ({}) evaluating only; live decisions are unchanged",
+                        report.rule_ids.join(","),
+                        rule.name
+                    );
+                }
+            }
             // Fail closed at start-up. A Premium gateway must not silently
             // degrade to rules-only, and a configured bundle that cannot be
             // verified must not be ignored. `--no-ai` is the explicit opt-out.
@@ -1821,7 +1889,10 @@ async fn handle_proxy(
             if no_app_source {
                 source_note = Some("off (--no-app-source)".to_string());
             } else if let Some(path) = app_source.as_ref() {
-                let context = securitai_runtime::SourceContext::analyze(path)?;
+                let mut context = securitai_runtime::SourceContext::analyze(path)?;
+                if rotate_canary_salt {
+                    context.rotate_canary_salt();
+                }
                 source_summary = Some(context.summary());
                 engine.enable_source_context(context)?;
             } else if mode == "reverse" {
@@ -1831,7 +1902,10 @@ async fn handle_proxy(
                     .unwrap_or(false);
                 if let Some(port) = port.filter(|_| local_upstream || app_source_port.is_some()) {
                     match securitai_runtime::SourceContext::from_listener_port(port) {
-                        Ok(context) => {
+                        Ok(mut context) => {
+                            if rotate_canary_salt {
+                                context.rotate_canary_salt();
+                            }
                             source_summary = Some(context.summary());
                             engine.enable_source_context(context)?;
                         }
@@ -1932,6 +2006,12 @@ async fn handle_proxy(
                     println!(
                         "downloads held {}  would-hold {}",
                         stats.downloads_held, stats.downloads_would_hold
+                    );
+                }
+                if stats.canaries_served > 0 || stats.restricted > 0 {
+                    println!(
+                        "canaries served {}  restricted-survival {}",
+                        stats.canaries_served, stats.restricted
                     );
                 }
             }
@@ -3258,8 +3338,30 @@ fn handle_zeroday(
     command: Option<ZeroDayCommand>,
     json: bool,
 ) -> Result<u8, Box<dyn std::error::Error>> {
+    let command = command.unwrap_or(ZeroDayCommand::Posture);
+    if let ZeroDayCommand::Restore { input, to, confirm } = &command {
+        // Restore must not open (and thereby create) any database first.
+        let message = restore_database_from_backup(input, to, *confirm)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "restored": to,
+                    "source": input,
+                    "message": message
+                }))?
+            );
+        } else {
+            println!("{message}");
+            println!(
+                "  start a server with --db {} to use the restored database",
+                to.display()
+            );
+        }
+        return Ok(EXIT_OK);
+    }
     let engine = open_engine(db)?;
-    match command.unwrap_or(ZeroDayCommand::Posture) {
+    match command {
         ZeroDayCommand::Posture => {
             let posture = engine.zeroday_posture()?;
             if json {
@@ -3318,6 +3420,16 @@ fn handle_zeroday(
             println!(
                 "  policy           hold>{:.0}, block confidence>={:.2}",
                 metrics.hold_threshold, metrics.min_confidence_block
+            );
+            println!(
+                "  block gate       {}",
+                if metrics.block_gate_enabled {
+                    "enabled (explicit corroboration required)"
+                } else if metrics.block_gate_configured {
+                    "configured but disabled"
+                } else {
+                    "disabled (hold-only default)"
+                }
             );
             println!(
                 "  detections       {} restrictive (block+hold stored)",
@@ -3392,7 +3504,1134 @@ fn handle_zeroday(
             }
             Ok(if report.passed { EXIT_OK } else { EXIT_ERROR })
         }
+        ZeroDayCommand::Triage { limit } => {
+            let report = engine.review_queue(limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(EXIT_OK);
+            }
+            println!(
+                "zero-day triage queue  {}  ({} observe / {} review / {} deterministic)",
+                time::format_rfc3339_millis(report.generated_at),
+                report.counts.observe,
+                report.counts.review,
+                report.counts.deterministic
+            );
+            for item in &report.items {
+                let gate_tags = if item.block_gate {
+                    " [GATE BLOCK]"
+                } else if item.block_ready {
+                    " [BLOCK-READY]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {:<13} {:<13} risk {:>5.1}  {:<18} {}{}",
+                    item.tier.as_str(),
+                    item.decision.as_str(),
+                    item.risk_score,
+                    item.event_type,
+                    item.detection_id,
+                    gate_tags
+                );
+                println!("    {}  [{}]", item.summary, item.recommended_action);
+                if !item.evidence_classes.is_empty() {
+                    println!("    evidence: {}", item.evidence_classes.join(", "));
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Card { detection_id } => {
+            let card = engine.judgment_card(&detection_id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&card)?);
+                return Ok(EXIT_OK);
+            }
+            println!("detection       {}", card.detection_id);
+            println!(
+                "decision        {} (tier: {}{})",
+                card.decision.as_str(),
+                card.tier.tier.as_str(),
+                if card.tier.model_only {
+                    ", model/context-only"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "risk            {:.1} (confidence {:.2}, uncertainty {:.2})",
+                card.risk_score, card.confidence, card.uncertainty
+            );
+            println!("analysis        {}", card.analysis_source);
+            println!(
+                "block gate      {} (ready={}, classes=[{}])",
+                if card.tier.block_gate {
+                    "APPLIED"
+                } else {
+                    "not applied"
+                },
+                card.block_readiness.eligible,
+                card.block_readiness.evidence_classes.join(", ")
+            );
+            println!("                {}", card.block_readiness.note);
+            println!(
+                "event           {}  {}",
+                card.event_type, card.event_summary
+            );
+            println!("reason          {}", card.reason);
+            if card.matched_rule_ids.is_empty() {
+                println!("matched rules   none");
+            } else {
+                println!("matched rules   {}", card.matched_rule_ids.join(", "));
+            }
+            if let Some(grounding) = &card.source_grounding {
+                println!(
+                    "source route    {}  {}  sinks=[{}]  markers=[{}]",
+                    grounding.route,
+                    grounding.file,
+                    grounding.sinks.join(","),
+                    grounding.markers.join(",")
+                );
+            }
+            println!("evidence        {} item(s)", card.evidence.len());
+            for evidence in &card.evidence {
+                println!("  - {}: {}", evidence.origin, evidence.detail);
+            }
+            println!("audit entries   {}", card.audit_entries);
+            println!("next steps");
+            for step in &card.review_steps {
+                println!("  - {step}");
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Map { app_source } => {
+            if let Some(path) = app_source.as_deref() {
+                let context = securitai_runtime::SourceContext::analyze(path)?;
+                engine.enable_source_context(context)?;
+            }
+            let exposure = engine.exposure_map()?;
+            let Some(context) = exposure.source_context else {
+                return Err(boxed_error(
+                    "source context is not attached; start the proxy with --app-source <PATH>",
+                ));
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&context)?);
+                return Ok(EXIT_OK);
+            }
+            println!(
+                "source API map  {} file(s), {} route(s), {} sink(s){}",
+                context.report.files_scanned,
+                context.report.routes,
+                context.report.sinks,
+                if context.report.truncated {
+                    " [truncated]"
+                } else {
+                    ""
+                }
+            );
+            for route in &context.routes {
+                println!(
+                    "  {:<6} w={:<2} {:<28} {}  sinks=[{}]",
+                    route.priority,
+                    route.sink_weight,
+                    route.route,
+                    route.file,
+                    route.sinks.join(",")
+                );
+            }
+            println!("canaries ({})", context.canaries.len());
+            for canary in &context.canaries {
+                println!("  {}  <- {}", canary.path, canary.route);
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Exposure {
+            app_source,
+            advisory_feed,
+            feed_key,
+            max_feed_age_days,
+            expiring_hours,
+        } => {
+            if let Some(path) = app_source.as_deref() {
+                let context = securitai_runtime::SourceContext::analyze(path)?;
+                engine.enable_source_context(context)?;
+            }
+            let advisory_raw = match advisory_feed.as_deref() {
+                Some(path) => Some(std::fs::read_to_string(path)?),
+                None => None,
+            };
+            if advisory_raw.is_some() && feed_key.is_some() {
+                // key is read below
+            }
+            let key = read_key_bytes(feed_key.as_deref())?;
+            let report = engine.exposure_map_with_advisories(
+                advisory_raw.as_deref(),
+                key.as_deref(),
+                max_feed_age_days,
+                expiring_hours,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(EXIT_OK);
+            }
+            println!(
+                "exposure map  {}",
+                time::format_rfc3339_millis(report.generated_at)
+            );
+            match &report.source_context {
+                Some(context) => {
+                    println!(
+                        "source        {} route(s), {} canary route(s), {} reachable data flow(s)",
+                        context.routes.len(),
+                        context.canaries.len(),
+                        context.data_flows.len()
+                    );
+                    for item in &report.priorities {
+                        println!(
+                            "  {:<6} w={:<2} {:<28} {}  sinks=[{}]",
+                            item.priority,
+                            item.sink_weight,
+                            item.route,
+                            item.file,
+                            item.sinks.join(",")
+                        );
+                    }
+                    for flow in context.data_flows.iter().take(8) {
+                        println!(
+                            "  flow    {} -> {}:{} [{}] via {}",
+                            flow.route, flow.file, flow.line, flow.sink, flow.variable
+                        );
+                    }
+                    if context.data_flows.len() > 8 {
+                        println!("  ... {} more flow(s)", context.data_flows.len() - 8);
+                    }
+                }
+                None => println!("source        not attached (optional)"),
+            }
+            if report.virtual_patches.is_empty() {
+                println!("virtual patch none");
+            } else {
+                println!("virtual patches ({})", report.virtual_patches.len());
+                for patch in &report.virtual_patches {
+                    println!(
+                        "  {}  {:.1}h remaining{}  {}",
+                        patch.rule_id,
+                        patch.hours_remaining.max(0.0),
+                        if patch.expired { " [EXPIRED]" } else { "" },
+                        patch.name
+                    );
+                }
+            }
+            if !report.patch_alerts.is_empty() {
+                println!("patch alerts ({})", report.patch_alerts.len());
+                for alert in &report.patch_alerts {
+                    println!("  ! {alert}");
+                }
+            }
+            if let Some(advisories) = &report.advisories {
+                println!(
+                    "advisories    {} match(es) from {} advisor(ies) ({} VEX-excluded, feed age {:.1}h, signed={})",
+                    advisories.matches.len(),
+                    advisories.advisories_total,
+                    advisories.vex_excluded,
+                    advisories.feed_age_hours,
+                    advisories.signed
+                );
+                for matched in &advisories.matches {
+                    println!(
+                        "  {:<14} {} {}  fixed={}  [{}] {}",
+                        matched.advisory_id,
+                        matched.package,
+                        matched.version,
+                        matched.fixed.as_deref().unwrap_or("unknown"),
+                        matched.severity,
+                        matched.summary
+                    );
+                }
+            }
+            println!("sbom          {} component(s)", report.sbom.components);
+            println!("limitations");
+            for limitation in &report.limitations {
+                println!("  - {limitation}");
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Drift => {
+            let report = engine.drift_report();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(EXIT_OK);
+            }
+            println!(
+                "hybrid drift    status={}  observations={}/{}",
+                report.status, report.observations, report.window
+            );
+            println!(
+                "                positives={}  disagreements={} ({:.1}%)  mean={:.3}  max={:.3}",
+                report.positives,
+                report.disagreements,
+                report.disagreement_rate * 100.0,
+                report.mean_disagreement,
+                report.max_disagreement
+            );
+            if !report.stages.is_empty() {
+                let stages: Vec<String> = report
+                    .stages
+                    .iter()
+                    .map(|(stage, count)| format!("{stage}={count}"))
+                    .collect();
+                println!("                stages {}", stages.join(" "));
+            }
+            for note in &report.notes {
+                println!("  - {note}");
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Redteam => {
+            let report = engine.redteam_report()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(if report.passed { EXIT_OK } else { EXIT_ERROR });
+            }
+            println!(
+                "local red-team  {}  read-only={}  passed={}",
+                time::format_rfc3339_millis(report.generated_at),
+                report.read_only,
+                report.passed
+            );
+            println!(
+                "attacks         {}/{} detected (recall {})",
+                report.attack_detected,
+                report.attack_cases,
+                report
+                    .attack_recall
+                    .map(|value| format!("{:.1}%", value * 100.0))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!(
+                "benign          {} false positive(s) of {}",
+                report.benign_false_positives, report.benign_cases
+            );
+            println!(
+                "latency         p50={} p95={}",
+                report
+                    .p50_us
+                    .map(|value| format!("{value:.0} us"))
+                    .unwrap_or_else(|| "n/a".to_string()),
+                report
+                    .p95_us
+                    .map(|value| format!("{value:.0} us"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            for family in &report.families {
+                if family.attack_cases > 0 {
+                    println!(
+                        "  {:<14} attacks {}/{}",
+                        family.family, family.attack_detected, family.attack_cases
+                    );
+                } else {
+                    println!(
+                        "  {:<14} benign  {} (FP {})",
+                        family.family, family.benign_cases, family.benign_false_positives
+                    );
+                }
+            }
+            for case in report.cases.iter().filter(|case| !case.passed) {
+                println!(
+                    "  FAIL {:<36} {}  risk {:.1}",
+                    case.id,
+                    case.decision.as_str(),
+                    case.risk_score
+                );
+            }
+            for note in &report.notes {
+                println!("  - {note}");
+            }
+            Ok(if report.passed { EXIT_OK } else { EXIT_ERROR })
+        }
+        ZeroDayCommand::Survival => {
+            let report = engine.defense_budget()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(EXIT_OK);
+            }
+            println!("survival mode   {}", report.mode.as_str());
+            for reason in &report.reasons {
+                println!("  - {reason}");
+            }
+            println!(
+                "components      rules={} ai={} zero_day={} source_context={} signals={} ({})",
+                report.rules_enabled,
+                report.ai_active,
+                report.zero_day_active,
+                report.source_context_active,
+                report.signals_active,
+                report.signal_items
+            );
+            println!(
+                "budgets         detect<= {} ms  contain<= {} ms  open<= {} ms",
+                report.targets.detect_ms,
+                report.targets.contain_ms,
+                report.targets.open_containment_ms
+            );
+            println!(
+                "detection       {}  within={}",
+                report
+                    .mean_detection_latency_ms
+                    .map(|value| format!("{value:.0} ms"))
+                    .unwrap_or_else(|| "n/a".to_string()),
+                report
+                    .detection_within_budget
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!(
+                "containment     {}  within={}",
+                report
+                    .mean_time_to_contain_ms
+                    .map(|value| format!("{value:.0} ms"))
+                    .unwrap_or_else(|| "n/a".to_string()),
+                report
+                    .containment_within_budget
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!(
+                "oldest open     {}",
+                report
+                    .oldest_open_containment_ms
+                    .map(|value| format!("{value} ms"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            println!("playbook");
+            for step in &report.playbook {
+                println!("  - {step}");
+            }
+            println!("notes");
+            for note in &report.notes {
+                println!("  - {note}");
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::BlockGate { command } => match command {
+            BlockGateCommand::Status { limit } => {
+                let status = engine.block_gate_status(limit)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                    return Ok(EXIT_OK);
+                }
+                println!(
+                    "block gate      {}  (configured={}, policy {} v{})",
+                    if status.enabled {
+                        "ENABLED"
+                    } else {
+                        "disabled"
+                    },
+                    status.configured,
+                    status.policy_id,
+                    status.policy_version
+                );
+                println!(
+                    "thresholds      min_evidence={}  min_risk={:.1}  min_confidence={:.2}",
+                    status.config.min_evidence,
+                    status.config.min_risk,
+                    status.config.min_confidence
+                );
+                println!("evidence classes");
+                for class in &status.evidence_classes {
+                    println!("  - {class}");
+                }
+                println!(
+                    "recent gate blocks  {} (window {})",
+                    status.recent_gate_block_count, status.recent_limit
+                );
+                for block in &status.recent_gate_blocks {
+                    println!(
+                        "  {}  {:<18} risk {:>5.1}  classes=[{}]",
+                        block.detection_id,
+                        block.event_type,
+                        block.risk_score,
+                        block.evidence_classes.join(", ")
+                    );
+                }
+                println!("limitations");
+                for note in &status.limitations {
+                    println!("  - {note}");
+                }
+                Ok(EXIT_OK)
+            }
+            BlockGateCommand::Enable {
+                min_evidence,
+                min_risk,
+                min_confidence,
+                by,
+                second,
+            } => {
+                let passphrase = approval_passphrase_from_env()?;
+                let config = engine.enable_block_gate_with_approval(
+                    securitai_runtime::BlockGatePolicy {
+                        enabled: true,
+                        min_evidence,
+                        min_risk,
+                        min_confidence,
+                    },
+                    &by,
+                    &second,
+                    passphrase.as_deref(),
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "enabled": true,
+                            "by": by,
+                            "second": second,
+                            "config": config
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "block gate ENABLED after two-account approval (+ passphrase factor when configured)"
+                    );
+                    println!(
+                        "  min_evidence={} min_risk={:.1} min_confidence={:.2}",
+                        config.min_evidence, config.min_risk, config.min_confidence
+                    );
+                    println!("  only hold decisions with >=2 independent classes and a deterministic anchor can become block");
+                }
+                Ok(EXIT_OK)
+            }
+            BlockGateCommand::Disable { by, second } => {
+                let passphrase = approval_passphrase_from_env()?;
+                engine.disable_block_gate_with_approval(&by, &second, passphrase.as_deref())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "enabled": false,
+                            "by": by,
+                            "second": second
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "block gate DISABLED; model/context/signal evidence is hold-only again"
+                    );
+                }
+                Ok(EXIT_OK)
+            }
+        },
+        ZeroDayCommand::Signals { command } => {
+            match command {
+                SignalCommand::Export {
+                    out,
+                    days,
+                    key,
+                    min_hits,
+                } => {
+                    let key = read_key_bytes(key.as_deref())?;
+                    let bundle = engine.export_signal_bundle_with_min_hits(
+                        days,
+                        key.as_deref(),
+                        min_hits,
+                    )?;
+                    if let Some(parent) = out.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(&out, serde_json::to_string_pretty(&bundle)?)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "out": out,
+                                "items": bundle.items.len(),
+                                "expires_at": bundle.expires_at,
+                                "signed": bundle.signature.is_some(),
+                                "min_hits": min_hits.clamp(1, 100)
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "signal bundle exported: {} item(s), signed={}, expires {}",
+                            bundle.items.len(),
+                            bundle.signature.is_some(),
+                            time::format_rfc3339_millis(bundle.expires_at)
+                        );
+                        println!("  {}", out.display());
+                    }
+                }
+                SignalCommand::Import { input, key, apply } => {
+                    let raw = std::fs::read_to_string(&input)?;
+                    let key = read_key_bytes(key.as_deref())?;
+                    let report = engine.import_signal_bundle(&raw, key.as_deref(), apply)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!(
+                            "signal bundle {}: {}",
+                            if report.applied { "applied" } else { "preview" },
+                            report.summary
+                        );
+                        println!(
+                            "  items={}  signed={}  expires {}",
+                            report.items,
+                            report.signed,
+                            time::format_rfc3339_millis(report.expires_at)
+                        );
+                        for (kind, count) in &report.by_kind {
+                            println!("  {kind:<18} {count}");
+                        }
+                        if !report.applied {
+                            println!("  pass --apply to store these hashes locally");
+                        }
+                    }
+                }
+                SignalCommand::Publish {
+                    out_dir,
+                    days,
+                    key,
+                    min_hits,
+                } => {
+                    let key = read_key_bytes(Some(key.as_path()))?;
+                    let path =
+                        engine.publish_signal_bundle(&out_dir, days, key.as_deref(), min_hits)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "path": path,
+                                "directory": out_dir,
+                                "days": days,
+                                "min_hits": min_hits.clamp(1, 100),
+                                "signed": true
+                            }))?
+                        );
+                    } else {
+                        println!("signed signal bundle published to {}", path.display());
+                        println!(
+                            "  directory {}  ttl {days} day(s)  min_hits {}",
+                            out_dir.display(),
+                            min_hits.clamp(1, 100)
+                        );
+                    }
+                }
+                SignalCommand::Fetch { dir, key, apply } => {
+                    let key = read_key_bytes(key.as_deref())?;
+                    let report = engine.fetch_signal_directory(&dir, key.as_deref(), apply)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!(
+                            "signal feed {}: {}",
+                            if apply { "applied" } else { "preview" },
+                            report.summary
+                        );
+                        for entry in &report.entries {
+                            let state = match (&entry.error, entry.applied, entry.skipped_seen) {
+                                (Some(error), _, _) => format!("INVALID: {error}"),
+                                (None, true, _) => "applied".to_string(),
+                                (None, false, true) => "already seen".to_string(),
+                                (None, false, false) => "valid (preview)".to_string(),
+                            };
+                            println!(
+                                "  {:<48} items={:<4} signed={:<5} {}",
+                                entry.file, entry.items, entry.signed, state
+                            );
+                        }
+                        if !apply {
+                            println!("  pass --apply to merge validated bundles locally");
+                        }
+                    }
+                }
+                SignalCommand::Revoke {
+                    kind,
+                    hash,
+                    by,
+                    feed,
+                    key,
+                    days,
+                } => {
+                    let status = engine.revoke_signal(&kind, &hash, &by)?;
+                    let published = match feed.as_deref() {
+                        Some(dir) => {
+                            let key_bytes = read_key_bytes(key.as_deref())?.ok_or_else(|| {
+                                boxed_error("--feed needs --key to sign the revocation list")
+                            })?;
+                            Some(engine.publish_revocation_list(
+                                dir,
+                                days,
+                                Some(key_bytes.as_slice()),
+                            )?)
+                        }
+                        None => None,
+                    };
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": status,
+                                "published": published,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "signal revoked: {}:{} (active items {}, revoked {})",
+                            kind,
+                            hash.to_ascii_lowercase(),
+                            status.items,
+                            status.revoked
+                        );
+                        if let Some(path) = published {
+                            println!("  signed revocation list written to {}", path.display());
+                        }
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Approval { command } => {
+            match command {
+                ApprovalCommand::SetPassphrase { stdin } => {
+                    let passphrase = if stdin {
+                        let mut line = String::new();
+                        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)?;
+                        line.trim_end_matches(['\r', '\n']).to_string()
+                    } else {
+                        std::env::var("SECURITAI_APPROVAL_PASSPHRASE").map_err(|_| {
+                            boxed_error(
+                                "set SECURITAI_APPROVAL_PASSPHRASE or pass --stdin to read the passphrase",
+                            )
+                        })?
+                    };
+                    if passphrase.trim().is_empty() {
+                        return Err(boxed_error("approval passphrase must not be empty"));
+                    }
+                    engine.set_approval_passphrase(&passphrase)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "passphrase_configured": true,
+                                "stored": "argon2id hash only"
+                            }))?
+                        );
+                    } else {
+                        println!("approval passphrase configured (Argon2id hash stored; passphrase not stored)");
+                    }
+                }
+                ApprovalCommand::ClearPassphrase => {
+                    let existed = engine.clear_approval_passphrase()?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "cleared": existed
+                            }))?
+                        );
+                    } else if existed {
+                        println!("approval passphrase cleared; dual control falls back to two local accounts");
+                    } else {
+                        println!("no approval passphrase was configured");
+                    }
+                }
+                ApprovalCommand::Status => {
+                    let status = engine.approval_status()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&status)?);
+                    } else {
+                        println!(
+                            "passphrase factor   {}",
+                            if status.passphrase_configured {
+                                "configured (required for dual-control updates)"
+                            } else {
+                                "not configured (two local accounts only)"
+                            }
+                        );
+                        println!("passphrase env      {}", status.passphrase_env);
+                        println!("break-glass env     {}", status.break_glass_token_env);
+                        println!(
+                            "pending post-reviews {} break-glass token(s)",
+                            status.pending_break_glass_reviews
+                        );
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Feedback { command } => {
+            match command {
+                FeedbackCommand::Set {
+                    detection_id,
+                    label,
+                    analyst,
+                    note,
+                } => {
+                    let record = engine.record_feedback(&detection_id, &label, &analyst, &note)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&record)?);
+                    } else {
+                        println!(
+                            "feedback recorded: {} -> {} (by {}, {})",
+                            record.detection_id,
+                            record.label,
+                            record.analyst,
+                            time::format_rfc3339_millis(record.created_at)
+                        );
+                    }
+                }
+                FeedbackCommand::List { limit } => {
+                    let records = engine.list_feedback(limit)?;
+                    let counts = engine.feedback_counts()?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "feedback": records,
+                                "counts": counts,
+                            }))?
+                        );
+                    } else if records.is_empty() {
+                        println!("no analyst feedback recorded");
+                    } else {
+                        println!(
+                            "analyst feedback (total {}, confirmed_threat={}, false_positive={}, needs_more_info={})",
+                            counts.total,
+                            counts.by_label.get("confirmed_threat").copied().unwrap_or(0),
+                            counts.by_label.get("false_positive").copied().unwrap_or(0),
+                            counts.by_label.get("needs_more_info").copied().unwrap_or(0)
+                        );
+                        for item in &records {
+                            println!(
+                                "  {}  {:<16} {:<16} {}",
+                                time::format_rfc3339_millis(item.created_at),
+                                item.label,
+                                item.analyst,
+                                item.detection_id
+                            );
+                            if !item.note.is_empty() {
+                                println!("    note: {}", item.note);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Playbook { command } => {
+            match command {
+                PlaybookCommand::RunPatch {
+                    rule,
+                    ttl_hours,
+                    by,
+                    second,
+                    dry_run,
+                } => {
+                    let parsed = parse_patch_rule(&rule)?;
+                    let passphrase = approval_passphrase_from_env()?;
+                    let run = engine.run_virtual_patch_playbook(
+                        parsed,
+                        ttl_hours,
+                        &by,
+                        &second,
+                        passphrase.as_deref(),
+                        dry_run,
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&run)?);
+                    } else {
+                        println!(
+                            "playbook run {} [{}]{}: {} -> {}",
+                            run.run_id,
+                            run.status,
+                            if dry_run { " (dry-run)" } else { "" },
+                            run.action,
+                            run.target
+                        );
+                        println!(
+                            "  approved by {} and {} at {}",
+                            run.created_by,
+                            run.second_approver,
+                            time::format_rfc3339_millis(run.created_at)
+                        );
+                    }
+                }
+                PlaybookCommand::RunHostsBlock {
+                    domains,
+                    hosts_file,
+                    by,
+                    second,
+                    dry_run,
+                } => {
+                    let passphrase = approval_passphrase_from_env()?;
+                    let run = engine.run_hosts_block_playbook(
+                        domains,
+                        hosts_file,
+                        &by,
+                        &second,
+                        passphrase.as_deref(),
+                        dry_run,
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&run)?);
+                    } else {
+                        println!(
+                            "playbook run {} [{}]{}: {} -> {}",
+                            run.run_id,
+                            run.status,
+                            if dry_run { " (dry-run)" } else { "" },
+                            run.action,
+                            run.target
+                        );
+                        println!(
+                            "  approved by {} and {} at {}",
+                            run.created_by,
+                            run.second_approver,
+                            time::format_rfc3339_millis(run.created_at)
+                        );
+                    }
+                }
+                PlaybookCommand::List { limit } => {
+                    let runs = engine.list_playbook_runs(limit)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({ "playbook_runs": runs })
+                            )?
+                        );
+                    } else if runs.is_empty() {
+                        println!("no playbook runs recorded");
+                    } else {
+                        for run in &runs {
+                            println!(
+                                "{}  [{}]  {} -> {}  by {}+{}  {}",
+                                run.run_id,
+                                run.status,
+                                run.action,
+                                run.target,
+                                run.created_by,
+                                run.second_approver,
+                                time::format_rfc3339_millis(run.created_at)
+                            );
+                        }
+                    }
+                }
+                PlaybookCommand::Rollback {
+                    run_id,
+                    operator,
+                    reason,
+                } => {
+                    let run = engine.rollback_playbook_run(&run_id, &operator, &reason)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&run)?);
+                    } else {
+                        println!(
+                            "playbook run {} rolled back by {}: {}",
+                            run.run_id, operator, run.target
+                        );
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Fuzz {
+            iterations,
+            seed,
+            min_recall,
+            fail_on_benign_block,
+        } => {
+            if let Some(threshold) = min_recall {
+                if !(0.0..=1.0).contains(&threshold) {
+                    return Err(boxed_error("--min-recall must be within 0..=1"));
+                }
+            }
+            let report = engine.fuzz_report(iterations, seed)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "mutation fuzz  seed={}  iterations={}  read_only={}",
+                    report.seed, report.iterations, report.read_only
+                );
+                println!(
+                    "  attacks detected {}/{}  recall {}",
+                    report.attack_detected,
+                    report.attack_cases,
+                    report
+                        .attack_recall
+                        .map(|value| format!("{:.2}", value * 100.0) + "%")
+                        .unwrap_or_else(|| "n/a".to_string())
+                );
+                println!(
+                    "  benign restricted {}/{}  fpr {}",
+                    report.benign_false_positives,
+                    report.benign_cases,
+                    report
+                        .benign_fpr
+                        .map(|value| format!("{:.2}", value * 100.0) + "%")
+                        .unwrap_or_else(|| "n/a".to_string())
+                );
+                println!("  mean duration {:.0} us", report.mean_duration_us);
+                for note in &report.notes {
+                    println!("  note: {note}");
+                }
+            }
+            let mut exit = EXIT_OK;
+            if let Some(threshold) = min_recall {
+                if report.attack_recall.unwrap_or(0.0) < threshold {
+                    eprintln!(
+                        "fuzz gate failed: attack recall {:.3} is below --min-recall {:.3}",
+                        report.attack_recall.unwrap_or(0.0),
+                        threshold
+                    );
+                    exit = EXIT_ERROR;
+                }
+            }
+            if fail_on_benign_block && report.benign_false_positives > 0 {
+                eprintln!(
+                    "fuzz gate failed: {} benign mutation(s) were restricted",
+                    report.benign_false_positives
+                );
+                exit = EXIT_ERROR;
+            }
+            Ok(exit)
+        }
+        ZeroDayCommand::Backup { out } => {
+            let path = engine.storage().backup(&out)?;
+            engine.storage().append_audit(
+                "cli",
+                "storage.backup",
+                Some(&path.display().to_string()),
+                "success",
+                Some(&format!("destination={}", path.display())),
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "backup": path }))?
+                );
+            } else {
+                println!("database backup written to {}", path.display());
+            }
+            Ok(EXIT_OK)
+        }
+        ZeroDayCommand::Restore { .. } => {
+            unreachable!("restore is handled before the engine is opened")
+        }
     }
+}
+
+fn read_key_bytes(path: Option<&Path>) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() {
+        return Err(boxed_error(format!("key file {} is empty", path.display())));
+    }
+    Ok(Some(bytes))
+}
+
+fn approval_passphrase_from_env() -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match std::env::var("SECURITAI_APPROVAL_PASSPHRASE") {
+        Ok(value) => {
+            let trimmed = value.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                Err(boxed_error(
+                    "SECURITAI_APPROVAL_PASSPHRASE is set but empty; unset it or provide the passphrase",
+                ))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(boxed_error(format!(
+            "cannot read SECURITAI_APPROVAL_PASSPHRASE: {error}"
+        ))),
+    }
+}
+
+fn restore_database_from_backup(
+    input: &Path,
+    to: &Path,
+    confirm: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if !confirm {
+        return Err(boxed_error(
+            "restore needs --confirm; it creates the destination database from the backup",
+        ));
+    }
+    if !input.is_file() {
+        return Err(boxed_error(format!(
+            "backup file '{}' does not exist",
+            input.display()
+        )));
+    }
+    if to == input {
+        return Err(boxed_error(
+            "restore destination must differ from the backup file",
+        ));
+    }
+    if to.exists() {
+        return Err(boxed_error(format!(
+            "restore destination '{}' already exists; choose a new path",
+            to.display()
+        )));
+    }
+    let file_name = to
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| boxed_error("restore destination needs a file name"))?;
+    let temp = to.with_file_name(format!(".{file_name}.restore-{}.tmp", std::process::id()));
+    std::fs::copy(input, &temp)?;
+    let result = (|| -> Result<String, Box<dyn std::error::Error>> {
+        let storage = securitai_storage::Storage::open(&temp)?;
+        let integrity = storage.integrity_check()?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(boxed_error(format!(
+                "backup integrity check failed: {integrity}"
+            )));
+        }
+        let schema = storage.schema_version()?;
+        let audit = storage.verify_audit_chain()?;
+        if !audit.valid {
+            return Err(boxed_error(format!(
+                "backup audit chain is invalid (broken at {}); refusing to restore",
+                audit.broken_at.unwrap_or_else(|| "unknown".to_string())
+            )));
+        }
+        let restored_to = storage.backup(to)?;
+        storage.append_audit(
+            "cli",
+            "storage.restore",
+            Some(&restored_to.display().to_string()),
+            "success",
+            Some(&format!(
+                "source={}; destination={}; schema_version={schema}",
+                input.display(),
+                restored_to.display()
+            )),
+        )?;
+        let restored = securitai_storage::Storage::open(&restored_to)?;
+        let restored_integrity = restored.integrity_check()?;
+        let restored_schema = restored.schema_version()?;
+        let restored_audit = restored.verify_audit_chain()?;
+        if !restored_audit.valid {
+            return Err(boxed_error(
+                "restored database audit chain verification failed; remove the destination and inspect the backup",
+            ));
+        }
+        Ok(format!(
+            "backup restored to {} (integrity {restored_integrity}, schema v{restored_schema}, audit chain verified with {} entries)",
+            restored_to.display(),
+            restored_audit.entries
+        ))
+    })();
+    let _ = std::fs::remove_file(&temp);
+    result
 }
 
 fn handle_surface(
@@ -3475,6 +4714,25 @@ fn handle_surface(
     }
 }
 
+fn parse_patch_rule(rule: &Path) -> Result<Rule, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(rule)?;
+    match serde_json::from_str::<Rule>(&raw) {
+        Ok(rule) => Ok(rule),
+        Err(_) => {
+            let rules = load_rules(&raw)?;
+            if rules.len() != 1 {
+                return Err(boxed_error(
+                    "a virtual patch file must contain exactly one rule",
+                ));
+            }
+            Ok(rules
+                .into_iter()
+                .next()
+                .expect("the rule count was checked"))
+        }
+    }
+}
+
 fn handle_patch(
     db: Option<&Path>,
     command: PatchCommand,
@@ -3482,24 +4740,31 @@ fn handle_patch(
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let engine = open_engine(db)?;
     match command {
-        PatchCommand::Add { rule, ttl_hours } => {
-            let raw = std::fs::read_to_string(&rule)?;
-            let single = match serde_json::from_str::<Rule>(&raw) {
-                Ok(rule) => rule,
-                Err(_) => {
-                    let rules = load_rules(&raw)?;
-                    if rules.len() != 1 {
-                        return Err(boxed_error(
-                            "a virtual patch file must contain exactly one rule",
-                        ));
-                    }
-                    rules
-                        .into_iter()
-                        .next()
-                        .expect("the rule count was checked")
+        PatchCommand::Add {
+            rule,
+            ttl_hours,
+            by,
+            second,
+        } => {
+            let single = parse_patch_rule(&rule)?;
+            let patch = match (by.as_deref(), second.as_deref()) {
+                (Some(first), Some(second)) => {
+                    let passphrase = approval_passphrase_from_env()?;
+                    engine.install_virtual_patch_with_approval_and_passphrase(
+                        single,
+                        ttl_hours,
+                        first,
+                        second,
+                        passphrase.as_deref(),
+                    )?
+                }
+                (None, None) => engine.install_virtual_patch(single, ttl_hours)?,
+                _ => {
+                    return Err(boxed_error(
+                        "--by and --second must be provided together for dual-control approval",
+                    ))
                 }
             };
-            let patch = engine.install_virtual_patch(single, ttl_hours)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&patch)?);
             } else {
@@ -3511,6 +4776,43 @@ fn handle_patch(
                     time::format_rfc3339_millis(patch.expires_at),
                     ttl_hours
                 );
+                if by.is_some() {
+                    println!("  approval two local accounts");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::Lab { rule, events } => {
+            let single = parse_patch_rule(&rule)?;
+            let preview = engine.preview_virtual_patch(&single, events)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+                return Ok(EXIT_OK);
+            }
+            println!("virtual patch shadow lab (nothing installed)");
+            println!(
+                "  rule          {} ({})",
+                preview.rule_id, preview.rule_name
+            );
+            println!("  {}", preview.summary);
+            if !preview.warnings.is_empty() {
+                println!("warnings");
+                for warning in &preview.warnings {
+                    println!("  - {warning}");
+                }
+            }
+            if !preview.samples.is_empty() {
+                println!("newly restricted samples");
+                for sample in &preview.samples {
+                    println!(
+                        "  {:<18} {} -> {}  risk {:.1}  {}",
+                        sample.event_type,
+                        sample.baseline_decision.as_str(),
+                        sample.candidate_decision.as_str(),
+                        sample.risk_score,
+                        sample.summary
+                    );
+                }
             }
             Ok(EXIT_OK)
         }
@@ -3547,6 +4849,132 @@ fn handle_patch(
                 );
             } else {
                 println!("virtual patch '{id}' removed");
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::Renew {
+            id,
+            ttl_hours,
+            by,
+            second,
+        } => {
+            let passphrase = approval_passphrase_from_env()?;
+            let patch = engine.renew_virtual_patch_with_approval_and_passphrase(
+                &id,
+                ttl_hours,
+                &by,
+                &second,
+                passphrase.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&patch)?);
+            } else {
+                println!(
+                    "virtual patch '{}' renewed until {} ({} hour(s))",
+                    patch.rule_id,
+                    time::format_rfc3339_millis(patch.expires_at),
+                    ttl_hours
+                );
+                println!("  approval two local accounts (+ passphrase factor when configured)");
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::BreakGlassIssue {
+            id,
+            operator,
+            reason,
+            ttl_minutes,
+        } => {
+            let grant = engine.issue_break_glass_token(&id, &operator, &reason, ttl_minutes)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&grant)?);
+            } else {
+                println!("break-glass token issued (shown once, only its hash is stored)");
+                println!("  token_id {}", grant.token_id);
+                println!("  token    {}", grant.token);
+                println!("  patch    {}", grant.patch_id);
+                println!("  operator {}", grant.operator);
+                println!(
+                    "  expires  {}",
+                    time::format_rfc3339_millis(grant.expires_at)
+                );
+                println!(
+                    "  use with: patch break-glass-remove {} --operator {} --reason <reason> --token <token>",
+                    grant.patch_id, grant.operator
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::BreakGlassRemove {
+            id,
+            operator,
+            reason,
+            token,
+        } => {
+            let token = match token {
+                Some(token) if !token.trim().is_empty() => token,
+                _ => {
+                    return Err(boxed_error(
+                        "break-glass removal needs --token or SECURITAI_BREAK_GLASS_TOKEN (issue one with `patch break-glass-issue`)",
+                    ))
+                }
+            };
+            let record = engine
+                .break_glass_remove_virtual_patch_with_token(&id, &operator, &reason, &token)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                println!("virtual patch '{id}' removed through break-glass (audited)");
+                println!(
+                    "  token {} is now {}; post-review is required",
+                    record.token_id, record.review_status
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::BreakGlassList { limit } => {
+            let tokens = engine.list_break_glass_tokens(limit)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "tokens": tokens }))?
+                );
+            } else if tokens.is_empty() {
+                println!("no break-glass tokens recorded");
+            } else {
+                for token in &tokens {
+                    println!(
+                        "{}  {:<8}  patch={}  operator={}  expires {}",
+                        token.token_id,
+                        token.review_status,
+                        token.patch_id,
+                        token.operator,
+                        time::format_rfc3339_millis(token.expires_at)
+                    );
+                    if token.used_at.is_some() {
+                        println!(
+                            "  used_at {}  reason: {}",
+                            token.used_at.unwrap_or(0),
+                            token.used_reason.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        PatchCommand::BreakGlassReview {
+            token_id,
+            reviewer,
+            note,
+        } => {
+            let record = engine.review_break_glass_token(&token_id, &reviewer, &note)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                println!(
+                    "break-glass token {} reviewed by {} ({})",
+                    record.token_id, reviewer, record.review_status
+                );
             }
             Ok(EXIT_OK)
         }
@@ -3644,8 +5072,8 @@ fn handle_privileged(
             let hosts = hosts_file.unwrap_or_else(default_hosts_path);
             let existing = read_hosts_text(&hosts)?;
             if dry_run {
-                let rendered = render_hosts_with_blocks(&existing, &domains)
-                    .map_err(|error| boxed_error(error))?;
+                let rendered =
+                    render_hosts_with_blocks(&existing, &domains).map_err(boxed_error)?;
                 if json {
                     println!(
                         "{}",
@@ -3661,8 +5089,7 @@ fn handle_privileged(
                 }
                 return Ok(EXIT_OK);
             }
-            let rendered =
-                apply_hosts_block(&hosts, &domains).map_err(|error| boxed_error(error))?;
+            let rendered = apply_hosts_block(&hosts, &domains).map_err(boxed_error)?;
             if let Ok(engine) = open_engine(db) {
                 let _ = engine.storage().append_audit(
                     "cli",
@@ -3698,8 +5125,7 @@ fn handle_privileged(
             let hosts = hosts_file.unwrap_or_else(default_hosts_path);
             let existing = read_hosts_text(&hosts)?;
             if dry_run {
-                let rendered =
-                    render_hosts_with_blocks(&existing, &[]).map_err(|error| boxed_error(error))?;
+                let rendered = render_hosts_with_blocks(&existing, &[]).map_err(boxed_error)?;
                 if json {
                     println!(
                         "{}",
@@ -3714,7 +5140,7 @@ fn handle_privileged(
                 }
                 return Ok(EXIT_OK);
             }
-            let rendered = remove_hosts_block(&hosts).map_err(|error| boxed_error(error))?;
+            let rendered = remove_hosts_block(&hosts).map_err(boxed_error)?;
             if let Ok(engine) = open_engine(db) {
                 let _ = engine.storage().append_audit(
                     "cli",
@@ -5054,7 +6480,7 @@ fn print_evaluation(
     );
     println!("{:<12}{}", "analysis", result.assessment.analysis_source);
     if result.outcome.matched_rule_ids.is_empty() {
-        println!("{:<12}{}", "matched", "none");
+        println!("{:<12}none", "matched");
     } else {
         println!(
             "{:<12}{}",

@@ -83,12 +83,13 @@ uncert = clamp(max(1 - conf, Σ u_i*w_i / Σ w_i), 0, 1)
 - `RuleAction::Block`은 근거(위험도)를 제공하고, 최종 결정은 정책 엔진이 내립니다. 규칙의 `risk_score`는 정책 임계값과 정합해야 합니다(내장 규칙의 block 규칙은 모두 82 이상).
 - Premium 전용 `advanced` 정책은 entitlement가 허용할 때만 적용되고, 무시된 경우 `advanced_ignored: true`로 응답과 로그에 남습니다.
 
-## 5. 저장소 스키마 (schema v4)
+## 5. 저장소 스키마 (schema v5)
 
 `events`, `detections`, `rules`, `policies`, `incidents`, `quarantined_files`, `device_info`, `license_cache`, `model_registry`, `audit_logs`, `application_settings` + `schema_migrations`.
 
 - v3 마이그레이션은 tail 필터용 인덱스 `idx_detections_decision_decided_at`, `idx_detections_event`, `idx_events_type_timestamp`를 추가합니다.
 - v4 마이그레이션은 `rules.expires_at`과 `idx_rules_expires_at`을 추가합니다. `expires_at`이 있는 행은 TTL 가상 패치이고 NULL이면 영구 규칙입니다.
+- v5 마이그레이션(`005_zeroday_ops.sql`)은 `analyst_feedback`, `break_glass_tokens`, `circuit_state`, `playbook_runs` 테이블을 추가합니다. 분석가 라벨, 브레이크글래스 토큰 해시·사용·사후 검토, 재시작 간 회로 상태, 승인 플레이북 실행·롤백 기록이 여기에 저장됩니다. 승인 패스프레이즈는 Argon2id 해시(`v1$salt$hash`)만 `application_settings`에 저장합니다.
 - SQLite 연결은 저사양 호스트에 맞춰 `cache_size=-8192`(8MiB), `mmap_size=64MiB`, `wal_autocheckpoint=512`, `journal_size_limit=32MiB`로 제한합니다.
 
 - 마이그레이션은 `PRAGMA user_version`과 `schema_migrations` 테이블을 함께 사용합니다. 이 빌드보다 최신 스키마를 만나면 조용히 열지 않고 오류를 냅니다.
@@ -197,7 +198,7 @@ netstat 수집  ─┘                                                   ├─�
 ## 10. 나머지 제로데이 방어 기능
 
 - 공격면 목록 (`engine/runtime/src/surface.rs`): `surface scan`이 지정 폴더를 읽기 전용으로 걸어 실행 파일·스크립트·매크로 문서·아카이브와 실행 비트 불일치를 분류하고 축소 권고를 출력합니다. 파일을 삭제·차단·실행하지 않습니다. 심볼릭 링크와 숨김 디렉터리·`node_modules`·`target`은 건너뛰고, 파일 20,000개 또는 `--limit`에서 멈춰 `truncated`를 표시합니다.
-- 가상 패치 (schema v4): `engine.install_virtual_patch(rule, ttl_hours)`가 규칙을 검증·서명한 뒤 `rules.expires_at`을 설정합니다(1~8760시간). 만료 규칙은 엔진 시작, `agent run`의 30초 주기, `patch expire`에서 제거됩니다. 장시간 실행 중인 프록시/TCP 게이트웨이는 재시작하거나 `patch expire`를 실행할 때까지 규칙을 유지합니다.
+- 가상 패치 (schema v4): `engine.install_virtual_patch(rule, ttl_hours)`가 규칙을 검증·서명한 뒤 `rules.expires_at`을 설정합니다(1~8760시간). 만료 규칙은 엔진 시작, `agent run`과 HTTP 프록시의 30초 주기, `patch expire`에서 제거됩니다. TCP 게이트웨이는 재시작하거나 `patch expire`를 실행할 때까지 규칙을 유지합니다.
 - 복구 지표 (`Storage::recovery_metrics`): 이벤트→결정 지연, 차단 결정→격리까지의 평균 시간, 미해제 격리 중 가장 오래된 나이를 계산해 `ZeroDayMetrics`에 넣습니다. 표본이 없으면 `None`(CLI는 `n/a`)입니다.
 - SBOM (`engine/runtime/src/sbom.rs`): 빌드 시 포함된 `Cargo.lock`에서 크레이트 이름·버전·체크섬을 파싱해 CycloneDX 1.5 JSON을 만듭니다. 취약점 자문 매칭은 포함하지 않습니다.
 - 권한 기반 통제 (`engine/enforcement/src/privileged.rs`): `privilege_status()`가 권한 상승 여부와 통제 가용성을 보고합니다. `apply_hosts_block`/`remove_hosts_block`은 Unix에서 관리자 권한을 확인한 뒤 hosts 파일의 표시 블록(`# BEGIN/END securitai-block`)만 원자적으로 교체합니다. 사전 실행 차단(Endpoint Security+공증된 시스템 확장), 시스템 전역 네트워크 필터(Network Extension), 메모리 완화 강제(W^X/CFI/PAC/ASLR)는 서명된 OS 구성요소가 없으므로 항상 `unavailable`로 보고합니다.
@@ -221,3 +222,17 @@ netstat 수집  ─┘                                                   ├─�
 - 요청(HTTP/API)이 소스 라우트와 매칭되고, 같은 파일에 해당 sink가 있으며, 페이로드(query·body·semantic·analysis)가 그 sink 범주의 마커를 포함할 때만 기여합니다. 기여는 `risk 100`, `reliability 0.50`으로 상한이 걸려 집계 risk 최대 50, 즉 `hold`까지만 가능하고 `block`은 불가합니다. 규칙·다른 분석기의 매칭이 없으면 `hold`로 전달됩니다.
 - CLI: `proxy run --app-source <path>`가 명시 경로를 우선 사용하고, reverse 모드에서 loopback 업스트림이면 `--app-source-port` 또는 업스트림 포트로 자동 탐색합니다. `--no-app-source`는 자동 탐색을 끕니다. 자동 탐색 실패는 경고만 출력하고 프록시는 계속 동작하며, 명시 경로 오류는 시작을 중단합니다.
 - 한계: 파일 단위 sink 연관, 프레임워크 패턴 기반 라우트 추출이라는 휴리스틱입니다. 지원하지 않는 언어·동적 라우팅·간접 호출은 잡지 못하며, 정확도 보장이나 단독 차단 근거가 아닙니다. transformers/MLX 같은 별도 ML 런타임은 필요하지 않습니다.
+
+
+## 13. 제로데이 운영 계층 (`engine/runtime/src/{triage,feedback,block_gate,circuit,drift,exposure,patch_lab,redteam,signals,survival,breakglass,playbooks,advisory,fuzzing,shadow_patch}.rs`)
+
+- **교차 증거 블록 게이트** (`block_gate.rs`, 정책 `block_gate` 절): 기본은 `Option::None`(비활성)이며, `zeroday block-gate enable/disable`은 이인 승인(+Argon2id 패스프레이즈)과 정책 버전 증가, `policy.update.approval`·`block_gate.enable/disable` 감사를 요구합니다. 게이트는 `hold`·비분석실패·`applied_max_decision`이 `block`을 허용·`min_risk`/`min_confidence` 충족일 때만 평가하고, 서로 다른 증거 종류가 `min_evidence`(2..=6)개 이상이며 그중 하나 이상이 결정론적 앵커(`deterministic_rule`, 4단계 완전 `circuit_chain`, `canary_route`)일 때만 `PolicyOutcome`을 `block`으로 승격합니다. `imported_signal`, `source_flow`, `model_signal`은 보강 증거일 뿐 앵커가 될 수 없습니다. 승격은 `block-gate:` 이유·`block_gate.promote` 감사·`BlockGateReport`를 남기고, risk/assessment/규칙/모델은 바꾸지 않습니다. 게이트는 정책 JSON(`block_gate`)으로 저장되며 replay fingerprint의 policy digest에 포함됩니다. 동적 증거는 오프라인 replay에서 재구성되지 않습니다.
+- **3색 분류와 판결 카드** (`triage.rs`, `feedback.rs`): `review_queue`는 최근 저장 결정을 `observe`/`review`/`deterministic`으로 나누고 규칙 없이 제한된 결정을 `model_only`로 표시합니다. `judgment_card`는 저장 탐지·이벤트·증거·감사·소스 접지·현재 정책의 `block_readiness`를 한 카드로 보여주고 최신 분석가 라벨을 포함합니다. `review_queue` 항목은 `block_gate`, `block_ready`, `evidence_classes`를 포함합니다. 라벨(`confirmed_threat`/`false_positive`/`needs_more_info`)은 `analyst_feedback`에 저장되고 `analyst.feedback` 감사를 남기며 결정·규칙·모델을 자동 변경하지 않습니다. 대시보드는 `GET /api/triage`, `GET /api/judgment/<id>`, `POST /api/feedback`(CSRF 필요)과 검토 큐 탭을 제공합니다.
+- **행위 회로 차단기** (`circuit.rs`): `context_id` 또는 PID별 `download → execute → persist → exfil` 단계를 15분 창에서 추적합니다. 전이는 risk 62·confidence 0.72의 hold-only 기여를 만듭니다. 전이 시 SQLite `circuit_state`에 스냅샷을 저장하고 기동·신규 컨텍스트에서 복원하므로 같은 DB를 쓰는 재시작 프로세스에서 체인이 이어집니다(단일 호스트 근사 공유이며 분산 스트림은 없음). 메모리 상태는 최대 1,024 컨텍스트, 최근 32 브리치입니다. 2~3단계 전이는 hold-only이며, 4단계가 모두 찬 체인만 명시적 블록 게이트의 결정론적 앵커가 됩니다.
+- **하이브리드 드리프트** (`drift.rs`): `ai-zeroday` 기여의 `sparse_probability_attack`/`dense_probability_attack` 차이와 양성 비율을 최근 256건에서 집계하고 상태별 권고를 함께 보고합니다. 판정을 바꾸지 않고 `stable`/`watch`/`drift`만 보고합니다.
+- **노출·카나리·데이터 흐름** (`exposure.rs`, `source_context.rs`): `api_map`은 라우트별 sink 가중치(`sql`/`command` 5, `deserialize` 4, `file` 3, `template` 2), 결정론적/회전 카나리 경로, 라우트 로컬 경량 데이터 흐름(`tainted_flows`, `reachable`, `flow_sinks`)을 계산합니다. 미지원 확장자는 `unsupported_languages`로 집계하고 추측하지 않습니다. 카나리 경로 요청은 risk 61의 hold-only 신호이며, `source-context:flow` 증거가 흐름을 입증하면 보강 증거로, 카나리 히트는 명시적 게이트에서 두 번째 증거와 함께 앵커로 계산됩니다. `exposure_map_with_advisories`는 가상 패치 만료 임박 알림과 오프라인 자문 피드 매칭을 결합하며 온라인 CVE 조회는 하지 않습니다. 프록시는 opt-in `--serve-canary`에서 카나리 경로에 Securitai 흔적 없는 디코이 404를 반환하고 `canary_served` 트랜잭션을 남기며, `--rotate-canary-salt`로 경로 salt를 회전합니다.
+- **가상 패치 실험실과 섀도 평가** (`patch_lab.rs`, `shadow_patch.rs`): `patch lab`은 후보 규칙을 설치하지 않고 최근 저장 이벤트를 현재 규칙과 후보 규칙으로 두 번 평가해 새로 제한되는 이벤트와 샘플을 보고합니다. 프록시 `--shadow-patch`는 실제 요청을 후보 규칙으로 기록만 평가하고 `--shadow-scope`/`--shadow-client` 범위를 지키며 판정을 바꾸지 않습니다.
+- **해시 신호 피드** (`signals.rs`): 최근 제한 탐지에서 지표별 SHA-256 해시만 추출합니다(HTTP payload, DNS query, process command, network endpoint, file hash/path, behavior). 번들은 만료 시각·digest·선택적 HMAC-SHA256 서명을 가지며 `--min-hits`로 관측 횟수를 필터링합니다. `publish`/`fetch`는 로컬 디렉터리에서 서명 번들과 서명 철회 목록을 검증·병합하고 seen digest로 중복 적용을 막으며 미리보기와 `--apply`를 분리합니다. 철회된 해시는 저장 세트와 매칭에서 제외됩니다. 일치하는 이벤트는 risk 58의 hold-only 신호를 받으며, 명시적 게이트에서는 비앵커 보강 증거로만 계산됩니다.
+- **승인 요소·브레이크글래스·플레이북** (`breakglass.rs`, `playbooks.rs`, `engine.rs`): 가상 패치 설치/갱신·정책 저장·플레이북은 두 개의 서로 다른 로컬 계정과 선택적 Argon2id 패스프레이즈 요소를 요구합니다. 브레이크글래스는 관리자 권한으로 발급한 1..=60분 단일 사용 토큰(SHA-256 해시만 저장)과 사용 후 `pending` 사후 검토를 요구합니다. 플레이북은 `virtual_patch` 설치/롤백과 `hosts_block` 추가/롤백을 dry-run 또는 실제로 실행하고 `playbook_runs`에 기록합니다(실제 hosts 수정은 관리자 권한 필요).
+- **적대적 하네스와 생존 예산** (`redteam.rs`, `fuzzing.rs`, `survival.rs`): `redteam_report`는 고정 19건을 `evaluate_with`로 읽기 전용 평가합니다. `fuzz_report`는 결정론적 변이로 공격 회수율·정상 제한률을 측정하고 DB를 쓰지 않습니다. `defense_budget`은 규칙·AI·감사 상태로 `normal`/`rules_only`/`restricted`를 판정하고 검출 5초·격리 60초·미해제 격리 24시간 목표와 플레이북을 보고합니다. `restricted` 모드에서 프록시는 업스트림 연결 전에 503을 반환합니다.
+- **오프라인 자문과 백업** (`advisory.rs`, CLI): 오프라인 자문 JSON의 digest/HMAC·신선도·만료를 검증하고 VEX `not_affected`를 제외한 뒤 내장 SBOM semver와 매칭합니다. `zeroday backup`은 `VACUUM INTO`로 백업하고 `zeroday restore --confirm`은 새 DB 경로에 무결성·schema·감사 체인을 검증해 복원합니다. 한계와 후속 상태는 `docs/ZERODAY_ROADMAP.md`, 검증 현황은 `docs/RELEASE_VERIFICATION.md`에 정리합니다.

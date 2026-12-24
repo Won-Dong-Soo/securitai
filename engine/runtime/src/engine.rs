@@ -1,9 +1,15 @@
 //! The wired engine.
 
 use crate::adaptive::AdaptiveHoldTracker;
+use crate::block_gate::{evaluate_block_gate, promoted_reason, BlockGateReport};
+use crate::circuit::{apply_breach, context_key_for, CircuitBreaker, CircuitReport};
+use crate::drift::{DriftMonitor, DriftReport};
 use crate::replay::{DecisionFingerprint, ReplayReport};
+use crate::shadow_patch::ShadowPatchState;
+use crate::signals::{SignalRegistry, SignalStatus};
 use crate::source_context::{SourceContext, SourceContextAnalyzer};
 use crate::status::{Diagnostics, PlatformInfo, StatusSnapshot};
+use crate::triage::merge_hold_signal;
 use crate::zeroday::{SelfCheckReport, ZeroDayPosture};
 use crate::EngineError;
 use securitai_ai::{
@@ -55,6 +61,8 @@ pub struct EvaluatedEvent {
     pub outcome: PolicyOutcome,
     pub detection_id: String,
     pub tier: String,
+    /// Explicit corroborated block-gate evaluation for this decision.
+    pub block_gate: BlockGateReport,
 }
 
 impl EvaluatedEvent {
@@ -191,6 +199,16 @@ pub struct SecurityEngine {
     adaptive: Mutex<AdaptiveHoldTracker>,
     /// Stateful progress of every sequence rule.
     sequence: Mutex<SequenceTracker>,
+    /// Bounded behaviour chain breaker (holds only, never blocks alone).
+    circuit: Mutex<CircuitBreaker>,
+    /// Optional candidate rule evaluated on live traffic without changing decisions.
+    pub(crate) shadow_patch: RwLock<Option<ShadowPatchState>>,
+    /// Cached survival-mode gate for the proxy (5 second TTL).
+    pub(crate) survival_cache: Mutex<Option<(i64, crate::survival::SurvivalMode)>>,
+    /// Hybrid sparse/dense disagreement and drift monitor.
+    drift: Mutex<DriftMonitor>,
+    /// Validated hashed signals imported from a local bundle.
+    pub(crate) signals: RwLock<SignalRegistry>,
     started_at: i64,
     counters: Mutex<Counters>,
 }
@@ -699,6 +717,11 @@ impl SecurityEngine {
             config.dedup_window_secs,
         ));
         let adaptive_hold = config.adaptive_hold;
+        let signals = crate::signals::load_registry(&storage)?;
+        let mut circuit_breaker = CircuitBreaker::new();
+        for state in storage.list_circuit_states(1024)? {
+            circuit_breaker.restore(&state.context_key, &state.stages, state.last_seen);
+        }
 
         Ok(Self {
             config,
@@ -720,6 +743,11 @@ impl SecurityEngine {
             behavior: Mutex::new(BehaviorAnalyzer::new(BehaviorConfig::default())),
             adaptive: Mutex::new(AdaptiveHoldTracker::new(adaptive_hold)),
             sequence: Mutex::new(SequenceTracker::new()),
+            circuit: Mutex::new(circuit_breaker),
+            shadow_patch: RwLock::new(None),
+            survival_cache: Mutex::new(None),
+            drift: Mutex::new(DriftMonitor::new()),
+            signals: RwLock::new(signals),
             started_at: securitai_core::time::now_millis(),
             counters: Mutex::new(Counters::default()),
         })
@@ -809,6 +837,13 @@ impl SecurityEngine {
         self.source_context().is_some()
     }
 
+    /// Matches a raw request path against the attached source canaries. The
+    /// proxy uses this to answer a canary route locally (decoy 404) when the
+    /// operator opted in; the engine still records the canary hold.
+    pub fn canary_by_path(&self, path: &str) -> Option<crate::source_context::SourceCanary> {
+        self.source_context()?.canary_by_path(path)
+    }
+
     /// Human-readable model state for status/diagnostics. The static HTTP
     /// classifier and NEXUS are separate bundles, so report both rather than
     /// saying "disabled" merely because the static bundle is absent.
@@ -855,14 +890,14 @@ impl SecurityEngine {
             .retained_events()
     }
 
-    fn rules_snapshot(&self) -> Arc<RuleSet> {
+    pub(crate) fn rules_snapshot(&self) -> Arc<RuleSet> {
         self.rules
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
-    fn policy_snapshot(&self) -> Policy {
+    pub(crate) fn policy_snapshot(&self) -> Policy {
         self.policy
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -932,11 +967,88 @@ impl SecurityEngine {
             sort_matches(&mut evaluation.matches);
         }
 
-        let assessment = self
+        let mut assessment = self
             .risk
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .analyze(event, &evaluation);
+
+        // Source-derived canary routes are local decoys; reaching one is a
+        // high-signal hold, never a block on its own.
+        if let Some(context) = self.source_context() {
+            if let Some(canary) = context.canary_hit(event) {
+                let detail = serde_json::to_value(&canary)?;
+                merge_hold_signal(
+                    &mut assessment,
+                    "source-canary",
+                    61.0,
+                    0.78,
+                    "source-canary:route".to_string(),
+                    format!(
+                        "request reached a deterministic source canary derived from '{}' in {}; hold for review",
+                        canary.route, canary.file
+                    ),
+                    detail,
+                );
+            }
+        }
+        // Imported hashed signals and the behaviour circuit breaker are bounded
+        // hold contributions; the explicit block gate may later promote a hold
+        // only when independent evidence and a deterministic anchor line up.
+        let signal_match = self
+            .signals
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .match_event(event);
+        if let Some(matched) = signal_match {
+            crate::signals::apply_match(&mut assessment, &matched);
+        }
+        // Restore a persisted context on first sight, then track the chain.
+        // Only changed stages are written back, so the hot path stays bounded.
+        let circuit_key = context_key_for(event);
+        let persisted = match circuit_key.as_deref() {
+            Some(key) => {
+                let known = self
+                    .circuit
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .has_context(key);
+                if known {
+                    None
+                } else {
+                    self.storage.circuit_state(key)?
+                }
+            }
+            None => None,
+        };
+        let (breach, pending_state) = {
+            let mut breaker = self
+                .circuit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = persisted.as_ref() {
+                breaker.restore(&state.context_key, &state.stages, state.last_seen);
+            }
+            let (breach, changed) = breaker.observe_tracked(event);
+            let pending = if changed {
+                circuit_key
+                    .as_deref()
+                    .and_then(|key| breaker.snapshot_state(key, securitai_core::time::now_millis()))
+            } else {
+                None
+            };
+            (breach, pending)
+        };
+        if let Some(state) = pending_state {
+            self.storage.save_circuit_state(&state)?;
+        }
+        if let Some(breach) = breach {
+            apply_breach(&mut assessment, &breach);
+        }
+        self.drift
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observe(&assessment);
 
         let mut policy = self.policy_snapshot();
         if self.config.ai_only && event.event_type.is_http() {
@@ -971,6 +1083,35 @@ impl SecurityEngine {
             &assessment,
             evaluation.rule_ids(),
         );
+        let block_gate = evaluate_block_gate(
+            policy.block_gate.as_ref(),
+            &outcome,
+            &assessment,
+            &outcome.matched_rule_ids,
+        );
+        if block_gate.promoted {
+            outcome.reason = promoted_reason(&block_gate, &outcome.reason);
+            outcome.decision = PolicyDecision::Block;
+            self.storage.append_audit(
+                "engine",
+                "block_gate.promote",
+                Some(&event.event_id.as_string()),
+                "block",
+                Some(&format!(
+                    "classes=[{}]; risk={:.1}; confidence={:.2}; anchors={}",
+                    block_gate.evidence_classes.join(","),
+                    block_gate.risk_score,
+                    block_gate.confidence,
+                    block_gate
+                        .evidence
+                        .iter()
+                        .filter(|item| item.anchor)
+                        .map(|item| item.class.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )),
+            )?;
+        }
         if adaptive_escalate
             && outcome.decision == PolicyDecision::Hold
             && !outcome.analysis_failure
@@ -979,7 +1120,7 @@ impl SecurityEngine {
                 .http
                 .request
                 .max_decision
-                .map_or(true, |cap| cap >= PolicyDecision::Block)
+                .is_none_or(|cap| cap >= PolicyDecision::Block)
         {
             if let Some(client) = adaptive_client.as_deref() {
                 outcome.decision = PolicyDecision::Block;
@@ -1104,6 +1245,7 @@ impl SecurityEngine {
             outcome,
             detection_id,
             tier: self.entitlement.tier().to_string(),
+            block_gate,
         })
     }
 
@@ -1935,6 +2077,88 @@ impl SecurityEngine {
         Ok(())
     }
 
+    /// Installs a virtual patch after two distinct local accounts approve it.
+    ///
+    /// The names resolve through the host account database, like containment
+    /// release approval. This is an additional operational guardrail, not an
+    /// MFA proof of who typed the names.
+    pub fn install_virtual_patch_with_approval(
+        &self,
+        rule: Rule,
+        ttl_hours: u64,
+        first: &str,
+        second: &str,
+    ) -> Result<VirtualPatchRecord, EngineError> {
+        self.install_virtual_patch_with_approval_and_passphrase(
+            rule, ttl_hours, first, second, None,
+        )
+    }
+
+    /// Installs a virtual patch after two distinct local accounts approve it
+    /// and, when configured, the approval passphrase matches. `passphrase` is
+    /// never logged or stored in clear text.
+    pub fn install_virtual_patch_with_approval_and_passphrase(
+        &self,
+        rule: Rule,
+        ttl_hours: u64,
+        first: &str,
+        second: &str,
+        passphrase: Option<&str>,
+    ) -> Result<VirtualPatchRecord, EngineError> {
+        let first = first.trim();
+        let second = second.trim();
+        let (first_uid, second_uid, factor) = self
+            .verify_approval_pair(first, second, passphrase)
+            .map_err(EngineError::VirtualPatch)?;
+        let record = self.install_virtual_patch(rule, ttl_hours)?;
+        self.storage.append_audit(
+            "engine",
+            "rule.virtual_patch.approval",
+            Some(&record.rule_id),
+            "success",
+            Some(&format!(
+                "approved_by={first}; second_approver={second}; first_uid={first_uid}; second_uid={second_uid}; passphrase_factor={factor}"
+            )),
+        )?;
+        Ok(record)
+    }
+
+    /// Emergency removal of a virtual patch by an elevated operator.
+    ///
+    /// This is the break-glass path: it requires administrator rights and
+    /// records both the operator and the reason in the audit chain. Normal
+    /// removal remains `remove_virtual_patch`.
+    pub fn break_glass_remove_virtual_patch(
+        &self,
+        rule_id: &str,
+        operator: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let operator = operator.trim();
+        let reason = reason.trim();
+        if operator.is_empty() || reason.is_empty() {
+            return Err(EngineError::BreakGlass(
+                "break-glass removal needs a non-empty operator and reason".to_string(),
+            ));
+        }
+        if operator.len() > 200 || reason.len() > 2000 {
+            return Err(EngineError::BreakGlass(
+                "break-glass fields are too long (operator <= 200, reason <= 2000 bytes)"
+                    .to_string(),
+            ));
+        }
+        if !securitai_enforcement::is_elevated() {
+            return Err(EngineError::BreakGlass(
+                "break-glass removal requires administrator rights; run this command as root"
+                    .to_string(),
+            ));
+        }
+        Err(EngineError::BreakGlass(format!(
+            "break-glass removal now needs a time-limited token for '{rule_id}'; issue one with `patch break-glass-issue --operator {operator} --reason ... --ttl-minutes N` and pass --token or {}",
+            crate::breakglass::BREAK_GLASS_TOKEN_ENV
+        )))
+    }
+
     /// Installs a rule as a time-limited virtual patch.
     ///
     /// The rule is validated and signed like any other rule, then given an
@@ -2054,6 +2278,93 @@ impl SecurityEngine {
         Ok(())
     }
 
+    /// Saves a policy only after two distinct local accounts approve it.
+    pub fn save_policy_with_approval(
+        &self,
+        policy: Policy,
+        first: &str,
+        second: &str,
+    ) -> Result<(), EngineError> {
+        self.save_policy_with_approval_and_passphrase(policy, first, second, None)
+    }
+
+    /// Saves a policy after two local accounts and the configured approval
+    /// passphrase (when present) approve it.
+    pub fn save_policy_with_approval_and_passphrase(
+        &self,
+        policy: Policy,
+        first: &str,
+        second: &str,
+        passphrase: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let first = first.trim();
+        let second = second.trim();
+        let (first_uid, second_uid, factor) = self
+            .verify_approval_pair(first, second, passphrase)
+            .map_err(EngineError::PolicyApproval)?;
+        let policy_id = policy.id.clone();
+        self.save_policy(policy)?;
+        self.storage.append_audit(
+            "engine",
+            "policy.update.approval",
+            Some(&policy_id),
+            "success",
+            Some(&format!(
+                "approved_by={first}; second_approver={second}; first_uid={first_uid}; second_uid={second_uid}; passphrase_factor={factor}"
+            )),
+        )?;
+        Ok(())
+    }
+
+    /// Extends a virtual patch TTL through the same approval path.
+    pub fn renew_virtual_patch_with_approval_and_passphrase(
+        &self,
+        rule_id: &str,
+        ttl_hours: u64,
+        first: &str,
+        second: &str,
+        passphrase: Option<&str>,
+    ) -> Result<VirtualPatchRecord, EngineError> {
+        let first = first.trim();
+        let second = second.trim();
+        let (first_uid, second_uid, factor) = self
+            .verify_approval_pair(first, second, passphrase)
+            .map_err(EngineError::VirtualPatch)?;
+        if !(1..=8760).contains(&ttl_hours) {
+            return Err(EngineError::VirtualPatch(
+                "ttl_hours must be within 1..=8760 (one year)".to_string(),
+            ));
+        }
+        if !self
+            .storage
+            .list_virtual_patches()?
+            .iter()
+            .any(|patch| patch.rule_id == rule_id)
+        {
+            return Err(EngineError::VirtualPatch(format!(
+                "'{rule_id}' is not a virtual patch"
+            )));
+        }
+        let expires_at = securitai_core::time::now_millis() + (ttl_hours as i64) * 3_600_000;
+        self.storage.set_rule_expiry(rule_id, Some(expires_at))?;
+        self.storage.append_audit(
+            "engine",
+            "rule.virtual_patch.renew",
+            Some(rule_id),
+            "success",
+            Some(&format!(
+                "ttl_hours={ttl_hours}; expires_at={expires_at}; approved_by={first}; second_approver={second}; first_uid={first_uid}; second_uid={second_uid}; passphrase_factor={factor}"
+            )),
+        )?;
+        self.storage
+            .list_virtual_patches()?
+            .into_iter()
+            .find(|patch| patch.rule_id == rule_id)
+            .ok_or_else(|| {
+                EngineError::VirtualPatch(format!("'{rule_id}' disappeared after renewal"))
+            })
+    }
+
     // ----------------------------------------------------------------- status
 
     pub fn status(&self) -> Result<StatusSnapshot, EngineError> {
@@ -2101,6 +2412,27 @@ impl SecurityEngine {
             session_analysis_failures: counters.failed_analysis,
             device,
         })
+    }
+
+    /// Recent behaviour circuit-breaker telemetry. Read-only.
+    pub fn circuit_report(&self) -> CircuitReport {
+        self.circuit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .report()
+    }
+
+    /// Hybrid zero-day disagreement/drift telemetry. Read-only.
+    pub fn drift_report(&self) -> DriftReport {
+        self.drift
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .report()
+    }
+
+    /// Summary of imported hashed signals active in this process.
+    pub fn signal_status_summary(&self) -> SignalStatus {
+        self.signal_status()
     }
 
     /// Reports exploit-chain invariant coverage and the gaps this build leaves.

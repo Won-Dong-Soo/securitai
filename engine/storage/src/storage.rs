@@ -3,9 +3,10 @@
 use crate::audit::{compute_entry_hash, AuditChainStatus, AuditEntry, AuditPin};
 use crate::export::{ExportBundle, ExportSummary, EXPORT_FORMAT, EXPORT_NOTE};
 use crate::records::{
-    ContainmentRecord, ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation,
-    DecisionFilter, DetectionRecord, DeviceInfo, FleetBlockedHash, IncidentRecord,
-    LicenseCacheEntry, ModelRegistryEntry, QuarantinedFileRecord, RecentDecision, RecoveryMetrics,
+    AnalystFeedbackRecord, BreakGlassTokenRecord, CircuitStateRecord, ContainmentRecord,
+    ContainmentSummary, ContextTimelineRow, DecisionCursor, DecisionExplanation, DecisionFilter,
+    DetectionRecord, DeviceInfo, FleetBlockedHash, IncidentRecord, LicenseCacheEntry,
+    ModelRegistryEntry, PlaybookRunRecord, QuarantinedFileRecord, RecentDecision, RecoveryMetrics,
     StorageStats, StoredDetection, StoredEvent, VirtualPatchRecord,
 };
 use rusqlite::types::ValueRef;
@@ -20,12 +21,13 @@ use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
 /// Schema version this build understands.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 4;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_1: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_2: &str = include_str!("../migrations/002_transactions.sql");
 const MIGRATION_3: &str = include_str!("../migrations/003_query_indexes.sql");
 const MIGRATION_4: &str = include_str!("../migrations/004_virtual_patch_expiry.sql");
+const MIGRATION_5: &str = include_str!("../migrations/005_zeroday_ops.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -249,6 +251,17 @@ impl Storage {
                 params![time::now_millis()],
             )?;
             tx.execute_batch("PRAGMA user_version = 4;")?;
+            tx.commit()?;
+        }
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current < 5 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(MIGRATION_5)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
+                params![time::now_millis()],
+            )?;
+            tx.execute_batch("PRAGMA user_version = 5;")?;
             tx.commit()?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -1985,6 +1998,403 @@ impl Storage {
                 rusqlite::Error::ExecuteReturnedResults => Ok(0),
                 other => Err(other),
             })?)
+    }
+    // ---------------------------------------------------- zero-day operations
+
+    pub fn detection_exists(&self, detection_id: &str) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM detections WHERE detection_id = ?1",
+                params![detection_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn upsert_analyst_feedback(
+        &self,
+        feedback: &AnalystFeedbackRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO analyst_feedback (detection_id, label, note, analyst, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(detection_id) DO UPDATE SET
+                label = excluded.label,
+                note = excluded.note,
+                analyst = excluded.analyst,
+                created_at = excluded.created_at",
+            params![
+                feedback.detection_id,
+                feedback.label,
+                feedback.note,
+                feedback.analyst,
+                feedback.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn analyst_feedback(
+        &self,
+        detection_id: &str,
+    ) -> Result<Option<AnalystFeedbackRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT detection_id, label, note, analyst, created_at
+                   FROM analyst_feedback WHERE detection_id = ?1",
+                params![detection_id],
+                |row| {
+                    Ok(AnalystFeedbackRecord {
+                        detection_id: row.get(0)?,
+                        label: row.get(1)?,
+                        note: row.get(2)?,
+                        analyst: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn list_analyst_feedback(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AnalystFeedbackRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT detection_id, label, note, analyst, created_at
+               FROM analyst_feedback ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(AnalystFeedbackRecord {
+                detection_id: row.get(0)?,
+                label: row.get(1)?,
+                note: row.get(2)?,
+                analyst: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    fn map_break_glass_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BreakGlassTokenRecord> {
+        Ok(BreakGlassTokenRecord {
+            token_id: row.get(0)?,
+            patch_id: row.get(1)?,
+            operator: row.get(2)?,
+            reason: row.get(3)?,
+            created_at: row.get(4)?,
+            expires_at: row.get(5)?,
+            used_at: row.get(6)?,
+            used_operator: row.get(7)?,
+            used_reason: row.get(8)?,
+            review_status: row.get(9)?,
+            reviewed_by: row.get(10)?,
+            reviewed_at: row.get(11)?,
+            review_note: row.get(12)?,
+        })
+    }
+
+    pub fn insert_break_glass_token(
+        &self,
+        token_id: &str,
+        token_hash: &str,
+        patch_id: &str,
+        operator: &str,
+        reason: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO break_glass_tokens
+             (token_id, token_hash, patch_id, operator, reason, created_at, expires_at, review_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'unused')",
+            params![
+                token_id, token_hash, patch_id, operator, reason, created_at, expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Finds a token grant by the SHA-256 hash of its secret. The hash and the
+    /// secret are never returned to callers.
+    pub fn break_glass_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<BreakGlassTokenRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT token_id, patch_id, operator, reason, created_at, expires_at,
+                        used_at, used_operator, used_reason, review_status,
+                        reviewed_by, reviewed_at, review_note
+                   FROM break_glass_tokens WHERE token_hash = ?1",
+                params![token_hash],
+                Self::map_break_glass_row,
+            )
+            .optional()?)
+    }
+
+    pub fn break_glass_token(
+        &self,
+        token_id: &str,
+    ) -> Result<Option<BreakGlassTokenRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT token_id, patch_id, operator, reason, created_at, expires_at,
+                        used_at, used_operator, used_reason, review_status,
+                        reviewed_by, reviewed_at, review_note
+                   FROM break_glass_tokens WHERE token_id = ?1",
+                params![token_id],
+                Self::map_break_glass_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_break_glass_tokens(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BreakGlassTokenRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT token_id, patch_id, operator, reason, created_at, expires_at,
+                    used_at, used_operator, used_reason, review_status,
+                    reviewed_by, reviewed_at, review_note
+               FROM break_glass_tokens ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_break_glass_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn mark_break_glass_token_used(
+        &self,
+        token_id: &str,
+        used_at: i64,
+        operator: &str,
+        reason: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE break_glass_tokens
+                SET used_at = ?2, used_operator = ?3, used_reason = ?4,
+                    review_status = 'pending'
+              WHERE token_id = ?1 AND used_at IS NULL",
+            params![token_id, used_at, operator, reason],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn review_break_glass_token(
+        &self,
+        token_id: &str,
+        reviewer: &str,
+        note: &str,
+        reviewed_at: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE break_glass_tokens
+                SET review_status = 'reviewed', reviewed_by = ?2,
+                    reviewed_at = ?3, review_note = ?4
+              WHERE token_id = ?1 AND used_at IS NOT NULL AND review_status = 'pending'",
+            params![token_id, reviewer, reviewed_at, note],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn save_circuit_state(&self, state: &CircuitStateRecord) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO circuit_state (context_key, stages_json, last_seen, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(context_key) DO UPDATE SET
+                stages_json = excluded.stages_json,
+                last_seen = excluded.last_seen,
+                updated_at = excluded.updated_at",
+            params![
+                state.context_key,
+                serde_json::to_string(&state.stages)?,
+                state.last_seen,
+                state.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn circuit_state(
+        &self,
+        context_key: &str,
+    ) -> Result<Option<CircuitStateRecord>, StorageError> {
+        let conn = self.lock();
+        let raw: Option<(String, String, i64, i64)> = conn
+            .query_row(
+                "SELECT context_key, stages_json, last_seen, updated_at
+                   FROM circuit_state WHERE context_key = ?1",
+                params![context_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((context_key, stages_json, last_seen, updated_at)) = raw else {
+            return Ok(None);
+        };
+        Ok(Some(CircuitStateRecord {
+            context_key,
+            stages: serde_json::from_str(&stages_json)?,
+            last_seen,
+            updated_at,
+        }))
+    }
+
+    pub fn list_circuit_states(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CircuitStateRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT context_key, stages_json, last_seen, updated_at
+               FROM circuit_state ORDER BY last_seen DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut raw = Vec::new();
+        for row in rows {
+            raw.push(row?);
+        }
+        drop(stmt);
+        drop(conn);
+        let mut items = Vec::with_capacity(raw.len());
+        for (context_key, stages_json, last_seen, updated_at) in raw {
+            items.push(CircuitStateRecord {
+                context_key,
+                stages: serde_json::from_str(&stages_json)?,
+                last_seen,
+                updated_at,
+            });
+        }
+        Ok(items)
+    }
+
+    pub fn insert_playbook_run(&self, run: &PlaybookRunRecord) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO playbook_runs
+             (run_id, action, target, status, detail_json, created_at, created_by,
+              second_approver, rolled_back_at, rolled_back_by, rollback_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                run.run_id,
+                run.action,
+                run.target,
+                run.status,
+                run.detail_json,
+                run.created_at,
+                run.created_by,
+                run.second_approver,
+                run.rolled_back_at,
+                run.rolled_back_by,
+                run.rollback_reason
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn map_playbook_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaybookRunRecord> {
+        Ok(PlaybookRunRecord {
+            run_id: row.get(0)?,
+            action: row.get(1)?,
+            target: row.get(2)?,
+            status: row.get(3)?,
+            detail_json: row.get(4)?,
+            created_at: row.get(5)?,
+            created_by: row.get(6)?,
+            second_approver: row.get(7)?,
+            rolled_back_at: row.get(8)?,
+            rolled_back_by: row.get(9)?,
+            rollback_reason: row.get(10)?,
+        })
+    }
+
+    pub fn playbook_run(&self, run_id: &str) -> Result<Option<PlaybookRunRecord>, StorageError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT run_id, action, target, status, detail_json, created_at,
+                        created_by, second_approver, rolled_back_at, rolled_back_by,
+                        rollback_reason
+                   FROM playbook_runs WHERE run_id = ?1",
+                params![run_id],
+                Self::map_playbook_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_playbook_runs(&self, limit: usize) -> Result<Vec<PlaybookRunRecord>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, action, target, status, detail_json, created_at,
+                    created_by, second_approver, rolled_back_at, rolled_back_by,
+                    rollback_reason
+               FROM playbook_runs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], Self::map_playbook_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn mark_playbook_rolled_back(
+        &self,
+        run_id: &str,
+        rolled_back_at: i64,
+        operator: &str,
+        reason: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE playbook_runs
+                SET status = 'rolled_back', rolled_back_at = ?2,
+                    rolled_back_by = ?3, rollback_reason = ?4
+              WHERE run_id = ?1 AND status = 'active'",
+            params![run_id, rolled_back_at, operator, reason],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn mark_playbook_status(
+        &self,
+        run_id: &str,
+        status: &str,
+        detail_json: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE playbook_runs SET status = ?2, detail_json = ?3
+              WHERE run_id = ?1 AND status = 'active'",
+            params![run_id, status, detail_json],
+        )?;
+        Ok(changed == 1)
     }
 }
 

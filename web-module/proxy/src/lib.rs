@@ -77,6 +77,12 @@ pub struct ProxyConfig {
     /// Largest complete body buffered for the hold check. A body above this
     /// cap is forwarded without a hold decision.
     pub hold_max_bytes: usize,
+    /// Shadow virtual-patch evaluation: only paths with this prefix (if set).
+    pub shadow_scope_path: Option<String>,
+    /// Shadow virtual-patch evaluation: only this client IP (if set).
+    pub shadow_scope_client: Option<IpAddr>,
+    /// Answer matched source canary routes locally with a decoy 404.
+    pub serve_canaries: bool,
 }
 
 impl ProxyConfig {
@@ -95,6 +101,9 @@ impl ProxyConfig {
             throttle: None,
             hold_downloads: false,
             hold_max_bytes: 64 * 1024 * 1024,
+            shadow_scope_path: None,
+            shadow_scope_client: None,
+            serve_canaries: false,
         }
     }
 
@@ -113,6 +122,9 @@ impl ProxyConfig {
             throttle: None,
             hold_downloads: false,
             hold_max_bytes: 64 * 1024 * 1024,
+            shadow_scope_path: None,
+            shadow_scope_client: None,
+            serve_canaries: false,
         }
     }
 
@@ -123,6 +135,27 @@ impl ProxyConfig {
 
     pub fn hold_max_bytes(mut self, bytes: usize) -> Self {
         self.hold_max_bytes = bytes.max(1);
+        self
+    }
+
+    /// Limits shadow virtual-patch evaluation to requests under `prefix`.
+    pub fn shadow_scope_path(mut self, prefix: Option<String>) -> Self {
+        self.shadow_scope_path = prefix
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    /// Limits shadow virtual-patch evaluation to one client address.
+    pub fn shadow_scope_client(mut self, client: Option<IpAddr>) -> Self {
+        self.shadow_scope_client = client;
+        self
+    }
+
+    /// Answers matched source canary routes locally with a decoy 404. The
+    /// request is still evaluated and recorded; only the upstream leg is skipped.
+    pub fn serve_canaries(mut self, enabled: bool) -> Self {
+        self.serve_canaries = enabled;
         self
     }
 
@@ -160,6 +193,8 @@ pub struct ProxyStats {
     pub tunnels: AtomicU64,
     pub mitm: AtomicU64,
     pub tls_failures: AtomicU64,
+    pub canaries_served: AtomicU64,
+    pub restricted: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -180,6 +215,8 @@ pub struct ProxyStatsSnapshot {
     pub tunnels: u64,
     pub mitm: u64,
     pub tls_failures: u64,
+    pub canaries_served: u64,
+    pub restricted: u64,
 }
 
 /// Per-destination observation window used for the flow/graph models.
@@ -396,6 +433,20 @@ impl Proxy {
         );
     }
 
+    fn shadow_in_scope(&self, path: &str, client: IpAddr) -> bool {
+        if let Some(prefix) = self.config.shadow_scope_path.as_deref() {
+            if !path.starts_with(prefix) {
+                return false;
+            }
+        }
+        if let Some(expected) = self.config.shadow_scope_client {
+            if client != expected {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The CA certificate path, for the operator to trust explicitly.
     pub fn ca_path(&self) -> Option<PathBuf> {
         self.ca.as_ref().map(|ca| ca.ca_path())
@@ -409,6 +460,29 @@ impl Proxy {
         let proxy = self.clone();
         let stop = shutdown.clone();
 
+        let expire_engine = self.engine.clone();
+        let expire_stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = expire_stop.notified() => break,
+                    _ = tick.tick() => {
+                        if let Ok(expired) = expire_engine.expire_virtual_patches() {
+                            if !expired.is_empty() {
+                                eprintln!(
+                                    "securitai: expired {} virtual patch rule(s): {}",
+                                    expired.len(),
+                                    expired.join(", ")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
         let join = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -580,6 +654,25 @@ impl Proxy {
                     return Ok(());
                 }
             };
+        let request_path = http::request_path(&request.target);
+        if self.shadow_in_scope(request_path, peer.ip()) {
+            let baseline_restrictive = request_outcome.decision.is_restrictive();
+            if let Some(hit) = self
+                .engine
+                .observe_shadow_patch(&event, baseline_restrictive)
+            {
+                eprintln!(
+                    "securitai: shadow patch candidate would {} request {} (rules: {})",
+                    if hit.candidate_decision.is_restrictive() {
+                        "restrict"
+                    } else {
+                        "allow"
+                    },
+                    request_path,
+                    hit.matched_rule_ids.join(",")
+                );
+            }
+        }
         if request_outcome.decision == PolicyDecision::AllowAndLog {
             self.throttle_observe(throttle_client);
         }
@@ -601,6 +694,37 @@ impl Proxy {
         }
         if request_decision == PolicyDecision::Hold {
             self.stats.held.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.engine.traffic_survival_mode() == securitai_runtime::SurvivalMode::Restricted {
+            self.stats.restricted.fetch_add(1, Ordering::Relaxed);
+            respond_error(
+                &mut client,
+                503,
+                "restricted survival mode: audit chain invalid or no enabled rules; traffic held",
+            )
+            .await;
+            let _ = self.engine.finish_transaction(
+                &meta,
+                "survival_restricted",
+                started.elapsed().as_millis() as i64,
+                Some("restricted survival mode"),
+                0,
+                0,
+            );
+            return Ok(());
+        }
+        if self.config.serve_canaries && self.engine.canary_by_path(request_path).is_some() {
+            self.stats.canaries_served.fetch_add(1, Ordering::Relaxed);
+            respond_decoy_not_found(&mut client).await;
+            let _ = self.engine.finish_transaction(
+                &meta,
+                "canary_served",
+                started.elapsed().as_millis() as i64,
+                Some("source canary decoy response"),
+                0,
+                0,
+            );
+            return Ok(());
         }
 
         // ---- upstream
@@ -1451,6 +1575,8 @@ fn snapshot(stats: &ProxyStats) -> ProxyStatsSnapshot {
         tunnels: stats.tunnels.load(Ordering::Relaxed),
         mitm: stats.mitm.load(Ordering::Relaxed),
         tls_failures: stats.tls_failures.load(Ordering::Relaxed),
+        canaries_served: stats.canaries_served.load(Ordering::Relaxed),
+        restricted: stats.restricted.load(Ordering::Relaxed),
     }
 }
 
@@ -1584,6 +1710,19 @@ async fn read_exact_timeout<S: AsyncRead + Unpin>(
         Ok(Ok(_)) => Ok(()),
         _ => Err(()),
     }
+}
+
+async fn respond_decoy_not_found<S: AsyncWrite + Unpin>(stream: &mut S) {
+    // Deliberately indistinguishable from an ordinary missing route: no
+    // Securitai header, no canary identifier and no hint that it was recorded.
+    let body = "Not Found";
+    let response = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 async fn respond_error<S: AsyncWrite + Unpin>(stream: &mut S, status: u16, message: &str) {
