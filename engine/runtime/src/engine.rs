@@ -164,6 +164,15 @@ impl AiState {
     }
 }
 
+struct PolicyState {
+    policy: Policy,
+    digest: String,
+}
+
+fn policy_json_digest(policy: &Policy) -> String {
+    securitai_core::hash::sha256_hex(serde_json::to_string(policy).unwrap_or_default().as_bytes())
+}
+
 /// The local security engine.
 pub struct SecurityEngine {
     config: EngineConfig,
@@ -171,7 +180,7 @@ pub struct SecurityEngine {
     events: Arc<EventEngine>,
     rules: RwLock<Arc<RuleSet>>,
     risk: RwLock<RiskEngine>,
-    policy: RwLock<Policy>,
+    policy: RwLock<PolicyState>,
     entitlement: Arc<dyn Entitlement>,
     license_state: LicenseState,
     ai: AiState,
@@ -729,7 +738,10 @@ impl SecurityEngine {
             events,
             rules: RwLock::new(Arc::new(rules)),
             risk: RwLock::new(RiskEngine::new(analyzers)),
-            policy: RwLock::new(policy),
+            policy: RwLock::new(PolicyState {
+                digest: policy_json_digest(&policy),
+                policy,
+            }),
             entitlement,
             license_state,
             ai,
@@ -901,7 +913,16 @@ impl SecurityEngine {
         self.policy
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .policy
             .clone()
+    }
+
+    fn policy_snapshot_with_digest(&self) -> (Policy, String) {
+        let state = self
+            .policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.policy.clone(), state.digest.clone())
     }
 
     fn counters_snapshot(&self) -> Counters {
@@ -1004,10 +1025,12 @@ impl SecurityEngine {
             crate::signals::apply_match(&mut assessment, &matched);
         }
         // Restore a persisted context on first sight, then track the chain.
-        // Only changed stages are written back, so the hot path stays bounded.
-        let circuit_key = context_key_for(event);
+        // Only events that can advance a stage touch the breaker; each
+        // context restores and writes only when its chain changes.
+        let circuit_stage = crate::circuit::classify_stage(event);
+        let circuit_key = circuit_stage.and_then(|_| context_key_for(event));
         let persisted = match circuit_key.as_deref() {
-            Some(key) => {
+            Some(key) if !crate::circuit::is_transient_context_key(key) => {
                 let known = self
                     .circuit
                     .lock()
@@ -1019,9 +1042,9 @@ impl SecurityEngine {
                     self.storage.circuit_state(key)?
                 }
             }
-            None => None,
+            _ => None,
         };
-        let (breach, pending_state) = {
+        let (breach, pending_state) = if circuit_stage.is_some() {
             let mut breaker = self
                 .circuit
                 .lock()
@@ -1029,15 +1052,18 @@ impl SecurityEngine {
             if let Some(state) = persisted.as_ref() {
                 breaker.restore(&state.context_key, &state.stages, state.last_seen);
             }
-            let (breach, changed) = breaker.observe_tracked(event);
+            let (breach, changed) = breaker.observe_classified(event, circuit_stage);
             let pending = if changed {
                 circuit_key
                     .as_deref()
+                    .filter(|key| !crate::circuit::is_transient_context_key(key))
                     .and_then(|key| breaker.snapshot_state(key, securitai_core::time::now_millis()))
             } else {
                 None
             };
             (breach, pending)
+        } else {
+            (None, None)
         };
         if let Some(state) = pending_state {
             self.storage.save_circuit_state(&state)?;
@@ -1050,9 +1076,10 @@ impl SecurityEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .observe(&assessment);
 
-        let mut policy = self.policy_snapshot();
+        let (mut policy, mut policy_digest_value) = self.policy_snapshot_with_digest();
         if self.config.ai_only && event.event_type.is_http() {
             apply_ai_only_thresholds(&mut policy);
+            policy_digest_value = policy_json_digest(&policy);
         }
 
         let adaptive_client = if self.config.adaptive_hold
@@ -1157,19 +1184,27 @@ impl SecurityEngine {
             reason: outcome.reason.clone(),
             analysis_failure: outcome.analysis_failure,
         };
-        self.storage.record_evaluation(&redacted, &record)?;
-        // The fingerprint is what makes `decision replay` possible: it records
-        // the rule, policy, model and engine inputs next to the result.
-        let fingerprint = DecisionFingerprint::capture(
-            &redacted,
+        // Serialise once: the stored event JSON is also the fingerprint input.
+        // The fingerprint records the rule, policy, model and engine state
+        // next to the result, and is committed with the detection atomically.
+        let event_json = serde_json::to_string(&redacted)?;
+        let fingerprint = DecisionFingerprint::capture_with_digests(
+            securitai_core::hash::sha256_hex(event_json.as_bytes()),
             self.entitlement.tier(),
-            &rules,
+            rules.digest().to_string(),
+            rules.enabled_count(),
             &policy,
+            policy_digest_value,
             &outcome,
             &assessment,
         );
-        self.storage
-            .set_detection_fingerprint(&detection_id, &serde_json::to_string(&fingerprint)?)?;
+        let fingerprint_json = serde_json::to_string(&fingerprint)?;
+        self.storage.record_evaluation_with_fingerprint(
+            &redacted,
+            &event_json,
+            &record,
+            &fingerprint_json,
+        )?;
 
         if let Some(client) = adaptive_client.as_deref() {
             self.adaptive
@@ -2264,10 +2299,14 @@ impl SecurityEngine {
             ));
         }
         self.storage.save_policy(&policy)?;
+        let digest = policy_json_digest(&policy);
         *self
             .policy
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy.clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PolicyState {
+            policy: policy.clone(),
+            digest,
+        };
         self.storage.append_audit(
             "engine",
             "policy.update",

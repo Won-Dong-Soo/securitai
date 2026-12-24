@@ -139,7 +139,7 @@ securitai proxy run --mode reverse --upstream 127.0.0.1:3000 --shadow-patch cand
 ## 5. 검증 요약
 
 - `cargo test -p securitai-policy --lib`: 26개 통과.
-- `cargo test -p securitai-runtime --lib`: 92개 통과 (블록 게이트 단위 테스트 8개 포함).
+- `cargo test -p securitai-runtime --lib`: 93개 통과 (블록 게이트 단위 테스트 8개, 규칙 다이제스트 캐시 무효화 테스트 포함).
 - `cargo test -p securitai-tests --test integration_pipeline`: 33개 통과.
 - `cargo test -p securitai-tests --test zeroday_ops`: 10개 통과 (기존 9개 + 규칙·카나리 hold의 승인 후 block 승격·감사·해제 회귀).
 - `cargo test -p securitai-proxy --test zeroday_ops`: 3개 통과 (카나리 디코이·섀도 범위, 제한 모드 503, 게이트 block의 업스트림 전 403 차단).

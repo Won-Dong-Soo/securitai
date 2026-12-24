@@ -783,20 +783,13 @@ impl Proxy {
         let path = forwarded_target(&request);
         let mut head = format!("{} {} {}\r\n", request.method, path, request.version);
         for (name, value) in &request.headers {
-            let lower = name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "connection"
-                    | "proxy-connection"
-                    | "keep-alive"
-                    | "transfer-encoding"
-                    | "content-length"
-                    | "upgrade"
-                    | "proxy-authorization"
-            ) {
+            if is_hop_by_hop_request(name) {
                 continue;
             }
-            head.push_str(&format!("{name}: {value}\r\n"));
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
         }
         head.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
         head.push_str("Connection: close\r\n\r\n");
@@ -1026,14 +1019,13 @@ impl Proxy {
             }
         );
         for (name, value) in &response.headers {
-            let lower = name.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "connection" | "keep-alive" | "transfer-encoding" | "content-length"
-            ) {
+            if is_hop_by_hop_response(name) {
                 continue;
             }
-            out.push_str(&format!("{name}: {value}\r\n"));
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push_str("\r\n");
         }
         if let Some(encoding) = response.header("transfer-encoding") {
             out.push_str(&format!("Transfer-Encoding: {encoding}\r\n"));
@@ -1584,6 +1576,31 @@ fn snapshot(stats: &ProxyStats) -> ProxyStatsSnapshot {
 /// carried as event text: NUL bytes are rejected by event validation. The bytes
 /// are still analysed (model A reads `pe_features`) and stored, so the event
 /// keeps a digest and a flag instead of a mangled string.
+fn is_hop_by_hop_request(name: &str) -> bool {
+    [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "transfer-encoding",
+        "content-length",
+        "upgrade",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn is_hop_by_hop_response(name: &str) -> bool {
+    [
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "content-length",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
 fn sanitize_body(event: &mut securitai_core::SecurityEvent, body: &[u8]) {
     if !body.contains(&0) {
         return;

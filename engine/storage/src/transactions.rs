@@ -494,6 +494,40 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    /// Links a detection to its transaction and records that direction's
+    /// decision in one commit. The proxy calls this for every request and
+    /// response, so two separate commits would double WAL overhead.
+    pub fn attach_detection_and_decision(
+        &self,
+        detection_id: &str,
+        transaction_id: &str,
+        direction: &str,
+        decision: PolicyDecision,
+        risk: f32,
+    ) -> Result<(), StorageError> {
+        let (column_decision, column_risk) = match direction {
+            "request" => ("request_decision", "request_risk"),
+            "response" => ("response_decision", "response_risk"),
+            other => {
+                return Err(StorageError::Decode(format!(
+                    "unknown transaction direction '{other}'"
+                )))
+            }
+        };
+        let mut conn = self.connection();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE detections SET transaction_id = ?2 WHERE detection_id = ?1",
+            params![detection_id, transaction_id],
+        )?;
+        let sql = format!(
+            "UPDATE transactions SET {column_decision} = ?2, {column_risk} = ?3 WHERE transaction_id = ?1"
+        );
+        tx.execute(&sql, params![transaction_id, decision.as_str(), risk])?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_transaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransactionSummary> {

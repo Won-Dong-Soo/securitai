@@ -87,10 +87,20 @@ impl CircuitBreaker {
         &mut self,
         event: &SecurityEvent,
     ) -> (Option<CircuitBreach>, bool) {
-        let Some(key) = context_key(event) else {
+        let stage = classify(event);
+        self.observe_classified(event, stage)
+    }
+
+    /// Observes an event whose stage was already classified by the caller.
+    pub(crate) fn observe_classified(
+        &mut self,
+        event: &SecurityEvent,
+        stage: Option<ChainStage>,
+    ) -> (Option<CircuitBreach>, bool) {
+        let Some(stage) = stage else {
             return (None, false);
         };
-        let Some(stage) = classify(event) else {
+        let Some(key) = context_key(event) else {
             return (None, false);
         };
         let now = event.timestamp;
@@ -227,6 +237,17 @@ impl CircuitBreaker {
 /// Context key used by the breaker (also exposed for storage lookups).
 pub fn context_key_for(event: &SecurityEvent) -> Option<String> {
     context_key(event)
+}
+
+/// Returns the chain stage only when the event can advance the breaker.
+pub(crate) fn classify_stage(event: &SecurityEvent) -> Option<ChainStage> {
+    classify(event)
+}
+
+/// Per-transaction proxy contexts end with the connection; persisting them
+/// would add one database row per request without helping a restarted process.
+pub(crate) fn is_transient_context_key(context_key: &str) -> bool {
+    context_key.starts_with("ctx:txn:")
 }
 
 /// Applies a breaker hit as a bounded hold-only signal.

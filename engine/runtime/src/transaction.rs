@@ -140,9 +140,8 @@ impl SecurityEngine {
         body: &[u8],
     ) -> Result<DirectionOutcome, EngineError> {
         let evaluated = self.evaluate(event)?;
-        self.storage()
-            .set_detection_transaction(&evaluated.detection_id, &meta.transaction_id)?;
-        self.storage().set_transaction_decision(
+        self.storage().attach_detection_and_decision(
+            &evaluated.detection_id,
             &meta.transaction_id,
             direction.as_str(),
             evaluated.outcome.decision,

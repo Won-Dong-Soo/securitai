@@ -105,4 +105,4 @@
 - `zeroday block-gate status/enable/disable`: 이인 승인(+패스프레이즈) 후 독립 증거 2종 이상과 결정론적 앵커가 갖춰진 hold만 block으로 승격하는 명시적 게이트. `triage/card`, 대시보드, 프록시 403, 감사·policy 버전·백업에 연결.
 - `proxy run --serve-canary --rotate-canary-salt`, 제한 생존 모드 503 게이트, `zeroday backup` / `zeroday restore --confirm` 감사 체인 검증 복원.
 
-검증: `securitai-policy` 26개, `securitai-runtime` 라이브러리 92개, `integration_pipeline` 33개, `zeroday_ops` 10개, 프록시 `zeroday_ops` 3개, 대시보드 8개 통과. `scripts/ci-gates.sh`가 fmt·전체 타깃 check·테스트·redteam·fuzz 게이트·백업/복원을 실행합니다. macOS Endpoint Security/Network Extension entitlement, 공증, Windows 실제 실행, 릴리스 서명 키는 이 호스트에서 검증할 수 없어 외부 차단으로 기록했습니다.
+검증: `securitai-policy` 26개, `securitai-runtime` 라이브러리 93개, `integration_pipeline` 33개, `zeroday_ops` 10개, 프록시 `zeroday_ops` 3개, 대시보드 8개 통과. 핫 패스 최적화로 release 성능 회귀 테스트(100개 정상 HTTP 이벤트, 임시 SQLite)가 중앙값 71.9ms에서 14.6ms로 줄었습니다(약 4.9배, 단일 호스트 마이크로벤치). `scripts/ci-gates.sh`가 fmt·전체 타깃 check·테스트·redteam·fuzz 게이트·백업/복원을 실행합니다. macOS Endpoint Security/Network Extension entitlement, 공증, Windows 실제 실행, 릴리스 서명 키는 이 호스트에서 검증할 수 없어 외부 차단으로 기록했습니다.

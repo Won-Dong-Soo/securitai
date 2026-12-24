@@ -45,6 +45,77 @@ pub enum StorageError {
     UnknownEvent(String),
 }
 
+fn insert_event_row(
+    conn: &Connection,
+    event: &SecurityEvent,
+    raw_json: &str,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO events
+         (event_id, timestamp, source, event_type, subject_json, features_json,
+          context_id, priority, raw_json, ingested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            event.event_id.as_string(),
+            event.timestamp,
+            event.source.as_str(),
+            event.event_type.as_str(),
+            serde_json::to_string(&event.subject)?,
+            serde_json::to_string(&event.features)?,
+            event.context_id,
+            event.priority.as_str(),
+            raw_json,
+            time::now_millis(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_detection_row(
+    conn: &Connection,
+    detection: &DetectionRecord,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO detections
+         (detection_id, event_id, decided_at, decision, risk_score, confidence,
+          uncertainty, analysis_source, analysis_status, matched_rules_json,
+          evidence_json, reason, analysis_failure)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            detection.detection_id,
+            detection.event_id.as_string(),
+            detection.decided_at,
+            detection.decision.as_str(),
+            detection.assessment.risk_score as f64,
+            detection.assessment.confidence as f64,
+            detection.assessment.uncertainty as f64,
+            detection.assessment.analysis_source,
+            detection.assessment.status.as_str(),
+            serde_json::to_string(&detection.matched_rule_ids)?,
+            serde_json::to_string(&detection.assessment.evidence)?,
+            detection.reason,
+            if detection.analysis_failure { 1 } else { 0 },
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_fingerprint_row(
+    conn: &Connection,
+    detection_id: &str,
+    fingerprint_json: &str,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO decision_fingerprints (detection_id, fingerprint_json, recorded_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(detection_id) DO UPDATE SET
+            fingerprint_json = excluded.fingerprint_json,
+            recorded_at = excluded.recorded_at",
+        params![detection_id, fingerprint_json, time::now_millis()],
+    )?;
+    Ok(())
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -304,48 +375,30 @@ impl Storage {
         event: &SecurityEvent,
         detection: &DetectionRecord,
     ) -> Result<(), StorageError> {
+        let event_json = serde_json::to_string(event)?;
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO events
-             (event_id, timestamp, source, event_type, subject_json, features_json,
-              context_id, priority, raw_json, ingested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                event.event_id.as_string(),
-                event.timestamp,
-                event.source.as_str(),
-                event.event_type.as_str(),
-                serde_json::to_string(&event.subject)?,
-                serde_json::to_string(&event.features)?,
-                event.context_id,
-                event.priority.as_str(),
-                serde_json::to_string(event)?,
-                time::now_millis(),
-            ],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO detections
-             (detection_id, event_id, decided_at, decision, risk_score, confidence,
-              uncertainty, analysis_source, analysis_status, matched_rules_json,
-              evidence_json, reason, analysis_failure)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                detection.detection_id,
-                detection.event_id.as_string(),
-                detection.decided_at,
-                detection.decision.as_str(),
-                detection.assessment.risk_score as f64,
-                detection.assessment.confidence as f64,
-                detection.assessment.uncertainty as f64,
-                detection.assessment.analysis_source,
-                detection.assessment.status.as_str(),
-                serde_json::to_string(&detection.matched_rule_ids)?,
-                serde_json::to_string(&detection.assessment.evidence)?,
-                detection.reason,
-                if detection.analysis_failure { 1 } else { 0 },
-            ],
-        )?;
+        insert_event_row(&tx, event, &event_json)?;
+        insert_detection_row(&tx, detection)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Inserts the event, detection and replay fingerprint in one transaction.
+    /// Reuses the already-serialised event JSON from the caller so the hot path
+    /// serialises and commits once instead of twice.
+    pub fn record_evaluation_with_fingerprint(
+        &self,
+        event: &SecurityEvent,
+        event_json: &str,
+        detection: &DetectionRecord,
+        fingerprint_json: &str,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        insert_event_row(&tx, event, event_json)?;
+        insert_detection_row(&tx, detection)?;
+        insert_fingerprint_row(&tx, &detection.detection_id, fingerprint_json)?;
         tx.commit()?;
         Ok(())
     }
@@ -460,15 +513,7 @@ impl Storage {
         fingerprint_json: &str,
     ) -> Result<(), StorageError> {
         let conn = self.lock();
-        conn.execute(
-            "INSERT INTO decision_fingerprints (detection_id, fingerprint_json, recorded_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(detection_id) DO UPDATE SET
-                fingerprint_json = excluded.fingerprint_json,
-                recorded_at = excluded.recorded_at",
-            params![detection_id, fingerprint_json, time::now_millis()],
-        )?;
-        Ok(())
+        insert_fingerprint_row(&conn, detection_id, fingerprint_json)
     }
 
     /// The fingerprint recorded with a detection, when one exists.

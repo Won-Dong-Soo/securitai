@@ -54,6 +54,36 @@ impl DecisionFingerprint {
         outcome: &PolicyOutcome,
         assessment: &RiskAssessment,
     ) -> Self {
+        let event_sha256 =
+            hash::sha256_hex(serde_json::to_string(event).unwrap_or_default().as_bytes());
+        let policy_digest =
+            hash::sha256_hex(serde_json::to_string(policy).unwrap_or_default().as_bytes());
+        Self::capture_with_digests(
+            event_sha256,
+            tier,
+            rules_digest(rules),
+            rules.enabled_count(),
+            policy,
+            policy_digest,
+            outcome,
+            assessment,
+        )
+    }
+
+    /// Builds a fingerprint from already-computed digests. The hot evaluation
+    /// path uses this to avoid re-serialising the event, policy and rule set on
+    /// every persisted decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_with_digests(
+        event_sha256: String,
+        tier: &str,
+        rules_digest: String,
+        rules_count: usize,
+        policy: &Policy,
+        policy_digest: String,
+        outcome: &PolicyOutcome,
+        assessment: &RiskAssessment,
+    ) -> Self {
         let mut analyzers: Vec<String> = assessment
             .contributions
             .iter()
@@ -65,16 +95,12 @@ impl DecisionFingerprint {
             engine_version: crate::VERSION.to_string(),
             event_schema: securitai_core::SCHEMA_VERSION,
             tier: tier.to_string(),
-            event_sha256: hash::sha256_hex(
-                serde_json::to_string(event).unwrap_or_default().as_bytes(),
-            ),
-            rules_digest: rules_digest(rules),
-            rules_count: rules.enabled_count(),
+            event_sha256,
+            rules_digest,
+            rules_count,
             policy_id: policy.id.clone(),
             policy_version: policy.version,
-            policy_digest: hash::sha256_hex(
-                serde_json::to_string(policy).unwrap_or_default().as_bytes(),
-            ),
+            policy_digest,
             analyzers,
             decision: outcome.decision,
             risk_score: assessment.risk_score,
@@ -158,25 +184,7 @@ pub struct ReplayReport {
 
 /// Stable digest over a rule set's content and integrity digests.
 pub fn rules_digest(rules: &RuleSet) -> String {
-    let mut parts: Vec<String> = rules
-        .rules()
-        .iter()
-        .map(|rule| {
-            let integrity = rule
-                .integrity
-                .clone()
-                .unwrap_or_else(|| rule.compute_integrity());
-            format!(
-                "{}@{}:{}:{}",
-                rule.id,
-                rule.version,
-                if rule.enabled { "on" } else { "off" },
-                integrity
-            )
-        })
-        .collect();
-    parts.sort();
-    hash::sha256_hex(parts.join("\n").as_bytes())
+    rules.digest().to_string()
 }
 
 #[cfg(test)]
@@ -324,5 +332,22 @@ mod tests {
         let left = RuleSet::new(vec![rule("a"), rule("b")]).unwrap();
         let right = RuleSet::new(vec![rule("b"), rule("a")]).unwrap();
         assert_eq!(rules_digest(&left), rules_digest(&right));
+    }
+
+    #[test]
+    fn cached_rule_digest_is_invalidated_by_mutations() {
+        let mut rules = RuleSet::new(vec![rule("a")]).unwrap();
+        let initial = rules_digest(&rules);
+        rules.set_enabled("a", false).unwrap();
+        let disabled = rules_digest(&rules);
+        assert_ne!(initial, disabled);
+        let mut updated = rule("a");
+        updated.version = 2;
+        updated.enabled = false;
+        rules.upsert(updated).unwrap();
+        let revised = rules_digest(&rules);
+        assert_ne!(disabled, revised);
+        rules.remove("a").unwrap();
+        assert_ne!(revised, rules_digest(&rules));
     }
 }

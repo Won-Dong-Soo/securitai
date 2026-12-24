@@ -20,61 +20,144 @@ pub struct ConditionTrace {
 
 const PREVIEW_LIMIT: usize = 120;
 
+enum ResolvedValue<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl ResolvedValue<'_> {
+    fn as_value(&self) -> &Value {
+        match self {
+            ResolvedValue::Borrowed(value) => value,
+            ResolvedValue::Owned(value) => value,
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            ResolvedValue::Borrowed(value) => value.clone(),
+            ResolvedValue::Owned(value) => value,
+        }
+    }
+}
+
 /// Resolves a documented field path against an event.
 pub fn resolve_field(event: &SecurityEvent, path: &str) -> Option<Value> {
+    resolve_field_value(event, path, None).map(ResolvedValue::into_value)
+}
+
+fn resolve_field_value<'a>(
+    event: &'a SecurityEvent,
+    path: &str,
+    cached_analysis: Option<&'a Value>,
+) -> Option<ResolvedValue<'a>> {
     // Events built by the HTTP middleware carry the canonical `analysis`
     // text.  In-process callers and older ingests may only provide the raw
     // fields, so rebuild an equivalent document instead of silently failing
     // every `features.analysis` rule.
     if path == "features.analysis" && !event.features.contains_key("analysis") {
-        return Some(Value::String(synthetic_analysis(event)));
+        return Some(match cached_analysis {
+            Some(value) => ResolvedValue::Borrowed(value),
+            None => ResolvedValue::Owned(Value::String(synthetic_analysis(event))),
+        });
     }
     match path {
-        "event_type" => Some(Value::String(event.event_type.as_str().to_string())),
-        "source" => Some(Value::String(event.source.as_str().to_string())),
-        "priority" => Some(Value::String(event.priority.as_str().to_string())),
-        "context_id" => event.context_id.clone().map(Value::String),
+        "event_type" => Some(ResolvedValue::Owned(Value::String(
+            event.event_type.as_str().to_string(),
+        ))),
+        "source" => Some(ResolvedValue::Owned(Value::String(
+            event.source.as_str().to_string(),
+        ))),
+        "priority" => Some(ResolvedValue::Owned(Value::String(
+            event.priority.as_str().to_string(),
+        ))),
+        "context_id" => event
+            .context_id
+            .clone()
+            .map(|value| ResolvedValue::Owned(Value::String(value))),
         _ if path.starts_with("subject.") => {
             let key = &path["subject.".len()..];
             match key {
-                "process_id" => event.subject.process_id.map(Value::from),
-                "parent_process_id" => event.subject.parent_process_id.map(Value::from),
-                "user" => event.subject.user.clone().map(Value::String),
-                "executable" => event.subject.executable.clone().map(Value::String),
+                "process_id" => event
+                    .subject
+                    .process_id
+                    .map(|value| ResolvedValue::Owned(Value::from(value))),
+                "parent_process_id" => event
+                    .subject
+                    .parent_process_id
+                    .map(|value| ResolvedValue::Owned(Value::from(value))),
+                "user" => event
+                    .subject
+                    .user
+                    .clone()
+                    .map(|value| ResolvedValue::Owned(Value::String(value))),
+                "executable" => event
+                    .subject
+                    .executable
+                    .clone()
+                    .map(|value| ResolvedValue::Owned(Value::String(value))),
                 _ => None,
             }
         }
-        "features" => Some(Value::Object(event.features.clone())),
+        "features" => Some(ResolvedValue::Owned(Value::Object(event.features.clone()))),
         _ if path.starts_with("features.") => {
             let rest = &path["features.".len()..];
-            if let Some(value) = event.features.get(rest) {
-                return Some(value.clone());
-            }
-            let mut segments = rest.split('.');
-            let first = segments.next()?;
-            let mut current = event.features.get(first)?.clone();
-            for segment in segments {
-                current = current.get(segment)?.clone();
-            }
-            Some(current)
+            let value = if let Some(value) = event.features.get(rest) {
+                Some(value)
+            } else {
+                let mut segments = rest.split('.');
+                let first = segments.next()?;
+                let mut current = event.features.get(first)?;
+                for segment in segments {
+                    current = current.get(segment)?;
+                }
+                Some(current)
+            };
+            value.map(ResolvedValue::Borrowed)
         }
         _ => None,
     }
 }
 
-/// Evaluates one condition and returns its trace.
-pub fn evaluate_condition(condition: &Condition, event: &SecurityEvent) -> ConditionTrace {
+/// One-shot synthetic analysis value for a rule-evaluation pass.
+pub(crate) fn cached_analysis_value(event: &SecurityEvent) -> Option<Value> {
+    if event.features.contains_key("analysis") {
+        None
+    } else {
+        Some(Value::String(synthetic_analysis(event)))
+    }
+}
+
+struct ConditionResult<'a> {
+    matched: bool,
+    decoded: bool,
+    actual: Option<ResolvedValue<'a>>,
+}
+
+fn evaluate_condition_value<'a>(
+    condition: &Condition,
+    event: &'a SecurityEvent,
+    cached_analysis: Option<&'a Value>,
+) -> ConditionResult<'a> {
     let case_sensitive = condition.case_sensitive.unwrap_or(false);
-    let mut actual = resolve_field(event, &condition.field);
+    let mut actual = resolve_field_value(event, &condition.field, cached_analysis);
 
     let mut matched = match condition.op {
-        ConditionOp::Exists => actual.as_ref().map(is_present).unwrap_or(false),
+        ConditionOp::Exists => actual
+            .as_ref()
+            .map(|value| is_present(value.as_value()))
+            .unwrap_or(false),
         ConditionOp::Missing => actual
             .as_ref()
-            .map(|value| !is_present(value))
+            .map(|value| !is_present(value.as_value()))
             .unwrap_or(true),
         _ => match &actual {
-            Some(actual) => compare(actual, condition.op, &condition.value, case_sensitive),
+            Some(actual) => compare(
+                actual.as_value(),
+                condition.op,
+                &condition.value,
+                case_sensitive,
+            ),
             None => false,
         },
     };
@@ -89,23 +172,40 @@ pub fn evaluate_condition(condition: &Condition, event: &SecurityEvent) -> Condi
             if compare(&value, condition.op, &condition.value, case_sensitive) {
                 matched = true;
                 decoded = true;
-                actual = Some(value);
+                actual = Some(ResolvedValue::Owned(value));
             }
         }
     }
+    ConditionResult {
+        matched,
+        decoded,
+        actual,
+    }
+}
 
-    let mut detail = match &actual {
-        Some(actual) => format!(
-            "{} {} {} -> {}",
-            condition.field,
-            condition.op.as_str(),
-            preview(&condition.value),
-            if matched { "match" } else { "no-match" }
-        )
-        .replace(
-            &format!("{} ", condition.field),
-            &format!("{}={} ", condition.field, preview(actual)),
-        ),
+/// Evaluates one condition and returns its trace.
+pub fn evaluate_condition(condition: &Condition, event: &SecurityEvent) -> ConditionTrace {
+    evaluate_condition_cached(condition, event, None)
+}
+
+pub(crate) fn evaluate_condition_cached(
+    condition: &Condition,
+    event: &SecurityEvent,
+    cached_analysis: Option<&Value>,
+) -> ConditionTrace {
+    let result = evaluate_condition_value(condition, event, cached_analysis);
+    let mut detail = match &result.actual {
+        Some(actual) => {
+            let actual = actual.as_value();
+            format!(
+                "{}={} {} {} -> {}",
+                condition.field,
+                preview(actual),
+                condition.op.as_str(),
+                preview(&condition.value),
+                if result.matched { "match" } else { "no-match" }
+            )
+        }
         None => format!(
             "{} is absent; {} {} did not match",
             condition.field,
@@ -113,16 +213,24 @@ pub fn evaluate_condition(condition: &Condition, event: &SecurityEvent) -> Condi
             preview(&condition.value)
         ),
     };
-    if decoded {
+    if result.decoded {
         detail.push_str(" [percent-decoded]");
     }
 
     ConditionTrace {
         field: condition.field.clone(),
         op: condition.op,
-        matched,
+        matched: result.matched,
         detail,
     }
+}
+
+pub(crate) fn condition_matches_cached(
+    condition: &Condition,
+    event: &SecurityEvent,
+    cached_analysis: Option<&Value>,
+) -> bool {
+    evaluate_condition_value(condition, event, cached_analysis).matched
 }
 
 /// Percent-decoded form of a web request's `path` or `query`, when decoding
@@ -285,19 +393,60 @@ fn as_number(value: &Value) -> Option<f64> {
     }
 }
 
-fn normalise(text: &str, case_sensitive: bool) -> String {
+fn text_equals(left: &str, right: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
-        text.to_string()
+        left == right
+    } else if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
     } else {
-        text.to_lowercase()
+        left.to_lowercase() == right.to_lowercase()
+    }
+}
+
+fn contains_text(haystack: &str, needle: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        haystack.contains(needle)
+    } else if haystack.is_ascii() && needle.is_ascii() {
+        needle.is_empty()
+            || haystack
+                .as_bytes()
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+fn starts_with_text(haystack: &str, needle: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        haystack.starts_with(needle)
+    } else if haystack.is_ascii() && needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .get(..needle.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().starts_with(&needle.to_lowercase())
+    }
+}
+
+fn ends_with_text(haystack: &str, needle: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        haystack.ends_with(needle)
+    } else if haystack.is_ascii() && needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .get(haystack.len().saturating_sub(needle.len())..)
+            .filter(|_| haystack.len() >= needle.len())
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        haystack.to_lowercase().ends_with(&needle.to_lowercase())
     }
 }
 
 fn values_equal(actual: &Value, expected: &Value, case_sensitive: bool) -> bool {
     match (actual, expected) {
-        (Value::String(a), Value::String(b)) => {
-            normalise(a, case_sensitive) == normalise(b, case_sensitive)
-        }
+        (Value::String(a), Value::String(b)) => text_equals(a, b, case_sensitive),
         (Value::Number(_), Value::Number(_)) => match (as_number(actual), as_number(expected)) {
             (Some(a), Some(b)) => (a - b).abs() < f64::EPSILON,
             _ => false,
@@ -309,16 +458,14 @@ fn values_equal(actual: &Value, expected: &Value, case_sensitive: bool) -> bool 
 fn contains(actual: &Value, expected: &Value, case_sensitive: bool) -> bool {
     match (actual, expected) {
         (Value::String(haystack), Value::String(needle)) => {
-            normalise(haystack, case_sensitive).contains(&normalise(needle, case_sensitive))
+            contains_text(haystack, needle, case_sensitive)
         }
         (Value::Array(items), _) => items
             .iter()
             .any(|item| values_equal(item, expected, case_sensitive)),
-        (Value::Object(map), Value::String(key)) => {
-            let needle = normalise(key, case_sensitive);
-            map.keys()
-                .any(|candidate| normalise(candidate, case_sensitive) == needle)
-        }
+        (Value::Object(map), Value::String(key)) => map
+            .keys()
+            .any(|candidate| text_equals(candidate, key, case_sensitive)),
         _ => false,
     }
 }
@@ -326,12 +473,10 @@ fn contains(actual: &Value, expected: &Value, case_sensitive: bool) -> bool {
 fn affix_matches(actual: &Value, expected: &Value, case_sensitive: bool, prefix: bool) -> bool {
     match (actual, expected) {
         (Value::String(haystack), Value::String(needle)) => {
-            let haystack = normalise(haystack, case_sensitive);
-            let needle = normalise(needle, case_sensitive);
             if prefix {
-                haystack.starts_with(&needle)
+                starts_with_text(haystack, needle, case_sensitive)
             } else {
-                haystack.ends_with(&needle)
+                ends_with_text(haystack, needle, case_sensitive)
             }
         }
         _ => false,

@@ -9,7 +9,7 @@
 | 포맷 | `cargo fmt --all -- --check` | 통과 |
 | 전체 타깃 컴파일 | `cargo check --workspace --all-targets` | 통과 |
 | 정책 모델·검증 | `cargo test -p securitai-policy --lib` | 26개 통과 (블록 게이트 포함) |
-| 엔진 런타임 단위 테스트 | `cargo test -p securitai-runtime --lib` | 92개 통과 (블록 게이트 8개 포함) |
+| 엔진 런타임 단위 테스트 | `cargo test -p securitai-runtime --lib` | 93개 통과 (블록 게이트 8개, 규칙 다이제스트 캐시 테스트 포함) |
 | 통합 파이프라인 | `cargo test -p securitai-tests --test integration_pipeline` | 33개 통과 |
 | 제로데이 운영 통합 | `cargo test -p securitai-tests --test zeroday_ops` | 10개 통과 (승인 후 게이트 block 승격 포함) |
 | 프록시 섀도·카나리·생존·블록 게이트 | `cargo test -p securitai-proxy --test zeroday_ops` | 3개 통과 (게이트 block 업스트림 전 403) |
@@ -22,6 +22,7 @@
 | 변이 퍼징 게이트 | `securitai zeroday fuzz --iterations 64 --seed 20261224 --min-recall 0.70 --fail-on-benign-block` | 회수율 78.12%, 정상 제한 0, 종료 코드 0 |
 | 백업·복원 | `securitai zeroday backup` → `securitai zeroday restore --confirm` | 무결성 `ok`, schema v5, 감사 체인 검증, 복원 DB에서 탐지 유지 |
 | 블록 게이트 CLI | `zeroday block-gate status/enable/disable` | 기본 비활성, 이인 승인 후 활성화·정책 버전 증가·비활성화 확인 |
+| 핫 패스 최적화 | `cargo test --release -p securitai-tests --test performance end_to_end_persistence_throughput_is_reasonable -- --nocapture` 3회 | 100개 정상 HTTP 이벤트 중앙값 71.9ms → 14.6ms (약 4.9배, 임시 SQLite 단일 호스트 측정) |
 
 위 게이트를 한 번에 실행하려면:
 

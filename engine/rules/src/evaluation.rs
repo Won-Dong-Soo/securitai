@@ -4,12 +4,14 @@
 //! cost is proportional to the rules relevant to an event, not to the size of
 //! the whole rule library.
 
-use crate::condition::{evaluate_condition, ConditionTrace};
+use crate::condition::ConditionTrace;
 use crate::conflict::{detect_conflicts, RuleConflict};
 use crate::model::{Condition, MatchMode, Rule, RuleAction, RuleError};
+use securitai_core::hash::sha256_hex;
 use securitai_core::{EventType, Evidence, SecurityEvent, Severity};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// One rule that matched an event.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -105,6 +107,8 @@ impl RuleEvaluation {
 pub struct RuleSet {
     rules: Vec<Rule>,
     index: HashMap<EventType, Vec<usize>>,
+    /// Decision-replay digest, computed once per immutable rule snapshot.
+    digest: OnceLock<String>,
 }
 
 impl RuleSet {
@@ -120,6 +124,7 @@ impl RuleSet {
         let mut set = Self {
             rules,
             index: HashMap::new(),
+            digest: OnceLock::new(),
         };
         set.rebuild_index();
         Ok(set)
@@ -130,12 +135,39 @@ impl RuleSet {
     }
 
     fn rebuild_index(&mut self) {
+        self.digest = OnceLock::new();
         self.index.clear();
         for (position, rule) in self.rules.iter().enumerate() {
             for event_type in &rule.event_types {
                 self.index.entry(*event_type).or_default().push(position);
             }
         }
+    }
+
+    /// Stable digest of rule ids, versions, enabled state and integrity.
+    /// Cached because every persisted decision fingerprints the rule set.
+    pub fn digest(&self) -> &str {
+        self.digest.get_or_init(|| {
+            let mut parts: Vec<String> = self
+                .rules
+                .iter()
+                .map(|rule| {
+                    let integrity = rule
+                        .integrity
+                        .clone()
+                        .unwrap_or_else(|| rule.compute_integrity());
+                    format!(
+                        "{}@{}:{}:{}",
+                        rule.id,
+                        rule.version,
+                        if rule.enabled { "on" } else { "off" },
+                        integrity
+                    )
+                })
+                .collect();
+            parts.sort();
+            sha256_hex(parts.join("\n").as_bytes())
+        })
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -191,6 +223,7 @@ impl RuleSet {
             .find(|rule| rule.id == rule_id)
             .ok_or_else(|| RuleError::NotFound(rule_id.to_string()))?;
         rule.enabled = enabled;
+        self.digest = OnceLock::new();
         Ok(())
     }
 
@@ -220,6 +253,23 @@ impl RuleSet {
             return evaluation;
         };
 
+        // Most built-in HTTP rules inspect the synthetic `analysis` text.
+        // Build it once per evaluation instead of once per condition.
+        let needs_analysis = candidates.iter().any(|position| {
+            let rule = &self.rules[*position];
+            rule.enabled
+                && rule.sequence.is_none()
+                && rule
+                    .conditions
+                    .iter()
+                    .any(|condition| condition.field == "features.analysis")
+        });
+        let cached_analysis = if needs_analysis {
+            crate::condition::cached_analysis_value(event)
+        } else {
+            None
+        };
+
         for position in candidates {
             let rule = &self.rules[*position];
             if !rule.enabled {
@@ -232,10 +282,23 @@ impl RuleSet {
             }
             evaluation.inspected_rules += 1;
 
-            let traces = evaluate_conditions(rule, event);
+            // Decide the rule first without allocating trace strings for rules
+            // that do not match. Traces are built only for matches.
             let matched = match rule.match_mode {
-                MatchMode::All => traces.iter().all(|trace| trace.matched),
-                MatchMode::Any => traces.iter().any(|trace| trace.matched),
+                MatchMode::All => rule.conditions.iter().all(|condition| {
+                    crate::condition::condition_matches_cached(
+                        condition,
+                        event,
+                        cached_analysis.as_ref(),
+                    )
+                }),
+                MatchMode::Any => rule.conditions.iter().any(|condition| {
+                    crate::condition::condition_matches_cached(
+                        condition,
+                        event,
+                        cached_analysis.as_ref(),
+                    )
+                }),
             };
             // A rule with no conditions matches every event of its types; this
             // is allowed and documented ("catch-all" rule).
@@ -243,6 +306,7 @@ impl RuleSet {
                 continue;
             }
 
+            let traces = evaluate_conditions(rule, event, cached_analysis.as_ref());
             evaluation.matches.push(RuleMatch {
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
@@ -269,10 +333,16 @@ impl RuleSet {
     }
 }
 
-fn evaluate_conditions(rule: &Rule, event: &SecurityEvent) -> Vec<ConditionTrace> {
+fn evaluate_conditions(
+    rule: &Rule,
+    event: &SecurityEvent,
+    cached_analysis: Option<&serde_json::Value>,
+) -> Vec<ConditionTrace> {
     rule.conditions
         .iter()
-        .map(|condition: &Condition| evaluate_condition(condition, event))
+        .map(|condition: &Condition| {
+            crate::condition::evaluate_condition_cached(condition, event, cached_analysis)
+        })
         .collect()
 }
 
