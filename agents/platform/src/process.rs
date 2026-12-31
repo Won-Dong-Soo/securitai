@@ -35,10 +35,10 @@ pub trait PlatformAgent: Send + Sync {
 
 /// Tracks which PIDs have already been observed.
 ///
-/// The first call only seeds the snapshot: reporting every process running at
-/// startup would flood the queue and produce no security value. Each observed
-/// PID keeps its first-seen time so a child's lineage can reference the
-/// parent's start time even after PIDs are reused.
+/// The first call reports every process already running so the agent evaluates
+/// the existing process table at startup. Each observed PID keeps its
+/// first-seen time so a child's lineage can reference the parent's start time
+/// even after PIDs are reused.
 #[derive(Debug, Default)]
 pub struct ProcessDiff {
     seen: HashMap<u32, i64>,
@@ -69,14 +69,31 @@ impl ProcessDiff {
         now: i64,
     ) -> Vec<(ProcessInfo, Option<i64>)> {
         let mut fresh = Vec::new();
-        if self.seeded {
+        if !self.seeded {
+            // Record the whole snapshot before linking children so a parent
+            // that was already running in this first scan has a start time.
             for process in current {
-                if self.seen.contains_key(&process.pid) {
+                self.seen.entry(process.pid).or_insert(now);
+            }
+            for process in current {
+                if fresh
+                    .iter()
+                    .any(|(existing, _): &(ProcessInfo, Option<i64>)| existing.pid == process.pid)
+                {
                     continue;
                 }
                 let parent_started_at = self.seen.get(&process.parent_pid).copied();
                 fresh.push((process.clone(), parent_started_at));
             }
+            self.seeded = true;
+            return fresh;
+        }
+        for process in current {
+            if self.seen.contains_key(&process.pid) {
+                continue;
+            }
+            let parent_started_at = self.seen.get(&process.parent_pid).copied();
+            fresh.push((process.clone(), parent_started_at));
         }
         // Keep only PIDs that still exist so the map cannot grow without
         // bound, while retaining each surviving PID's first-seen time.
@@ -180,17 +197,35 @@ mod tests {
     }
 
     #[test]
-    fn first_diff_seeds_and_reports_nothing() {
+    fn first_diff_reports_running_processes_with_parent_lineage() {
         let mut diff = ProcessDiff::new();
         let current = parse_ps_output(sample());
-        assert!(diff.diff(&current).is_empty());
+        assert!(!diff.is_seeded());
+        let fresh = diff.diff_with_lineage(&current, 1_700_000_000_000);
+        assert_eq!(fresh.len(), 3);
+        assert_eq!(
+            fresh
+                .iter()
+                .map(|(process, _)| process.pid)
+                .collect::<Vec<_>>(),
+            vec![1, 4711, 900]
+        );
+        assert_eq!(fresh[0].1, None, "launchd parent 0 is not in the snapshot");
+        assert_eq!(
+            fresh[1].1,
+            Some(1_700_000_000_000),
+            "ps parent was present in the first scan"
+        );
+        assert_eq!(fresh[2].1, Some(1_700_000_000_000));
         assert!(diff.is_seeded());
+        assert!(diff.diff(&current).is_empty(), "reported only once");
     }
 
     #[test]
     fn second_diff_reports_new_pids_only() {
         let mut diff = ProcessDiff::new();
-        diff.diff(&parse_ps_output(sample()));
+        let initial = diff.diff(&parse_ps_output(sample()));
+        assert_eq!(initial.len(), 3);
         let mut current = parse_ps_output(sample());
         current.push(ProcessInfo {
             pid: 5150,

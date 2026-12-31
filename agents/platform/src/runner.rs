@@ -167,9 +167,10 @@ where
                             process.pid != std::process::id() && !is_snapshot_tool(&process.command)
                         })
                         .collect();
+                    let initial_scan = !diff.is_seeded();
                     let now = securitai_core::time::now_millis();
                     for (process, parent_started_at) in diff.diff_with_lineage(&current, now) {
-                        batch.push(process_event(&process, parent_started_at));
+                        batch.push(process_event(&process, parent_started_at, initial_scan));
                     }
                 }
                 Err(error) => summary.process_error = Some(error.to_string()),
@@ -274,12 +275,21 @@ where
     summary
 }
 
-/// True when the command is the process-table snapshot tool (`ps`).
+/// True when the command is the process-table snapshot tool (`ps` or
+/// `tasklist`). These tools are spawned by the agent itself, so they must not
+/// become events.
 fn is_snapshot_tool(command: &str) -> bool {
-    command.rsplit('/').next() == Some("ps")
+    let name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    name.eq_ignore_ascii_case("ps")
+        || name.eq_ignore_ascii_case("tasklist")
+        || name.eq_ignore_ascii_case("tasklist.exe")
 }
 
-fn process_event(process: &ProcessInfo, parent_started_at: Option<i64>) -> SecurityEvent {
+fn process_event(
+    process: &ProcessInfo,
+    parent_started_at: Option<i64>,
+    initial_scan: bool,
+) -> SecurityEvent {
     let mut event = SecurityEvent::new(EventSource::Endpoint, EventType::ProcessCreated)
         .with_subject(Subject {
             process_id: Some(process.pid),
@@ -287,7 +297,14 @@ fn process_event(process: &ProcessInfo, parent_started_at: Option<i64>) -> Secur
             user: None,
             executable: Some(process.command.clone()),
         })
-        .with_feature("mode", "process_poll");
+        .with_feature(
+            "mode",
+            if initial_scan {
+                "startup_scan"
+            } else {
+                "process_poll"
+            },
+        );
     if process.command.starts_with('/') {
         event = event.with_feature("path", process.command.clone());
     }
@@ -298,4 +315,112 @@ fn process_event(process: &ProcessInfo, parent_started_at: Option<i64>) -> Secur
         crate::lineage::signature(&process.command, parent_started_at, &[]),
     );
     event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PlatformCapabilities, PlatformError};
+    use std::sync::Mutex;
+
+    struct FakeAgent {
+        processes: Vec<ProcessInfo>,
+    }
+
+    impl PlatformAgent for FakeAgent {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::observe_only("fake")
+        }
+
+        fn watch_roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+
+        fn collect_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            Ok(self.processes.clone())
+        }
+    }
+
+    #[test]
+    fn snapshot_tools_are_filtered_on_unix_and_windows_paths() {
+        assert!(is_snapshot_tool("ps"));
+        assert!(is_snapshot_tool("/bin/ps"));
+        assert!(is_snapshot_tool("C:\\Windows\\System32\\tasklist.exe"));
+        assert!(is_snapshot_tool("TASKLIST.EXE"));
+        assert!(!is_snapshot_tool("tasklist-helper.exe"));
+        assert!(!is_snapshot_tool("/usr/bin/true"));
+    }
+
+    #[tokio::test]
+    async fn startup_scan_reports_processes_already_running() {
+        let base = std::env::temp_dir().join(format!(
+            "securitai-agent-startup-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Point the watcher at a missing path so startup is immediate; this
+        // test only exercises the process-table scan.
+        let watch = base.join("missing-watch-path");
+        std::fs::create_dir_all(&base).unwrap();
+        let config = securitai_core::EngineConfig::with_data_dir(&base);
+        let engine = Arc::new(SecurityEngine::bootstrap(config).unwrap());
+        let agent = FakeAgent {
+            processes: vec![
+                ProcessInfo {
+                    pid: 4242,
+                    parent_pid: 1,
+                    command: "/tmp/pre-existing-payload".to_string(),
+                },
+                ProcessInfo {
+                    pid: 4243,
+                    parent_pid: 1,
+                    command: "/usr/bin/true".to_string(),
+                },
+            ],
+        };
+        let options = AgentOptions {
+            watch_paths: vec![watch],
+            process_poll: Duration::from_millis(10),
+            duration: Some(Duration::from_millis(60)),
+            max_events: 0,
+            observe_processes: true,
+            containment: None,
+        };
+        let seen: Arc<Mutex<Vec<(u32, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let summary = run_agent(engine, agent, options, move |result| {
+            if result.event.event_type == EventType::ProcessCreated {
+                if let Some(pid) = result.event.subject.process_id {
+                    captured.lock().unwrap().push((
+                        pid,
+                        result.event.feature_str("mode").unwrap_or("").to_string(),
+                        result.decision().as_str().to_string(),
+                    ));
+                }
+            }
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&base);
+        let seen = seen.lock().unwrap();
+        assert_eq!(summary.process_events, 2, "summary: {summary:?}");
+        assert_eq!(summary.stopped_by, "duration");
+        assert!(
+            seen.iter().any(|(pid, mode, decision)| *pid == 4242
+                && mode == "startup_scan"
+                && decision == "hold"),
+            "pre-existing risky process was not evaluated: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(pid, mode, _)| *pid == 4243 && mode == "startup_scan"),
+            "pre-existing benign process was not scanned: {seen:?}"
+        );
+    }
 }

@@ -155,7 +155,7 @@ securitai --json --db /tmp/demo.db scan ./README.md
 |---|---|
 | `events list/ingest/export/prune` | 이벤트 조회, JSON 인제스트, DB 전체 JSON 내보내기, 보존 기간 적용 |
 | `rules list/test/conflicts/install/enable/disable` | 내장·사용자 규칙 51종 조회, 이벤트 평가, 충돌 검사, 설치·활성화 |
-| `agent run --watch <dir> [--duration N]` | FSEvents + `ps` 관찰 에이전트(관찰 모드). `--json`은 `AgentSummary` |
+| `agent run --watch <dir> [--duration N]` | FSEvents + `ps`/`tasklist` 관찰 에이전트(관찰 모드). 시작 시 이미 실행 중인 프로세스를 `mode=startup_scan`으로 모두 평가하고, 이후 새 PID는 `mode=process_poll`로 평가. `--json`은 `AgentSummary` |
 | `agent service install/status/uninstall` | macOS LaunchAgent plist 생성·확인·제거. 자동 로드하지 않음 |
 | `quarantine add/list/restore/delete` | 수동 격리(복사 + 해시 검증), 복원, 폐기 |
 | `incidents [--limit N]`, `incidents list`, `incidents timeline <id>` | 사건 그룹 목록, 사건 하나의 context 타임라인 |
