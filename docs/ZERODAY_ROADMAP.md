@@ -93,6 +93,9 @@
 ## 4. 새 CLI 요약
 
 ```bash
+# 내장 6단계 모델로 이벤트 1건 채점(읽기 전용)
+securitai zeroday score examples/events/suspicious-process.json --json
+
 # 검토 큐, 판결 카드, 분석가 라벨
 securitai zeroday triage --limit 20
 securitai zeroday card <detection_id>

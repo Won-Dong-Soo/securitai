@@ -232,6 +232,11 @@ pub enum ZeroDayCommand {
     Posture,
     /// Replay fixed invariant probes through the current rules and policy (no writes).
     SelfCheck,
+    /// Score one event JSON with the embedded six-stage zero-day model (read-only).
+    Score {
+        /// Event JSON file (a SecurityEvent object or {"event": ...}).
+        event: PathBuf,
+    },
     /// Three-colour triage view of recent stored decisions.
     Triage {
         #[arg(long, default_value_t = 20)]

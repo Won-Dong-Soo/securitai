@@ -161,6 +161,7 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | `incidents [--limit N]`, `incidents list`, `incidents timeline <id>` | 사건 그룹 목록, 사건 하나의 context 타임라인 |
 | `zeroday [posture]` | 익스플로이트 체인 6단계 불변 조건별 통제·공백과 지표(내장 `ai-zeroday` 모델·로컬 `source-context` 활성 여부 포함)를 보고 |
 | `zeroday self-check` | 고정 프로브 10건을 현재 규칙·정책으로 재평가(쓰기 없음). 하나라도 제한되지 않으면 종료 코드 1 |
+| `zeroday score <event.json>` | 이벤트 1건을 내장 `ai-zeroday` 6단계 모델로 채점(읽기 전용). 6단계 확률·임계값·양성 여부를 JSON 또는 텍스트로 출력 |
 | `surface [scan] --path <dir> [--limit N]` | 읽기 전용 공격면 목록(실행 파일·스크립트·매크로 문서·아카이브·실행 비트 불일치)과 축소 권고 |
 | `patch add <rule.json> --ttl-hours N`, `patch list`, `patch remove <id>`, `patch expire` | TTL 가상 패치 규칙 설치·조회·제거·만료. 만료 규칙은 시작 시·에이전트 주기·명시 명령으로 제거 |
 | `sbom [--out FILE]` | 빌드에 포함된 Cargo.lock 기반 CycloneDX 1.5 JSON 생성 |
@@ -204,6 +205,8 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | `model verify [--models DIR]` | 레거시 `models/export`의 sklearn 기준 출력으로 패리티 재생, 실패 시 종료 코드 1 |
 | `nexus status [--bundle DIR]` | NEXUS A–F 모델별 로드 여부·적용 범위·한계 |
 | `nexus verify [--bundle DIR]` | 번들 해시와 실행 가능한 모든 모델의 1회 추론 지연 |
+
+`zeroday score <event.json>`은 DB나 라이선스 없이 내장 `ai-zeroday` 모델만으로 이벤트 1건을 채점합니다. `SecurityEvent` 객체 또는 `{"event": ...}` 래퍼를 받습니다. `--json` 출력은 `analyzer`, `model_version`, `trained_at`, `event_id`, `event_type`, `applies`, `threshold`, `attack_probability`, `predicted_stage`, `positive`, `stage_probabilities`를 포함하며, `stage_probabilities`는 `normal`→`reachability`→`trigger`→`execution`→`persistence`→`impact` 순서의 6개 항목입니다. 모델 대상이 아닌 이벤트는 `applies=false`, `positive=false`로 표시합니다.
 
 `model status/score/verify`와 `nexus status/verify`는 진단 명령이라 라이선스 없이도 동작합니다. 엔진 파이프라인에 모델이 실제로 참여하려면 번들 설정 **그리고** AI를 허용하는 라이선스가 필요합니다. 현재 HTTP semantic 모델은 `http-logistic-3.0`(53,737 weights, threshold 0.9422, AI-only block 0.999814)이고, TCP/SMB 모델은 각각 `tcp-logistic-20261206`(24,844 weights, 0.76), `smb-structural-20261207`(58 weights, 0.5)입니다.
 

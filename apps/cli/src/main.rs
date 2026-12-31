@@ -3333,12 +3333,117 @@ fn handle_doctor(
     Ok(EXIT_OK)
 }
 
+#[derive(serde::Serialize)]
+struct ZeroDayStageProbability {
+    stage: String,
+    probability: f64,
+}
+
+#[derive(serde::Serialize)]
+struct ZeroDayScoreReport<'a> {
+    analyzer: &'static str,
+    model_version: &'a str,
+    trained_at: Option<&'a str>,
+    event_id: String,
+    event_type: &'a str,
+    applies: bool,
+    threshold: f64,
+    attack_probability: f64,
+    predicted_stage: String,
+    positive: bool,
+    stage_probabilities: Vec<ZeroDayStageProbability>,
+}
+
+fn load_zeroday_score_event(path: &Path) -> Result<SecurityEvent, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        boxed_error(format!(
+            "cannot read event file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| boxed_error(format!("invalid JSON in {}: {error}", path.display())))?;
+    let value = parsed.get("event").cloned().unwrap_or(parsed);
+    let event: SecurityEvent = serde_json::from_value(value)
+        .map_err(|error| boxed_error(format!("not a security event: {error}")))?;
+    securitai_core::validate_event(&event)?;
+    Ok(event)
+}
+
+fn build_zeroday_score_report<'a>(
+    analyzer: &'a securitai_ai::ZeroDayAnalyzer,
+    event: &SecurityEvent,
+) -> ZeroDayScoreReport<'a> {
+    let applies = securitai_ai::zeroday::applies_to(event);
+    let (attack_probability, predicted_stage, probabilities, _) = analyzer.score_event(event);
+    let threshold = analyzer.threshold();
+    let positive = applies && attack_probability >= threshold;
+    ZeroDayScoreReport {
+        analyzer: securitai_ai::ZERODAY_ANALYZER_ID,
+        model_version: analyzer.model_version(),
+        trained_at: analyzer.trained_at(),
+        event_id: event.event_id.to_string(),
+        event_type: event.event_type.as_str(),
+        applies,
+        threshold,
+        attack_probability,
+        predicted_stage,
+        positive,
+        stage_probabilities: probabilities
+            .into_iter()
+            .map(|(stage, probability)| ZeroDayStageProbability { stage, probability })
+            .collect(),
+    }
+}
+
+fn handle_zeroday_score(event_path: &Path, json: bool) -> Result<u8, Box<dyn std::error::Error>> {
+    let analyzer = securitai_ai::ZeroDayAnalyzer::from_embedded()?;
+    let event = load_zeroday_score_event(event_path)?;
+    let report = build_zeroday_score_report(&analyzer, &event);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(EXIT_OK);
+    }
+    println!(
+        "zero-day model   {} ({})",
+        report.model_version, report.analyzer
+    );
+    println!(
+        "trained at       {}",
+        report.trained_at.unwrap_or("unknown")
+    );
+    println!(
+        "event            {} ({})",
+        report.event_id, report.event_type
+    );
+    println!("applies          {}", report.applies);
+    println!("threshold        {:.6}", report.threshold);
+    println!("attack prob      {:.6}", report.attack_probability);
+    println!("predicted stage  {}", report.predicted_stage);
+    let verdict = if !report.applies {
+        "not scored (unsupported event type)"
+    } else if report.positive {
+        "positive (attack >= threshold)"
+    } else {
+        "abstain (attack < threshold)"
+    };
+    println!("verdict          {verdict}");
+    println!("stage probabilities");
+    for item in &report.stage_probabilities {
+        println!("  {:<16} {:.6}", item.stage, item.probability);
+    }
+    Ok(EXIT_OK)
+}
+
 fn handle_zeroday(
     db: Option<&Path>,
     command: Option<ZeroDayCommand>,
     json: bool,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let command = command.unwrap_or(ZeroDayCommand::Posture);
+    if let ZeroDayCommand::Score { event } = &command {
+        return handle_zeroday_score(event, json);
+    }
     if let ZeroDayCommand::Restore { input, to, confirm } = &command {
         // Restore must not open (and thereby create) any database first.
         let message = restore_database_from_backup(input, to, *confirm)?;
@@ -4520,6 +4625,9 @@ fn handle_zeroday(
         }
         ZeroDayCommand::Restore { .. } => {
             unreachable!("restore is handled before the engine is opened")
+        }
+        ZeroDayCommand::Score { .. } => {
+            unreachable!("score is handled before the engine is opened")
         }
     }
 }
