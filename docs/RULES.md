@@ -38,7 +38,7 @@
 | `priority` | 0 | 높을수록 먼저 평가·정렬됩니다 |
 | `event_types` | 필수 | 1개 이상, 중복 불가 |
 | `match_mode` | `all` | `all` = 모든 조건, `any` = 하나 이상. `any`는 조건 1개 이상 필요 |
-| `conditions` | `[]` | 최대 32개. 비어 있으면 해당 유형의 모든 이벤트와 매칭(포괄 규칙) |
+| `conditions` | `[]` | 최대 80개. 비어 있으면 해당 유형의 모든 이벤트와 매칭(포괄 규칙) |
 | `risk_score` | 필수 | 0–100. **정책 임계값과 정합해야 합니다**(기본 정책: block은 80 초과) |
 | `severity` | `medium` | `info` `low` `medium` `high` `critical` |
 | `action` | `review` | `allow` `monitor` `review` `block` |
@@ -110,7 +110,7 @@
 
 ## 6. 내장 규칙 (51종: 비-HTTP 14 + HTTP 31 + SMB 6)
 
-`engine/rules/assets/default-rules.json`에는 **51개 규칙과 665개 조건**이 들어 있습니다. 모든 규칙은 `enabled: true`로 로드되며, `securitai rules conflicts`가 같은 우선순위의 상반된 동작을 보고합니다.
+`engine/rules/assets/default-rules.json`에는 **51개 규칙과 669개 조건**이 들어 있습니다. 모든 규칙은 `enabled: true`로 로드되며, `securitai rules conflicts`가 같은 우선순위의 상반된 동작을 보고합니다.
 
 | 그룹 | 수 | ID |
 |---|---:|---|
@@ -124,9 +124,11 @@
 - **REVIEW**: 임시 디렉터리 실행, `osascript -e`, LaunchAgent 지속성, SSH 키 접근, 보호된 사용자 데이터, 의심 DNS/포트, 프로세스 폭주, SMB 섀도 복사본·서비스 파이프·pass-the-hash·SMB1.
 - **MONITOR**: `sec.exec.osascript-shell`처럼 기본 정책이 차단까지 가지 않는 낮은 위험 신호.
 
-HTTP 규칙 31종은 `http_request`/`api_request`에 적용됩니다. 응답 본문의 정상적인 SQL 문서나 localhost 링크를 공격으로 오판하지 않도록, 요청/응답 방향과 정규화된 페이로드를 구분합니다. JSON 본문과 인증 제출은 semantic 모델에서 제외하고 결정적 규칙이 담당합니다. 쿠키는 세션 ID 과적합을 막기 위해 semantic 문서에서 제외하며, 쿠키 페이로드는 `sec.http.sqli-cookie` 같은 명시적 규칙이 검사합니다.
+HTTP 규칙 31종은 `http_request`/`api_request`와 일부 `network_connection` 이벤트에 적용되며, `sec.http.response.sqli`는 `http_response`에만 적용됩니다. 응답 본문의 정상적인 SQL 문서나 localhost 링크를 공격으로 오판하지 않도록, 요청/응답 방향과 정규화된 페이로드를 구분합니다. JSON 본문과 인증 제출은 semantic 모델에서 제외하고 결정적 규칙이 담당합니다. 쿠키는 세션 ID 과적합을 막기 위해 semantic 문서에서 제외하며, 쿠키 페이로드는 `sec.http.sqli-cookie` 같은 명시적 규칙이 검사합니다.
 
 `sec.inv.*` 규칙 4종은 이름 있는 취약점이 아니라 익스플로이트 체인의 단계(사용자 쓰기 가능 경로 실행, 다운로드→셸 파이프, 인코딩/은닉 인터프리터, 시스템 지속성 경로)를 겨냥합니다. 모두 `review`이며 정책이 `hold`로 판정합니다.
+
+`features.analysis`는 요청의 원문(인코딩된 `url` 쿼리 포함)과 디코딩된 본문을 모두 담습니다. 호출자가 디코딩된 `query` 필드만 제공해도 원본 `url`의 쿼리는 `[raw-query]` 구역에 보존되므로 `%20union%20select` 같은 인코딩 시그니처가 사라지지 않습니다.
 
 규칙 라이브러리는 `engine/rules/assets/default-rules.json`에 있고 바이너리에 포함됩니다. 첫 부트스트랩 시 DB에 설치되며, 이후에는 DB가 기준입니다. 기존 DB에는 없는 내장 규칙을 새로 추가하고, 이미 있는 규칙은 운영자의 활성/비활성 선택을 유지한 채 버전이 높을 때만 교체합니다.
 

@@ -33,6 +33,27 @@ fn malicious_http_request_is_blocked_end_to_end() {
 }
 
 #[test]
+fn unquoted_union_select_with_a_decoded_query_is_blocked() {
+    let workspace = TestWorkspace::new("sqli-decoded");
+    let engine = workspace.engine();
+
+    let event = SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
+        .with_feature("method", "GET")
+        .with_feature("path", "/item")
+        .with_feature("query", "id=1 union select password from users")
+        .with_feature(
+            "url",
+            "https://example.test/item?id=1%20union%20select%20password%20from%20users",
+        );
+    let result = engine.evaluate(&event).unwrap();
+    assert_eq!(result.decision(), PolicyDecision::Block);
+    assert!(result
+        .outcome
+        .matched_rule_ids
+        .contains(&"sec.http.sqli".to_string()));
+}
+
+#[test]
 fn benign_traffic_is_allowed_in_every_area() {
     let workspace = TestWorkspace::new("benign");
     let engine = workspace.engine();

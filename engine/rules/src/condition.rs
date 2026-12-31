@@ -285,6 +285,26 @@ fn synthetic_analysis(event: &SecurityEvent) -> String {
         raw.push('?');
         raw.push_str(query);
     }
+    // When a caller supplies a decoded `query` but the original `url` still
+    // carries a percent-encoded query, keep the raw form visible to
+    // `features.analysis` rules. Otherwise encoded signatures such as
+    // `union%20select` and `%2e%2e` disappear after decoding.
+    let raw_url_query = if is_response {
+        None
+    } else {
+        event
+            .feature("url")
+            .and_then(|value| value.as_str())
+            .and_then(|url| url.split_once('?'))
+            .map(|(_, raw_query)| raw_query.split('#').next().unwrap_or(raw_query))
+            .filter(|raw_query| !raw_query.is_empty() && *raw_query != query)
+    };
+    if let Some(raw_query) = raw_url_query {
+        // Keep the label and the query on the same line so a query that starts
+        // with `id` does not look like a newline-prefixed `id` shell command.
+        raw.push_str("\n[raw-query] ");
+        raw.push_str(raw_query);
+    }
     let body = event
         .feature("body")
         .and_then(|value| value.as_str())
@@ -712,6 +732,60 @@ mod tests {
             "{}",
             trace.detail
         );
+    }
+
+    #[test]
+    fn raw_url_query_survives_a_decoded_query_feature() {
+        let event = SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
+            .with_feature("method", "GET")
+            .with_feature(
+                "url",
+                "https://example.test/item?id=1%20union%20select%20password%20from%20users",
+            )
+            .with_feature("path", "/item")
+            .with_feature("query", "id=1 union select password from users");
+        let condition = Condition::new(
+            "features.analysis",
+            ConditionOp::Contains,
+            json!("union%20select"),
+        );
+        let trace = evaluate_condition(&condition, &event);
+        assert!(trace.matched, "{}", trace.detail);
+        assert!(trace.detail.contains("[raw-query]"), "{}", trace.detail);
+    }
+
+    #[test]
+    fn raw_url_query_does_not_create_a_newline_id_command_match() {
+        let event = SecurityEvent::new(EventSource::Web, EventType::HttpRequest)
+            .with_feature("method", "GET")
+            .with_feature("path", "/profile")
+            .with_feature("query", "id=hello world")
+            .with_feature("url", "https://example.test/profile?id=hello%20world");
+        let command = Condition::new("features.analysis", ConditionOp::Contains, json!("\nid"));
+        assert!(!evaluate_condition(&command, &event).matched);
+        let raw_query = Condition::new(
+            "features.analysis",
+            ConditionOp::Contains,
+            json!("id=hello%20world"),
+        );
+        assert!(evaluate_condition(&raw_query, &event).matched);
+    }
+
+    #[test]
+    fn response_events_do_not_reintroduce_the_request_url() {
+        let event = SecurityEvent::new(EventSource::Web, EventType::HttpResponse)
+            .with_feature("status", 200)
+            .with_feature("direction", "response")
+            .with_feature(
+                "url",
+                "https://example.test/item?next=http://127.0.0.1/admin",
+            );
+        let condition = Condition::new(
+            "features.analysis",
+            ConditionOp::Contains,
+            json!("http://127.0.0.1"),
+        );
+        assert!(!evaluate_condition(&condition, &event).matched);
     }
 
     #[test]

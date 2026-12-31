@@ -12,9 +12,9 @@ use thiserror::Error;
 pub const MAX_RULE_ID_LEN: usize = 128;
 pub const MAX_RULE_NAME_LEN: usize = 200;
 /// Upper bound on one rule's alternatives.  The HTTP guardrail library uses
-/// several dozen high-precision patterns per family; 64 keeps the evaluation
+/// several dozen high-precision patterns per family; 80 keeps the evaluation
 /// bounded while allowing one rule to cover a whole payload family.
-pub const MAX_CONDITIONS: usize = 64;
+pub const MAX_CONDITIONS: usize = 80;
 pub const MAX_CONDITION_VALUE_BYTES: usize = 8_192;
 /// Upper bound on the steps of one sequence rule.
 pub const MAX_SEQUENCE_STEPS: usize = 8;
@@ -617,5 +617,22 @@ mod tests {
         let mut bad = rule();
         bad.integrity = Some("not-a-digest".into());
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn condition_count_limit_is_bounded() {
+        let mut sized = rule();
+        sized.match_mode = MatchMode::Any;
+        sized.conditions = (0..MAX_CONDITIONS)
+            .map(|_| Condition::new("features.path", ConditionOp::Exists, json!(null)))
+            .collect();
+        sized.validate().unwrap();
+        sized.conditions.push(Condition::new(
+            "features.path",
+            ConditionOp::Exists,
+            json!(null),
+        ));
+        let error = sized.validate().unwrap_err();
+        assert!(error.to_string().contains("at most 80"), "{error}");
     }
 }

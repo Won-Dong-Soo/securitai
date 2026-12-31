@@ -576,7 +576,7 @@
   {
     "id": "sec.http.sqli",
     "name": "SQL injection pattern",
-    "version": 3,
+    "version": 4,
     "enabled": true,
     "priority": 80,
     "event_types": [
@@ -839,12 +839,32 @@
       {
         "field": "features.analysis",
         "op": "contains",
+        "value": "union select password"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
         "value": "union select username"
       },
       {
         "field": "features.analysis",
         "op": "contains",
         "value": "union select null"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union all select password"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union all select username"
+      },
+      {
+        "field": "features.analysis",
+        "op": "contains",
+        "value": "union all select null"
       },
       {
         "field": "features.analysis",

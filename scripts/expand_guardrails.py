@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Regenerate the built-in HTTP guardrail rules.
 
-The semantic model is the primary HTTP detector.  These declarative rules are
+The semantic model is the primary HTTP detector. These declarative rules are
 the deterministic second line: they cover payload shapes where a probabilistic
-model should not be the only thing between a request and the origin.  Every
+model should not be the only thing between a request and the origin. Every
 rule here is written against `features.analysis` (raw + fully decoded request
 text) or a specific header, never against a single ambiguous token.
 
 Run from the repository root; the script rewrites
-`engine/rules/assets/default-rules.json` in place and keeps the non-HTTP rules.
+`engine/rules/assets/default-rules.json` in place. Non-HTTP rules keep
+their original positions, so running it is idempotent.
 """
 
 from __future__ import annotations
@@ -17,41 +18,51 @@ import json
 from pathlib import Path
 
 RULES_PATH = Path("engine/rules/assets/default-rules.json")
-# These are request-payload guardrails.  A response can legitimately contain
-# the same characters (an HTML page that documents SQL, a link to localhost),
-# so blocking the response would punish the origin, not the attacker.  The
-# request is the decision point; response-side rules, when added, need their own
-# response-only analysis text.
-HTTP_EVENT_TYPES = ["http_request", "api_request"]
+HTTP_EVENTS = ["http_request", "api_request", "network_connection"]
+HTTP_REQUEST_EVENTS = ["http_request", "api_request"]
+HTTP_RESPONSE_EVENTS = ["http_response"]
 
 
-def conditions(field: str, needles: list[str]) -> list[dict]:
+def conditions(field: str, patterns: list[str]) -> list[dict]:
     return [
         {"field": field, "op": "contains", "value": needle}
-        for needle in dict.fromkeys(needles)
+        for needle in dict.fromkeys(patterns)
     ]
 
 
 def rule(
     identifier: str,
     name: str,
-    patterns: list[str],
+    patterns: list[str] | None = None,
     *,
     priority: int,
     risk: int = 84,
     field: str = "features.analysis",
     severity: str = "critical",
     version: int = 2,
+    event_types: list[str] | None = None,
+    groups: list[tuple[str, list[str]]] | None = None,
 ) -> dict:
+    if groups is None:
+        groups = [(field, patterns or [])]
+    built_conditions = []
+    seen = set()
+    for group_field, group_patterns in groups:
+        for condition in conditions(group_field, group_patterns):
+            key = (condition["field"], condition["value"])
+            if key in seen:
+                continue
+            seen.add(key)
+            built_conditions.append(condition)
     return {
         "id": identifier,
         "name": name,
         "version": version,
         "enabled": True,
         "priority": priority,
-        "event_types": HTTP_EVENT_TYPES,
+        "event_types": list(event_types or HTTP_EVENTS),
         "match_mode": "any",
-        "conditions": conditions(field, patterns),
+        "conditions": built_conditions,
         "risk_score": risk,
         "severity": severity,
         "action": "block",
@@ -74,7 +85,6 @@ HTTP_RULES = [
             "' or true--",
             "' or true",
             "\" or true",
-            "' or 1=1",
             "' and '1'='1",
             "' and 1=1--",
             "' and 1=2--",
@@ -84,8 +94,6 @@ HTTP_RULES = [
             "' or 'x'='x",
             "' or 1 like 1",
             "') or ('1'='1",
-            "union select",
-            "union all select",
             "union\tselect",
             "union/**/select",
             "union%20select",
@@ -117,26 +125,51 @@ HTTP_RULES = [
             "or 0x31=0x31",
             "' or 1=1 limit",
             "' union select password",
+            "union select password",
             "union select username",
             "union select null",
+            "union all select password",
+            "union all select username",
+            "union all select null",
+            "(select ",
+            "select 1)",
+            "select @@",
+            "'||",
+            "||'",
+            "') or ",
+            "sql:boolean-tautology",
+            "sql:union-select",
+            "' or '",
+            "\" or \"",
+            "' and '",
+            "\" and \"",
         ],
         priority=80,
-        version=3,
+        version=4,
+    ),
+    rule(
+        "sec.http.sqli-disguised",
+        "Disguised SQL injection variants",
+        ["'--", "%27--", "'#", "%27%23", "admin'--", "1'--", "sql:select-from"],
+        priority=78,
+        version=1,
+    ),
+    rule(
+        "sec.http.response.sqli",
+        "SQL injection in a response body",
+        ["union all select", "union select password", "union select username", "union select null"],
+        priority=80,
+        version=1,
+        event_types=HTTP_RESPONSE_EVENTS,
     ),
     rule(
         "sec.http.sqli-cookie",
         "SQL injection in a cookie or forwarded header",
-        [
-            "' or 1=1",
-            "' or '1'='1",
-            "union select",
-            "sleep(",
-            "benchmark(",
-            "information_schema",
-        ],
+        ["' or 1=1", "' or '1'='1", "union select", "sleep(", "benchmark(", "information_schema"],
         priority=79,
         field="features.headers.cookie",
         severity="high",
+        event_types=HTTP_REQUEST_EVENTS,
     ),
     rule(
         "sec.http.xss",
@@ -164,7 +197,6 @@ HTTP_RULES = [
             "srcdoc=",
             "data:text/html",
             "document.cookie",
-            "xmlhttprequest",
             "eval(atob(",
             "alert(",
             "prompt(",
@@ -179,9 +211,12 @@ HTTP_RULES = [
             "window.open('//",
             "%3cscript",
             "%3c%2fscript",
+            "<style",
+            "</style",
+            "@import",
+            "expression(",
         ],
         priority=75,
-        risk=84,
         severity="high",
     ),
     rule(
@@ -201,7 +236,6 @@ HTTP_RULES = [
             "| cat /etc",
             "; ls -",
             "| ls -",
-            "; ps aux",
             "| ps aux",
             "; env",
             "| env",
@@ -217,10 +251,8 @@ HTTP_RULES = [
             "| wget ",
             "; chmod",
             "| chmod",
-            "; sleep ",
             "| sleep ",
             "$(sleep",
-            "`sleep",
             "/bin/sh",
             "/bin/bash -c",
             "cmd.exe /c",
@@ -232,8 +264,65 @@ HTTP_RULES = [
             "; perl -e",
             "; ruby -e",
             "; php -r",
+            ";{",
+            "|{",
+            "{cat,",
+            "{id,",
+            "${IFS}",
+            ";sh -c",
+            ";bash -c",
+            ";/bin/sh",
+            ";nc ",
+            ";printf ",
+            ";awk ",
+            ";cp /etc",
+            "$({",
+            "|$(",
+            ";kill ",
+            "&ping ",
         ],
         priority=78,
+    ),
+    rule(
+        "sec.http.command-injection-disguised",
+        "Disguised command injection variants",
+        [
+            "`uname",
+            "`sleep",
+            "`curl",
+            "`wget",
+            "`ping",
+            ";sleep ",
+            "; sleep ",
+            "|sleep ",
+            "&&sleep ",
+            ";chmod ",
+            "; chmod ",
+            ";rm -rf",
+            "; rm -rf",
+            ";ps aux",
+            "; ps aux",
+            ";python",
+            "; python",
+            ";python3",
+            "; python3",
+            "&&curl",
+            "&& curl",
+            "&&wget",
+            "&& wget",
+            ";wget",
+            ";curl",
+            ";nslookup",
+            ";dig ",
+            ";bash",
+            ";sh ",
+            "\nid",
+            "\nwhoami",
+            "\nuname",
+            "\ncat /etc",
+        ],
+        priority=78,
+        version=1,
     ),
     rule(
         "sec.http.path-traversal",
@@ -267,6 +356,10 @@ HTTP_RULES = [
             "wp-config.php",
             "/var/log/apache",
             "/var/www/",
+            "..%2f",
+            "..%5c",
+            "%252f..",
+            "%255c..",
         ],
         priority=76,
     ),
@@ -298,6 +391,9 @@ HTTP_RULES = [
             "http://10.0.",
             "http://192.168.",
             "http://172.16.",
+            "http://10.",
+            "http://100.64.",
+            "http://127.",
         ],
         priority=74,
         severity="high",
@@ -349,6 +445,26 @@ HTTP_RULES = [
             "{{ namespace",
             "url_for.__globals__",
             "get_flashed_messages.__globals__",
+            "['__class__']",
+            "__subclasses__",
+            "{{range(",
+            "{% set",
+            "{%set",
+            "|attr(",
+            "@java.lang.",
+            "#{t(",
+            "${t(",
+            "{{ 7*7 }}",
+            "{{7 * 7}}",
+            "<%= `",
+            "{{ config",
+            "${t(java",
+            "[%",
+            "%]",
+            "{7*7}",
+            "[% ",
+            "${",
+            "#{",
         ],
         priority=73,
         severity="high",
@@ -367,6 +483,10 @@ HTTP_RULES = [
             "admin*)(",
             "|(cn=*)(sn=*)",
             "&(uid=admin)",
+            "*)(mail=*",
+            "*)(",
+            "admin*",
+            ")(mail=*",
         ],
         priority=72,
         severity="high",
@@ -396,6 +516,14 @@ HTTP_RULES = [
             "password[$ne]",
             "$where",
             "$function",
+            "\"$not\"",
+            "\"$type\"",
+            "\"$mod\"",
+            "\"$elemMatch\"",
+            "\"$bitsallset\"",
+            "\"$size\"",
+            "\"$comment\"",
+            "\"$accumulator\"",
         ],
         priority=72,
         severity="high",
@@ -405,7 +533,6 @@ HTTP_RULES = [
         "CRLF, null-byte, or response-splitting sequence",
         [
             "%00",
-            "\\0",
             "%0d%0a",
             "%0a",
             "%0d",
@@ -444,20 +571,15 @@ HTTP_RULES = [
     rule(
         "sec.http.shellshock",
         "Shellshock function definition",
-        [
-            "() { :; }",
-            "() { :;};",
-            "() { _; }",
-            "() { :; };",
-        ],
+        ["() { :; }", "() { :;};", "() { _; }", "() { :; };"],
         priority=81,
     ),
     rule(
         "sec.http.deserialization",
         "Unsafe object deserialisation",
         [
-            'o:8:"',
-            'o:7:"',
+            "o:8:\"",
+            "o:7:\"",
             "ro0ab",
             "aced0005",
             "java.lang.runtime",
@@ -469,6 +591,20 @@ HTTP_RULES = [
             "phar://",
             "ysoserial",
             "jndi:ldap",
+            "phpobjectinjection",
+            "javaobjectinjection",
+            "gasv",
+            "c__builtin__",
+            "posix\nsystem",
+            "__reduce__",
+            "a:2:{",
+            "a:1:{",
+            "!ruby/object",
+            "jdbcrowsetimpl",
+            "com.sun.rowset",
+            "java.lang.class",
+            "phpobject",
+            "deserialization:php-object",
         ],
         priority=76,
     ),
@@ -492,6 +628,8 @@ HTTP_RULES = [
             "cmd.exe /c",
             "powershell -enc",
             "gif89a<?php",
+            "<%",
+            "eval request(",
         ],
         priority=79,
     ),
@@ -525,40 +663,67 @@ HTTP_RULES = [
             "openvas",
         ],
         priority=70,
-        risk=84,
         field="features.headers.user-agent",
         severity="high",
+        event_types=HTTP_REQUEST_EVENTS,
     ),
     rule(
         "sec.http.sensitive-path",
         "Request to a sensitive administrative path",
-        [
-            "/.env",
-            "/.git/",
-            "/.git/config",
-            "/.svn/",
-            "/wp-admin",
-            "/phpmyadmin",
-            "/pma/",
-            "/actuator",
-            "/server-status",
-            "/backup.sql",
-            "/config.php.bak",
-            "/.aws/",
-            "/.ssh/",
-            "/.ds_store",
-            "/web.config",
-            "/vendor/phpunit",
-            "/console",
-            "/manager/html",
-            "/solr/",
-            "/cgi-bin/",
-            "/etc/passwd",
-            "/proc/self",
+        groups=[
+            ("features.path", [
+                "/.env",
+                "/.git/",
+                "/.git/config",
+                "/.svn/",
+                "/wp-admin",
+                "/phpmyadmin",
+                "/pma/",
+                "/actuator",
+                "/server-status",
+                "/backup.sql",
+                "/config.php.bak",
+                "/.aws/",
+                "/.ssh/",
+                "/.ds_store",
+                "/web.config",
+                "/vendor/phpunit",
+                "/manager/html",
+                "/solr/",
+                "/cgi-bin/",
+                "/etc/passwd",
+                "/proc/self",
+            ]),
+            ("features.analysis", [
+                "/id_rsa",
+                ".sqlite",
+                "/.npmrc",
+                "/.docker/",
+                "appsettings.",
+                "/storage/logs/",
+                "../.env",
+                "/.env.",
+                "/package-lock.json",
+                ".tfstate",
+                "/logs/access.log",
+                "/composer.lock",
+            ]),
+            ("features.path", [
+                "/config/database.yml",
+                "/dump.sql",
+                "/phpinfo.php",
+                "/admin/config.php",
+                "/swagger-ui",
+                "/v2/api-docs",
+                "/debug/pprof",
+                "/actuator/health",
+                "/docker-compose.yml",
+                "/server.key",
+                "/credentials",
+                "/database.sql",
+            ]),
         ],
         priority=68,
-        risk=84,
-        field="features.path",
         severity="high",
     ),
     rule(
@@ -583,17 +748,178 @@ HTTP_RULES = [
         priority=66,
         severity="high",
     ),
+    rule(
+        "sec.http.jwt-alg-none",
+        "JWT with alg none or unsigned claims",
+        ["\"alg\":\"none\"", "\"alg\": \"none\"", "eyJhbGciOiJub25lIn0"],
+        priority=85,
+        risk=92,
+        version=1,
+    ),
+    rule(
+        "sec.http.jwt-kid-traversal",
+        "JWT key id path traversal",
+        ["\"kid\":\"../", "\"kid\":\"..%2f", "\"kid\":\"..\\\\", "\"kid\":\"..%5c"],
+        priority=86,
+        risk=92,
+        version=1,
+    ),
+    rule(
+        "sec.http.prototype-pollution",
+        "JSON prototype pollution key",
+        [
+            "\"__proto__\"",
+            "\"constructor\":{\"prototype\"",
+            "\"constructor.prototype\"",
+            "\"prototype\":{\"",
+            "constructor.prototype.",
+            "\"constructor.prototype.",
+            "prototype.polluted",
+        ],
+        priority=80,
+        risk=88,
+        severity="high",
+        version=1,
+    ),
+    rule(
+        "sec.http.jwt-forged-claims",
+        "JWT carrying admin claims with a placeholder signature",
+        ["jwt:forged-claims", "jwt:remote-key"],
+        priority=88,
+        risk=92,
+        version=1,
+    ),
+    rule(
+        "sec.http.json-duplicate-key",
+        "JSON body repeats a key at the same depth",
+        ["json:duplicate-key"],
+        priority=80,
+        risk=86,
+        severity="high",
+        version=1,
+    ),
+    rule(
+        "sec.http.hpp-duplicate-query",
+        "Query string repeats a parameter name",
+        ["hpp:duplicate-query"],
+        priority=79,
+        severity="high",
+        version=1,
+    ),
+    rule(
+        "sec.http.forwarded-host-address",
+        "Forwarded host is an IP or foreign site",
+        ["host:forwarded-address", "host:forwarded-mismatch"],
+        priority=82,
+        risk=88,
+        severity="high",
+        version=1,
+    ),
+    rule(
+        "sec.http.command-injection-obfuscated",
+        "Obfuscated shell command injection",
+        [
+            "|whoami",
+            ";whoami",
+            "&&whoami",
+            "|id",
+            ";id",
+            "&&id",
+            "| id",
+            "&& id",
+            "; nslookup",
+            "| nslookup",
+            "&& nslookup",
+            "; echo ",
+            "| echo ",
+            "&& echo ",
+            "$(curl",
+            "$(wget",
+            "$(nslookup",
+            "$(cat",
+            "$(id",
+            "|curl",
+            "|wget",
+            "|nslookup",
+            "|cat ",
+            "`id",
+            "`whoami",
+            "`cat ",
+            "&& cat /etc",
+            "&&cat /etc",
+            "; ping -c",
+            "| ping -c",
+            "&& ping -c",
+            ";sh ",
+            "|sh ",
+            "&&sh ",
+        ],
+        priority=75,
+        severity="high",
+        version=1,
+    ),
+    rule(
+        "sec.http.forwarded-url-admin",
+        "URL rewrite header targets an admin path",
+        [
+            "x-original-url: /v3/admin",
+            "x-original-url: /admin",
+            "x-rewrite-url: /admin",
+            "x-forwarded-prefix: /admin",
+        ],
+        priority=83,
+        risk=88,
+        severity="high",
+        version=1,
+    ),
+    rule(
+        "sec.http.graphql-abuse",
+        "GraphQL introspection or destructive operation",
+        [
+            "__schema{",
+            "__schema {",
+            "\"__schema\"",
+            "introspectionquery",
+            "passwordhash",
+            "deletetenant",
+            "__type(",
+            "graphql:typename-flood",
+        ],
+        priority=76,
+        severity="high",
+        version=1,
+    ),
 ]
 
 
 def main() -> None:
     existing = json.loads(RULES_PATH.read_text(encoding="utf-8"))
-    kept = [item for item in existing if not item["id"].startswith("sec.http.")]
-    combined = kept + HTTP_RULES
+    by_id = {item["id"]: item for item in HTTP_RULES}
+    combined = []
+    replaced = set()
+    for item in existing:
+        if item["id"] in by_id:
+            combined.append(by_id[item["id"]])
+            replaced.add(item["id"])
+        else:
+            combined.append(item)
+    missing = [item for item in HTTP_RULES if item["id"] not in replaced]
+    if missing:
+        http_indexes = [
+            index
+            for index, item in enumerate(combined)
+            if item["id"].startswith("sec.http.")
+        ]
+        insertion = max(http_indexes, default=-1) + 1
+        combined[insertion:insertion] = missing
     identifiers = [item["id"] for item in combined]
     if len(identifiers) != len(set(identifiers)):
         raise SystemExit("duplicate rule id")
+    if len({item["id"] for item in HTTP_RULES}) != len(HTTP_RULES):
+        raise SystemExit("duplicate HTTP rule id")
     for item in HTTP_RULES:
+        if len(item["conditions"]) > 80:
+            raise SystemExit(f"too many conditions in {item['id']}")
         for condition in item["conditions"]:
             if not condition["value"]:
                 raise SystemExit(f"empty pattern in {item['id']}")
