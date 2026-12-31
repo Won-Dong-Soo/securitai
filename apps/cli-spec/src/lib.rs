@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TailFormat {
-    /// Pick card or compact from the terminal and its width.
+    /// Pick the full-screen htop monitor on a TTY, or compact when piped.
     Auto,
     /// One decision per line.
     Compact,
@@ -19,6 +19,8 @@ pub enum TailFormat {
     Card,
     /// Card plus analysis, full id and cursor.
     Full,
+    /// Full-screen htop-style decision and zero-day score monitor.
+    Htop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1271,7 +1273,7 @@ pub enum DashboardCommand {
         /// Write one JSON tail-health line to stderr on every poll.
         #[arg(long, alias = "stats")]
         health: bool,
-        /// Human-readable Tail layout.
+        /// Human-readable Tail layout (auto uses htop on a TTY, compact when piped).
         #[arg(long, value_enum, default_value_t = TailFormat::Auto)]
         format: TailFormat,
         /// ANSI colour policy for human-readable Tail output.

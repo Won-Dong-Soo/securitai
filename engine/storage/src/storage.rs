@@ -403,6 +403,22 @@ impl Storage {
         Ok(())
     }
 
+    /// One stored event by id, for read-only diagnostics such as the tail monitor.
+    pub fn event_by_id(&self, event_id: &str) -> Result<Option<SecurityEvent>, StorageError> {
+        let conn = self.lock();
+        let raw = conn
+            .query_row(
+                "SELECT raw_json FROM events WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn list_events(&self, limit: usize) -> Result<Vec<StoredEvent>, StorageError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
