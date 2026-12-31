@@ -233,9 +233,9 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | GET | `/api/models` | Bearer | NEXUS 번들/모델 가용성 |
 | GET | `/api/actions` | Bearer | CLI 명령 카탈로그(인자 스키마) |
 | POST | `/api/actions` | Bearer + CSRF | CLI 명령 실행 — `{"name","params":{},"background":false}` |
-| GET | `/api/processes` | Bearer | 감독 중인 장기 실행 프로세스 |
-| GET | `/api/processes/{id}` | Bearer | 프로세스 상태 + 출력 |
-| POST | `/api/processes/{id}/stop` | Bearer + CSRF | 프로세스 중지 |
+| GET | `/api/processes` | Bearer | 대시보드 감독 프로세스 + CLI·LaunchAgent가 실행 중인 Securitai 프로세스(읽기 전용, `managed=false`) |
+| GET | `/api/processes/{id}` | Bearer | 프로세스 상태 + 출력(외부 프로세스 `os-<pid>`는 출력 없음) |
+| POST | `/api/processes/{id}/stop` | Bearer + CSRF | 대시보드가 감독하는 프로세스 중지(외부 프로세스는 거부) |
 
 보안 계약:
 

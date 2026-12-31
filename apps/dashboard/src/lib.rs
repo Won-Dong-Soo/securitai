@@ -32,6 +32,7 @@ use securitai_waf::{declared_content_length, parse_head, HttpLimits};
 use serde_json::json;
 
 mod actions;
+mod processes;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -948,6 +949,69 @@ mod tests {
 
         handle.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn processes_api_includes_running_external_securitai_processes() {
+        let dir = workspace("external-processes");
+        let binary = dir.join("securitai");
+        std::os::unix::fs::symlink("/bin/sleep", &binary).expect("symlink sleep");
+        let mut child = std::process::Command::new(&binary)
+            .arg("30")
+            .spawn()
+            .expect("spawn fake securitai process");
+        let child_pid = child.id();
+        let engine =
+            Arc::new(SecurityEngine::bootstrap(EngineConfig::with_data_dir(&dir)).expect("engine"));
+        let dashboard = Arc::new(Dashboard::new(
+            engine,
+            DashboardConfig::new("127.0.0.1:0".parse().unwrap(), token()),
+        ));
+        let handle = dashboard.bind().await.unwrap();
+        let addr = handle.local_addr;
+
+        let list = request(
+            addr,
+            &format!(
+                "GET /api/processes HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        let detail = request(
+            addr,
+            &format!(
+                "GET /api/processes/os-{child_pid} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+        let stop = request(
+            addr,
+            &format!(
+                "POST /api/processes/os-{child_pid}/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nX-Securitai-Csrf: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                token()
+            ),
+        )
+        .await;
+
+        let _ = child.kill();
+        let _ = child.wait();
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(list.starts_with("HTTP/1.1 200"), "{list}");
+        assert!(
+            list.contains(&format!("\"pid\":{child_pid}")),
+            "external process missing from list: {list}"
+        );
+        assert!(list.contains("\"managed\":false"), "{list}");
+        assert!(list.contains("\"source\":\"cli\""), "{list}");
+        assert!(detail.starts_with("HTTP/1.1 200"), "{detail}");
+        assert!(detail.contains("\"executable\""), "{detail}");
+        assert!(stop.starts_with("HTTP/1.1 404"), "{stop}");
+        assert!(stop.contains("not supervised"), "{stop}");
     }
 
     #[test]

@@ -4,9 +4,9 @@
 
 ### Local security engine with on-device intelligence
 
-Deterministic rules and bundled AI models for file, process, HTTP, TCP and DNS events.
+Deterministic rules, compact embedded models and an auditable policy pipeline for file, process, HTTP, TCP, DNS and SMB events.
 
-[Overview](#overview) · [Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Usage](#usage) · [Roadmap](#roadmap)
+[Overview](#overview) · [Quick Start](#quick-start) · [Features](#features) · [Usage](#usage) · [Architecture](#architecture) · [Limitations](#security-model-and-limitations) · [Verification](#verification-and-performance)
 
 </div>
 
@@ -14,122 +14,7 @@ Deterministic rules and bundled AI models for file, process, HTTP, TCP and DNS e
 
 ## Overview
 
-Securitai is a local-first security engine. It normalises endpoint, web and network activity into one event schema, then runs a **rules → risk → policy** pipeline over every event.
-
-The engine combines deterministic security rules with small on-device models. Rules handle known patterns. The models add semantic and structural analysis. The risk layer combines both results, and the policy layer returns one decision: `allow`, `allow_and_log`, `hold` or `block`.
-
-The project emphasises:
-
-- Local execution and data control
-- Deterministic detection logic
-- AI-assisted semantic and structural analysis
-- Observable and inspectable security decisions
-- Controlled progression toward active enforcement
-
-> **Status: pre-1.0, local validation.** The Phase 0–9 pipeline is implemented, but this is not a production security product. Endpoint decisions are recorded by default; opt-in containment can copy a flagged file into quarantine. The HTTP, TCP and DNS gateways can block traffic, so use `--observe` first and measure false positives.
-
-## Features
-
-### Hybrid Detection Engine
-
-Combines 51 built-in rules with AI analysis. Rules are JSON data, not code. They cannot execute commands, and field paths are limited to an allowlist.
-
-### AI-Assisted Network Analysis
-
-The HTTP, TCP and SMB models are compiled into the binary. The NEXUS bundle loads from `models/nexus`. All inference runs offline; no external AI service is required.
-
-| Model | Analysis |
-|---|---|
-| `ai-http-semantic` | HTTP payload semantics (2–5 character n-grams, logistic regression) |
-| `ai-tcp-semantic` | Plaintext client-to-server TCP payloads |
-| `ai-smb-structural` | SMB parser features only, never raw file bodies |
-| `nexus` bundle | A–F ONNX models for binary, flow, log and HTTP sequence analysis |
-
-### Local-First Processing
-
-Events, models and audit data stay on the machine. The default store is SQLite, built with the bundled SQLite library.
-
-### Observe-Only by Default on Endpoints
-
-File and process observations are recorded and shown. This build does not stop a running process. Optional containment can copy a flagged file into quarantine (see below). Manual quarantine is also available with `quarantine add`.
-
-### Gateway Enforcement
-
-`proxy run` and `tcp run` inspect live traffic. They can block a request or close a flow. Both gateways support `--observe` to record decisions without blocking.
-
-### Opt-in Endpoint Containment
-
-The agent can copy a flagged file into the quarantine store. This is a time-buying measure, not a kernel block:
-
-- the copy is verified against its SHA-256 before it counts as stored;
-- the original stays in place unless `--contain-remove-original` is given;
-- a moved file leaves a `*.securitai-quarantined.json` notice with its hash and restore command;
-- every action goes into the containment journal, including dry runs;
-- `contain release <ID> --by <account> --second <account> --reason <why>` restores the file, checks that both names are different local accounts (on Unix; the Windows build has no local account check yet), and records them;
-- the running agent releases actions whose TTL has passed every 30 seconds; `contain expire` does the same for a one-shot run;
-- the repeat watch contains an executable after it runs too often in a window;
-- vault copies are sealed with AES-256-GCM.
-
-```bash
-# Dry run first: record what would be contained
-securitai agent run --watch ~/Downloads --duration 120 \
-  --contain --contain-dry-run --contain-path ~/Downloads
-
-# Apply: copy and verify, keep the original
-securitai agent run --watch ~/Downloads --contain \
-  --contain-path ~/Downloads --contain-extension exe --contain-extension dmg
-
-# Move the original and leave a notice in its place
-securitai agent run --watch ~/Downloads --contain \
-  --contain-path ~/Downloads --contain-remove-original
-
-# Repeat watch: contain a binary after 5 runs in 10 minutes
-securitai agent run --watch ~/Downloads --contain \
-  --contain-path ~/Downloads --contain-repeats 5 \
-  --contain-repeat-window 600
-
-# Review, release or expire
-securitai contain list
-securitai contain release <ID> --by "$USER" --second <second-account> \
-  --reason "signed vendor installer"
-securitai contain expire
-
-# Or load the whole policy from a file
-securitai agent run --watch ~/Downloads \
-  --contain-policy examples/containment-policy.json
-```
-
-A policy file can set `paths`, `extensions`, `max_size_bytes`, `trigger` (`block` or `hold`), `ttl_hours`, `repeat_executions`, `repeat_window_secs`, `dry_run` and `preserve_original`. See [examples/containment-policy.json](examples/containment-policy.json).
-
-Only file writes (`file_created`, `file_modified`) qualify. A process is never stopped or moved. A hash imported with `fleet import` also triggers containment for a matching file, even when the event decision was `allow`. The repeat watch copies and can remove an executable after the policy threshold, whatever the per-event decision was. It is friction, not a block: the process keeps running from its already-open image, and the executable can finish before the copy.
-
-### Encrypted Vault
-
-Quarantine copies are sealed with AES-256-GCM. There are two key modes:
-
-- **Passphrase mode:** set `SECURITAI_VAULT_PASSPHRASE`. Every copy gets a random salt and an Argon2id-derived key (`SQV2` header). No key file is written. The same passphrase must be set to restore the copy. A wrong or missing passphrase fails authentication.
-- **Stored-key mode (default):** the key is 32 random bytes, stored as 64 hex characters in `vault-key` inside the quarantine directory with mode `0600`, or supplied as 64 hex characters in `SECURITAI_VAULT_KEY` (`SQV1` header).
-
-Older plaintext copies still restore. Old `SQV1` copies still open in passphrase mode when `vault-key` or `SECURITAI_VAULT_KEY` is available. Set `SECURITAI_VAULT_ENCRYPTION=off` to store plaintext copies. Files larger than 128 MiB are copied unencrypted because AES-GCM needs the whole body in memory.
-
-In stored-key mode the key belongs to the same user as the vault, so the key travels with the copies. Encryption protects a copied file from casual readers. It does **not** protect it from that user, from malware running as that user, or from anyone who can copy the whole directory. A passphrase removes the key at rest, but malware that reads the process environment or memory can still capture it.
-
-The [noexec helper](scripts/download-noexec.sh) prints OS-level steps to make a download directory non-executable. It changes nothing by itself.
-
-### Gateway Download Hold
-
-`proxy run --hold-downloads` checks complete HTTP response bodies whose hash is on the fleet blocklist. A matching download is saved to the encrypted vault and answered with 403. The check is opt-in and hash-only: it does not scan for new malware at the gateway. Complete chunked bodies are decoded before hashing, and bodies are buffered up to `--hold-max-mb` (default 64 MiB). Event streams, protocol upgrades and bodies above the cap are forwarded without a hold decision. A body with `Content-Encoding: gzip` is hashed as received, so a browser that stores the decoded copy can differ from the stored hash. In `--observe` mode the gateway counts `downloads_would_hold` and still forwards the response.
-
-```bash
-# Reverse proxy that holds fleet-blocked downloads
-securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
-  --upstream 127.0.0.1:8080 --hold-downloads
-
-# Inspect what was held
-securitai contain list
-```
-
-### Controlled Decisions
+Securitai is a local-first security engine. It normalises endpoint, web and network activity into one event schema, then runs a **rules → AI → risk → policy** pipeline over every event. The result is stored in SQLite with a hash-chained audit log and can be inspected from the CLI or dashboard.
 
 | Decision | Meaning | Gateway behaviour |
 |---|---|---|
@@ -138,149 +23,332 @@ securitai contain list
 | `hold` | Needs review or more inspection | Forward and mark as held |
 | `block` | Policy says stop | HTTP 403, TCP connection close, DNS NXDOMAIN; endpoints record it and can contain the file if enabled |
 
-### Zero-Day Invariant Defense
+The project follows five rules:
 
-A zero-day vulnerability is unknown, but every exploit chain still has to reach the bug, trigger it, bypass mitigations, run code, escalate and cause impact. `zeroday posture` maps the current engine to those six stages and lists the controls and gaps for each one. `zeroday self-check` replays ten fixed probes through the current rules and policy without writing events or detections, and exits with code 1 when a stage is no longer restricted. Four `sec.inv.*` rules cover exploit stages (user-writable execution paths, downloads piped into a shell, encoded interpreters, system persistence paths) without naming a vulnerability.
+- **Local by default.** Events, models, source context and audit data stay on the machine.
+- **Rules are the guardrail.** Models add context, but they abstain rather than guess.
+- **Observe first.** Endpoints only record by default. Gateways support `--observe`.
+- **Evidence before block.** Models, imported signals and source flow cannot create a block alone.
+- **No invented results.** Missing metrics stay `n/a`; limits are documented next to features.
 
-`zeroday posture` also reports recovery metrics: mean time from an event to its decision, mean time from a block decision to the containment it triggered, and the age of the oldest containment that has not been released. A metric stays `n/a` until matching data exists; no fake zero is shown.
+> **Status: pre-1.0, local validation.** The Phase 0–9 pipeline and the zero-day operations layer are implemented, but this is not a production security product. Read [Security model and limitations](#security-model-and-limitations) before you enable enforcement.
 
-**Embedded stage model.** An on-device six-stage classifier (`ai-zeroday`, `zeroday-hybrid-20261222`) scores file, process, HTTP request, network, DNS and behaviour events. It predicts `normal`, `reachability`, `trigger`, `execution`, `persistence` or `impact` with a hybrid ensemble: a sparse multinomial logistic model over 16,000 character 2–5-grams for payload syntax, plus a dense 167-feature ReLU MLP (128/64 hidden) for explicit cues such as double extensions, long DNS labels and encoded commands. The branches combine as a 0.75/0.25 weighted geometric mean. HTTP paths and queries are percent-decoded and split consistently in training and serving, and 1,800 benign HTTP query requests are added to training only. The embedded bundle is 1.6 MiB, its reliability is capped at 0.55, and it abstains below its calibrated threshold. A model-only positive can hold an event (risk 55) but cannot block it (the block band starts above 80); rules and corroboration still decide blocks. API requests with JSON bodies are left to the HTTP semantic model and rules. On the fixed benchmark (7,322 items): benign false positives 3/2,250 (0.13%), seen synthetic attacks 100% (2,300), unseen synthetic families 100% (800), and two unseen CAPEC HTTP families 83.55% (772). Details and limits are in `models/README.md`; rules remain the guardrail. This is a compact hybrid model (~120k parameters), not a 4B LLM: inline synchronous inspection needs sub-millisecond inference, and a 4B GGUF model would add gigabytes and seconds of latency per event.
+---
 
-**Local source context.** `proxy run` can attach the local application source tree so the source-grounded analyzer (`source-context`) knows which routes reach risky sinks (`sql`, `command`, `file`, `template`, `deserialize`). Pass `--app-source <file-or-dir>` explicitly, or let a reverse proxy on a loopback upstream ask `lsof` for the process listening on that port (default) and use its working directory or executable path. `--app-source-port <port>` selects another local listener, and `--no-app-source` turns discovery off. When a request matches a route in a file with a risky sink and the payload carries a marker for that sink category, the analyzer contributes risk 100 with reliability capped at 0.50: a source-only hit can hold (risk 50) but cannot block. Scanning is read-only, files stay local and never appear in events or logs, only route, file and sink category are recorded as evidence. It is a heuristic: sinks are associated at file level, routes are extracted by pattern from common frameworks, and unsupported languages or dynamic routing will not match. Auto-discovery failure is a warning and the proxy continues; an explicit path error stops start-up. Use it as an extra hold signal, not as proof that a request is safe or malicious.
+## Quick Start
 
-**Explicit corroborated block gate.** By default every model, source-flow, canary, circuit-breaker and imported-signal contribution stays in the hold band. `zeroday block-gate` is an explicit opt-in policy gate: `enable` needs two distinct local accounts plus the configured Argon2id passphrase factor, increments the policy version and writes `block_gate.enable` and `policy.update.approval` audit entries. When enabled, a `hold` becomes a `block` only if all of these hold: the base decision is still `hold`; no analysis failure occurred; no HTTP direction or advanced policy ceiling caps the event below `block`; at least two independent evidence classes are present; at least one is a deterministic anchor (matched rule, complete four-stage `download → execute → persist → exfil` behaviour chain, or source canary route); and aggregate risk/confidence reach `--min-risk`/`--min-confidence` (defaults 60.0 and 0.70, confidence may not be below the policy block-confidence floor). A model (`ai-zeroday`, `ai-http-semantic`, `ai-tcp-semantic`, `ai-smb-structural`), imported hashed signal or tainted source flow is a corroborator only and can never satisfy the gate alone. Promotions carry a `block-gate:` reason, a `block_gate.promote` audit entry and a `BlockGateReport` in the evaluation result; gate blocks are enforced by the HTTP proxy as 403 before upstream contact, by the TCP gateway as a closed flow and by the DNS gateway as NXDOMAIN. `zeroday triage`, `zeroday card`, the dashboard review queue and `zeroday block-gate status` show evidence classes and `[BLOCK-READY]`/`[GATE BLOCK]` state. `disable` returns the install to hold-only behaviour. This is a local policy control, not OS kernel enforcement, and dynamic evidence is not reconstructed by offline replay. See [examples/policy-block-gate.json](examples/policy-block-gate.json) and [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md).
-
-**Operations layer.** Twelve zero-day operations features and their follow-up roadmap sit on top of the engine without weakening its observe-first rules. `zeroday triage` labels recent decisions as observe, review or deterministic, and the dashboard has a review-queue tab with judgment cards and local analyst labels (`zeroday feedback set/list`, `POST /api/feedback`, audited). The circuit breaker persists its per-context chain state in SQLite schema v5 so a restart resumes the download → execute chain. `zeroday map` now adds lightweight route-local data-flow evidence (`tainted_flows`, `reachable`, `flow_sinks`, unsupported-language counts) alongside routes and canaries; reaching a canary path is a bounded hold (a deterministic anchor only under the explicit block gate) and the proxy can answer it locally with `--serve-canary`, with salt rotation via `--rotate-canary-salt`. `proxy run --shadow-patch` evaluates a candidate virtual patch on live traffic in recording-only mode, optionally limited by `--shadow-scope` and `--shadow-client`. `zeroday exposure --advisory-feed` matches an offline, digest/HMAC-verified CVE/VEX feed against the embedded SBOM and flags patches expiring within a window; no online CVE lookup is performed. `zeroday signals publish/fetch/revoke` moves signed, expiring, hash-only bundles and a signed revocation list through a local feed directory, supports `--min-hits`, preview-before-apply and seen-digest deduplication; a matched hash is a corroborator only, never a block anchor. Dual-control patch, policy, renewal and playbook actions accept an optional Argon2id approval-passphrase factor; break-glass removal uses a single-use, time-limited token with post-review (`patch break-glass-issue/remove/list/review`). `zeroday playbook` runs dry-run/approved virtual-patch and hosts-block actions with rollback. `zeroday fuzz` adds deterministic read-only mutation fuzzing with CI gates, `zeroday survival` reports normal/rules-only/restricted mode, and the proxy returns 503 in restricted mode before contacting upstream. `zeroday backup` and `zeroday restore --confirm` validate integrity, schema and the audit chain on a restored copy. See [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md) and [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md) for limits, partial areas and externally blocked platform checks.
-
-**Attack surface scan.** `surface scan` walks the given folders (default: `~/Downloads`, `~/Desktop`, `~/Documents`) and lists high-risk file types: installers and loadable executables, scripts, macro documents, archives, and non-executable file types that carry an execute bit. The scan is read-only: it never deletes, blocks or executes a file. It prints reduction advice and writes an audit entry. Use `--path` to limit the scope and `--limit` to cap findings.
-
-**Virtual patches.** `patch add <rule.json> --ttl-hours N` installs one rule with an expiry (1 to 8760 hours). The rule takes effect in decisions at once, and its installation is audited. Expired patches are removed at engine start-up, every 30 seconds while `agent run` is active, and with `patch expire`. A long-running proxy or TCP gateway keeps the rule until it restarts or `patch expire` runs. `patch list` prints installed patches and `patch remove <id>` removes one now.
-
-**Offline SBOM.** `sbom` prints a CycloneDX 1.5 JSON document built from the `Cargo.lock` embedded at build time. Each crate has its name, version, `pkg:cargo` purl and checksum when Cargo recorded one. It is an inventory, not a vulnerability verdict: advisory matching needs a separate offline input.
-
-**Privileged controls.** `privileged status` reports whether the process is elevated and which system-level controls this build can use. One privileged action is implemented: `privileged hosts-block <domain...>` writes a marked `0.0.0.0` block into the system hosts file (default `/etc/hosts`), requires administrator rights, keeps unrelated lines, and is reversible with `privileged hosts-unblock`. Use `--dry-run` to preview and `--hosts-file` to target another file. This is DNS-level blocking only: it does not stop connections to a literal IP address and it is not a firewall. Controls that need a signed OS component stay unavailable and appear as gaps in `zeroday posture`: pre-execution blocking (Endpoint Security entitlement plus a notarised system extension), system-wide network filtering (Network Extension) and memory-mitigation enforcement (OS and toolchain).
+Requirements: Rust 1.82 or newer, macOS/Linux or Windows with MSVC. SQLite and all models are embedded; no external AI service is used.
 
 ```bash
+git clone https://github.com/Won-Dong-Soo/securitai.git
+cd securitai
+cargo build --release -p securitai-cli
+
+# Use a temporary database for a demo
+./target/release/securitai --db /tmp/securitai-demo/demo.db status
+./target/release/securitai --db /tmp/securitai-demo/demo.db scan README.md
+./target/release/securitai --db /tmp/securitai-demo/demo.db \
+  events ingest examples/events/mixed-batch.json
+
+# Inspect what was recorded
+./target/release/securitai --db /tmp/securitai-demo/demo.db events list --limit 10
+./target/release/securitai --db /tmp/securitai-demo/demo.db rules list
+```
+
+To install the binary under `~/.local/bin` without sudo:
+
+```bash
+./scripts/install.sh
+```
+
+For a first traffic test, run the HTTP proxy in observe mode. It records blocks but forwards every request:
+
+```bash
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 --observe
+```
+
+See [Installation](#installation) for requirements and custom paths.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    A[File, process, HTTP, TCP, DNS and SMB events] --> B[Normalise and validate]
+    B --> C[Rule engine: 51 built-in rules + user rules]
+    B --> D[On-device models: HTTP, TCP, SMB, zero-day, NEXUS]
+    C --> E[Risk aggregation]
+    D --> E
+    E --> F[Policy: allow / allow_and_log / hold / block]
+    F --> G[SQLite events, detections and audit chain]
+    F --> H[CLI, dashboard and decision replay]
+    F --> I[HTTP / TCP / DNS / SMB gateways]
+    F --> J[Opt-in containment and vault]
+```
+
+- **Rules** are JSON data, not code. They cannot run commands, and field paths use an allowlist.
+- **AI** runs offline. A model that cannot interpret an input abstains, and rules still apply.
+- **Risk** does not average scores. The strongest weighted signal dominates, corroborating signals add a bounded bonus, and a failed analyser raises uncertainty.
+- **Policy** maps risk and confidence to one decision. The explicit block gate can promote a `hold` only when its evidence rules are met.
+- **Storage** records the event, redacted payload, decision, replay fingerprint and audit entry. Schema version is **v5**.
+
+### Detection layers
+
+| Layer | Role |
+|---|---|
+| Deterministic rules | Known patterns, exploit stages and protocol signatures |
+| Semantic AI | Payload text and protocol meaning |
+| Structural AI | Parser features and event structure |
+| Source context | Local route → sink knowledge and canary routes |
+| Risk and policy | Consolidation into one decision |
+| Operations layer | Triage, evidence review, approval, response and recovery |
+
+---
+
+## Features
+
+### Detection
+
+- **51 built-in rules:** 14 non-HTTP (10 general + 4 exploit-stage invariant), 31 HTTP and 6 SMB. User rules use the same JSON format.
+- **Bundled models:** all weights ship inside the binary. NEXUS ONNX bundles load from `models/nexus`.
+- **Zero-day stage model:** scores six stages — `reachability`, `trigger`, `execution`, `persistence`, `impact` and `normal` — across file, process, HTTP, network, DNS and behaviour events.
+- **Local source context:** `proxy run --app-source <file-or-dir>` maps routes to risky sinks (`sql`, `command`, `file`, `template`, `deserialize`) and canary paths. Source files never leave the machine.
+- **Offline enrichment:** CycloneDX SBOM, attack surface inventory, virtual patches and advisory matching all work without network access.
+
+| Model | Analysis |
+|---|---|
+| `ai-http-semantic` | HTTP payload semantics (2–5 character n-grams, logistic regression) |
+| `ai-tcp-semantic` | Plaintext client-to-server TCP payloads |
+| `ai-smb-structural` | SMB parser features only; never raw file bodies |
+| `ai-zeroday` | Six-stage hybrid model: sparse n-gram + dense 167-feature MLP, 1.6 MiB, hold-only |
+| `nexus` bundle | A–F ONNX models for binary, flow, log and HTTP sequence analysis |
+
+**Zero-day model limits.** `ai-zeroday` is a compact statistical model (~120k parameters), not a large language model. Its reliability is capped at 0.55, so a model-only hit can hold (risk 55) but cannot block. On the fixed benchmark (7,322 items), benign false positives were 3 of 2,250 (0.13%), seen synthetic attacks 100% (2,300), unseen synthetic families 100% (800), and two unseen CAPEC HTTP families 83.55% (772). See [models/README.md](models/README.md) for details.
+
+**Source-context limits.** Route and flow extraction is heuristic: sinks are associated at file level and routes are found by pattern, not a full AST/CFG proof. A source-only hit contributes risk 100 with reliability capped at 0.50, so it can hold (risk 50) but cannot block unless the explicit block gate accepts it as one of its evidence classes. Auto-discovery failure is a warning; an explicit invalid path stops start-up.
+
+### Triage, review and the block gate
+
+- **Three-colour review queue.** `zeroday triage` classifies recent decisions as observe, review or deterministic. Each item shows whether it is block-ready, lacks evidence, or was promoted by the block gate.
+- **Judgment cards.** `zeroday card <detection_id>` combines event, evidence, rules, audit, source grounding, analyst labels and `block_readiness`.
+- **Analyst labels.** `confirmed_threat`, `false_positive` and `needs_more_info` are stored locally with an audit entry. They do not change rules, models or decisions.
+- **Dashboard review tab.** `dashboard run` serves a loopback dashboard with the review queue, judgment cards and feedback API (`GET /api/triage`, `GET /api/judgment/<id>`, `POST /api/feedback`).
+
+**Explicit corroborated block gate.** By default, every model, source-flow, canary, circuit-breaker and imported-signal contribution stays in the hold band. `zeroday block-gate` is an opt-in policy gate. `enable` requires two distinct local accounts plus the configured Argon2id passphrase factor, increments the policy version and audits the change. When enabled, a `hold` becomes `block` only when all of these are true:
+
+1. The base decision is still `hold` and no analysis failure occurred.
+2. No HTTP direction or advanced-policy ceiling caps the event below `block`.
+3. At least two independent evidence classes are present.
+4. At least one is a deterministic anchor: a matched rule, a complete four-stage `download → execute → persist → exfil` behaviour chain, or a source canary route.
+5. Aggregate risk and confidence reach `--min-risk` / `--min-confidence` (defaults `60.0` / `0.70`; confidence cannot be below the policy block floor).
+
+`imported_signal`, `source_flow` and `model_signal` are corroborators only and can never satisfy the gate alone. Promotions add a `block-gate:` reason, a `block_gate.promote` audit entry and a `BlockGateReport`. `disable` returns the install to hold-only behaviour. This is a local policy control, not OS kernel enforcement, and dynamic evidence is not reconstructed by offline replay. See [examples/policy-block-gate.json](examples/policy-block-gate.json) and [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md).
+
+### Gateways and traffic enforcement
+
+- **HTTP proxy** (`proxy run`): reverse or forward proxy with `--observe`, opt-in TLS interception (`--mitm-host`), body inspection, shadow virtual patches and local canary decoys.
+- **TCP gateway** (`tcp run`): enforces by default and closes blocked flows. It inspects plaintext only; binary and encrypted protocols abstain.
+- **SMB gateway:** opt-in with `--smb`. Encrypted SMB3 frames are counted as opaque, and file bodies are not inspected.
+- **Fleet download hold:** `proxy run --hold-downloads` hashes complete HTTP response bodies up to `--hold-max-mb` (default 64 MiB). A body whose hash is on the fleet blocklist is saved to the encrypted vault and answered with 403. Event streams, upgrades and oversized bodies are forwarded. `Content-Encoding: gzip` bodies are hashed as received. In `--observe` mode the proxy counts `downloads_would_hold` and forwards the response.
+
+HTTPS interception is opt-in only. The CA is never installed or trusted automatically, and only hosts passed to `--mitm-host` are decrypted. Only traffic that passes through a gateway is inspected.
+
+### Endpoint containment and encrypted vault
+
+`agent run --contain` copies a flagged file into the quarantine store. This is a time-buying measure, not a kernel block:
+
+- The copy is verified against its SHA-256 before it counts as stored.
+- The original stays in place unless `--contain-remove-original` is set.
+- A moved file leaves a `*.securitai-quarantined.json` notice with its hash and restore command.
+- Every action, including dry runs, enters the containment journal.
+- `contain release <ID> --by <account> --second <account> --reason <why>` requires two different local accounts and records them.
+- Running agents release expired actions every 30 seconds; `contain expire` does the same for one-shot runs.
+- A repeat watch can contain an executable after it runs too often in a window.
+- Containment policies can be loaded from a file with `--contain-policy`. See [examples/containment-policy.json](examples/containment-policy.json) and [scripts/download-noexec.sh](scripts/download-noexec.sh) (prints OS-level steps to make a download directory non-executable; changes nothing itself).
+
+**Vault keys.** Copies are sealed with AES-256-GCM. In **passphrase mode** (`SECURITAI_VAULT_PASSPHRASE`), each copy gets a random salt and an Argon2id-derived key (`SQV2` header), and no key file is written. In **stored-key mode** (default), the key is 32 random bytes stored as `0600` in `vault-key` inside the quarantine directory, or supplied as 64 hex characters in `SECURITAI_VAULT_KEY` (`SQV1` header). `SECURITAI_VAULT_ENCRYPTION=off` stores plaintext copies. Files above 128 MiB are copied unencrypted because AES-GCM needs the whole body in memory. Older plaintext and `SQV1` copies remain readable.
+
+A root-owned vault daemon is not included. Without it, stored-key mode protects copies from casual readers, not from the same user, malware running as that user, or anyone who copies the whole directory. Check `0700` on the vault directory and use a dedicated user or full-disk encryption for a stronger boundary.
+
+### Zero-day operations layer
+
+The 25 operations capabilities extend the engine without weakening its hold-first rules. Full status and limits are in [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md).
+
+| Area | Capabilities | Primary commands |
+|---|---|---|
+| Source map and canaries | Route/sink map, route priorities, tainted-flow evidence, canary routes, salt rotation, local decoy 404 | `zeroday map`, `proxy run --serve-canary --rotate-canary-salt` |
+| Behaviour and drift | Persistent `download → execute → persist → exfil` circuit breaker (15-minute window), sparse/dense drift monitor | Built into the engine; `zeroday drift` |
+| Virtual patches | TTL patches, dry-run patch lab, live-traffic shadow evaluation with optional scope/client filter | `patch add/lab/renew/remove/expire`, `proxy run --shadow-patch` |
+| Exposure and advisories | Patch-expiry alerts, offline CVE/VEX advisory feed with digest/HMAC, freshness and `not_affected` checks | `zeroday exposure --advisory-feed` |
+| Privacy-preserving signals | HMAC-signed, expiring hash-only bundles; `--min-hits`; preview/apply split; signed revocation list; seen-digest dedupe | `zeroday signals export/import/publish/fetch/revoke` |
+| Approval and break-glass | Dual local accounts + optional Argon2id passphrase for patch, policy, renewal and playbook actions; single-use, time-limited break-glass token with post-review | `zeroday approval`, `patch --by/--second`, `patch break-glass-issue/remove/list/review` |
+| Response and resilience | Dry-run or approved virtual-patch/hosts-block playbooks with rollback; deterministic read-only mutation fuzzing; red-team harness; survival modes; offline backup/restore | `zeroday playbook`, `zeroday fuzz`, `zeroday redteam`, `zeroday survival`, `zeroday backup/restore` |
+
+Signal bundles and advisory feeds move through local files or directories only. There is no online CVE lookup, central signal server or automatic model/policy change.
+
+### Platform and observability
+
+- **Audit and replay:** hash-chained `audit_logs`, decision fingerprints, `decision replay`, and `decision counterfactual` for matched-rule explanations.
+- **Benchmark gates:** `bench reproduce` and `bench gate` evaluate a labelled corpus and fail when recall or false-positive budgets are not met.
+- **Dashboard and tail:** `dashboard run` (loopback, bearer token), `dashboard tail --alerts-only`, and fleet export/import/merge.
+- **Attack surface scan:** `surface scan` reads metadata only and lists installers, executables, scripts, macro documents, archives and execute-bit mismatches. It never deletes or blocks a file.
+- **Offline SBOM:** `sbom` emits CycloneDX 1.5 JSON from the `Cargo.lock` embedded at build time. It is an inventory, not a vulnerability verdict.
+- **Privileged hosts block:** `privileged hosts-block <domain...>` writes a marked, reversible `0.0.0.0` block into the hosts file and requires administrator rights. This is DNS-level blocking only, not a firewall; it cannot stop literal-IP connections, and Windows support is not implemented.
+- **Recovery metrics:** `zeroday posture` reports event-to-decision time, block-to-containment time and the age of the oldest unreleased containment. Missing samples stay `n/a`.
+
+---
+
+## Usage
+
+Global flags: `--db <PATH>`, `--json`, `--models <DIR>`, `--no-ai` and `--ai-only`. Run `securitai --help` or `securitai <command> --help` for all options. The default database path is under macOS Application Support.
+
+### Observe and review
+
+```bash
+# Observe local files and process table
+securitai agent run --watch ~/Downloads --duration 60
+
+# Rules and event inspection
+securitai rules test examples/events/suspicious-process.json
+securitai events list --limit 10
+securitai dashboard tail --alerts-only
+
+# Zero-day posture, self-check and triage
 securitai zeroday posture
 securitai zeroday self-check
 securitai zeroday triage --limit 20
 securitai zeroday card <detection_id>
+securitai zeroday feedback set <detection_id> --label confirmed_threat --analyst alice
+
+# Loopback dashboard
+securitai dashboard run --listen 127.0.0.1:8788
+```
+
+### Traffic inspection
+
+```bash
+# Reverse proxy in observe mode
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 --observe
+
+# Observe mode with local application source context
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 --app-source ~/src/my-app
+
+# Shadow virtual patch and local canary decoy
+securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
+  --upstream 127.0.0.1:8080 --shadow-patch candidate-rule.json \
+  --shadow-scope /api/ --shadow-client 127.0.0.1 \
+  --serve-canary --rotate-canary-salt
+
+# Plaintext TCP gateway (enforces by default)
+securitai tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379
+```
+
+### Containment, fleet and recovery
+
+```bash
+# Dry-run containment first
+securitai agent run --watch ~/Downloads --duration 120 \
+  --contain --contain-dry-run --contain-path ~/Downloads
+
+# Apply containment with a policy file
+securitai agent run --watch ~/Downloads \
+  --contain-policy examples/containment-policy.json
+
+securitai contain list
+securitai contain release <ID> --by "$USER" --second <second-account> \
+  --reason "signed vendor installer"
+securitai contain expire
+
+# Share blocked hashes between hosts (counters and hashes only)
+securitai fleet export --out fleet-a.json
+securitai fleet import fleet-a.json
+```
+
+### Zero-day operations and policy
+
+```bash
+# Source map, exposure and drift
 securitai zeroday map --app-source ~/src/my-app
 securitai zeroday exposure --app-source ~/src/my-app
 securitai zeroday drift
 securitai zeroday redteam
 securitai zeroday survival
-securitai zeroday signals export --out bundle.json --days 7 --key key.bin --min-hits 1
-securitai zeroday signals import bundle.json --key key.bin
-securitai zeroday signals publish --out-dir feed --days 7 --key key.bin --min-hits 2
-securitai zeroday signals fetch --dir feed --key key.bin --apply
-securitai zeroday feedback set <detection_id> --label confirmed_threat --analyst alice
+
+# Configure dual-control passphrase (optional factor)
+SECURITAI_APPROVAL_PASSPHRASE=... securitai zeroday approval set-passphrase
 securitai zeroday approval status
+
+# Explicit block gate: off by default
 securitai zeroday block-gate status
-securitai zeroday block-gate enable --min-evidence 2 --min-risk 60 --min-confidence 0.70 --by alice --second bob
+securitai zeroday block-gate enable --min-evidence 2 --min-risk 60 \
+  --min-confidence 0.70 --by alice --second bob
 securitai zeroday block-gate disable --by alice --second bob
-securitai zeroday playbook run-patch candidate-rule.json --by alice --second bob --dry-run
-securitai zeroday fuzz --iterations 64 --seed 20261224 --min-recall 0.70 --fail-on-benign-block
-securitai patch lab candidate-rule.json --events 200
+
+# TTL virtual patch with approval
 securitai patch add candidate-rule.json --ttl-hours 24 --by alice --second bob
-securitai patch break-glass-issue <rule_id> --operator root --reason "emergency"
-securitai zeroday backup --out backup.db
-securitai zeroday restore backup.db --to restored.db --confirm
-
-# Read-only attack surface review of downloads and documents
-securitai surface scan --path ~/Downloads --path ~/Documents
-
-# Time-limited virtual patch: install, inspect, expire
-securitai patch add rule.json --ttl-hours 24
+securitai patch lab candidate-rule.json --events 200
 securitai patch list
 securitai patch expire
 
-# Offline software bill of materials
-securitai sbom --out sbom.json
+# Emergency break-glass removal (administrator token, post-review required)
+securitai patch break-glass-issue <rule_id> --operator root --reason "emergency"
+securitai patch break-glass-review <token_id> --reviewer bob --note "reviewed"
 
-# Privileged controls: report, preview, then apply as administrator
+# Playbooks, fuzzing and backup
+securitai zeroday playbook run-patch candidate-rule.json --by alice --second bob --dry-run
+securitai zeroday fuzz --iterations 64 --seed 20261224 \
+  --min-recall 0.70 --fail-on-benign-block
+securitai zeroday backup --out backup.db
+securitai zeroday restore backup.db --to restored.db --confirm
+
+# Signed hash-only signal feed
+securitai zeroday signals publish --out-dir feed --days 7 --key key.bin --min-hits 2
+securitai zeroday signals fetch --dir feed --key key.bin --apply
+
+# Read-only platform tools
+securitai surface scan --path ~/Downloads --limit 200
+securitai sbom --out sbom.json
 securitai privileged status
 securitai privileged hosts-block malware.example --dry-run
-sudo securitai privileged hosts-block malware.example
-sudo securitai privileged hosts-unblock
 ```
 
-### Structured Event Logging
+Examples: `examples/rules/custom-block.json`, `examples/containment-policy.json`, `examples/policy-block-gate.json` and `examples/events/mixed-batch.json`.
 
-Every decision is stored in SQLite with a hash-chained audit log. You can inspect decisions in the dashboard, tail them in a terminal, replay them, or compare stored decisions with a candidate policy.
-
-### Modular Architecture
-
-Rules, AI analysis, event handling, storage and policy are separate crates. `engine/runtime` is the only composition root.
+---
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A[File, process, HTTP, TCP and DNS events] --> B[Normalise and validate]
-    B --> C[Rule engine: 51 built-in plus user rules]
-    B --> D[Local AI: HTTP, TCP and SMB models]
+    A[Adapters: file, network, agents] --> B[Event validation and queue]
+    B --> C[Rules]
+    B --> D[AI analyzers]
     C --> E[Risk aggregation]
     D --> E
-    E --> F[Policy decision: allow, allow_and_log, hold or block]
-    F --> G[SQLite audit log and hash chain]
-    F --> H[Dashboard and terminal tail]
-    F --> I[Gateway enforcement]
-    F --> J[Opt-in containment and tombstone]
+    E --> F[Policy and optional block gate]
+    F --> G[Storage: events, detections, audit, schema v5]
+    F --> H[CLI and dashboard]
+    F --> I[HTTP / TCP / DNS / SMB enforcement]
 ```
+
+`engine/runtime` is the only composition root. Rules, AI, policy, storage and event handling are separate crates. Zero-day operations modules (`triage`, `block_gate`, `circuit`, `exposure`, `signals`, `breakglass`, `playbooks`, `advisory`, `fuzzing`, `shadow_patch`, `survival`, and related modules) live in `engine/runtime` and use the same decision path.
 
 | Layer | Main crates |
 |---|---|
 | Domain and schema | `engine/core`, `engine/event` |
 | Detection | `engine/rules`, `engine/risk`, `engine/ai`, `engine/nexus` |
-| Decision | `engine/policy` |
+| Decision | `engine/policy`, `engine/runtime` |
 | State | `engine/storage`, `engine/context`, `engine/throttle` |
 | Traffic inspection | `web-module/middleware`, `web-module/proxy` |
 | Observation | `adapters/file`, `adapters/network`, `agents/*` |
-| Applications | `apps/cli`, `apps/dashboard`, `apps/desktop` |
+| Applications | `apps/cli`, `apps/cli-spec`, `apps/dashboard`, `apps/desktop` |
+| Licensing and update | `licensing`, `update` |
 
-## Detection Philosophy
-
-| Layer | Responsibility |
-|---|---|
-| Rule engine | Deterministic detection of known patterns |
-| Semantic AI | Contextual analysis of payload text |
-| Structural AI | Protocol and structure analysis |
-| Risk and policy | Consolidation into one decision |
-| Event system | Logging, audit and inspection |
-
-Rules and AI do different jobs. Rules are predictable and explainable. The models catch variants that no rule lists. AI is an analysis component, not an unquestionable source of truth: when a model cannot interpret an input, it abstains and the rules still apply.
-
-## Development Status
-
-<details>
-<summary>Current implementation snapshot</summary>
-
-- Phase 0–9 pipeline implemented
-- 51 built-in rules: 14 non-HTTP (10 general + 4 exploit-stage invariant), 31 HTTP, 6 SMB
-- Zero-day invariant posture (`zeroday posture`) and read-only self-check (`zeroday self-check`, 10 probes)
-- Embedded zero-day stage model (`ai-zeroday`, 6 classes, hybrid sparse n-gram + structured MLP, 1.6 MiB, hold-only, trained outside the repo in `~/securitai-aitraining`)
-- Attack surface inventory (`surface scan`), TTL virtual patches (`patch`, schema v4), offline CycloneDX SBOM (`sbom`) and recovery metrics in the posture report
-- Administrator-gated resolver block (`privileged hosts-block` / `hosts-unblock`) with dry run and reversible marker block
-- Bundled HTTP semantic, TCP semantic and SMB structural models
-- NEXUS A–F ONNX bundle
-- HTTP, TCP and SMB gateways with opt-in enforcement
-- Opt-in endpoint containment with a journal, tombstone, dry run and TTL release
-- Fleet hash sharing: a hash contained on one host blocks a scan on another
-- SQLite storage with a hash-chained audit log
-- Decision replay, counterfactual analysis and benchmark gates
-- Loopback dashboard, terminal tail and fleet rollups
-
-Measured results from a self-generated corpus:
-
-| Evaluation | Attack detection | False positives |
-|---|---:|---:|
-| HTTP proxy, 10,000 requests | 7,000 / 7,000 | 0 / 3,000 |
-| HTTP semantic model, held-out | 1,660 / 1,665 (99.70%) | 0 / 3,178 |
-
-The HTTP proxy run had p50 81.4 ms and p95 154.4 ms. These figures come from a self-generated corpus and local hardware. They are not an independent benchmark, and they do not prove attack prevention in a live network.
-
-</details>
+---
 
 ## Installation
 
@@ -288,25 +356,18 @@ The HTTP proxy run had p50 81.4 ms and p95 154.4 ms. These figures come from a s
 
 - Rust 1.82 or newer (verified with rustc 1.98.1)
 - macOS, Linux or Windows with MSVC
-- No external AI service and no Ollama setup. Inference is fully local.
-- SQLite is compiled in through `rusqlite` and needs no system package
-- Bun is needed only for the optional desktop app
+- No external AI service. Inference is fully local.
+- SQLite is compiled in through `rusqlite`; no system package is needed.
+- Bun is needed only for the optional desktop app.
 
-### Build from Source
+### Build from source
 
 ```bash
-git clone https://github.com/Won-Dong-Soo/securitai.git
-cd securitai
 cargo build --release -p securitai-cli
+# binary: target/release/securitai
 ```
 
-The binary is written to:
-
-```text
-target/release/securitai
-```
-
-### Install the Binary
+### Install the binary
 
 ```bash
 ./scripts/install.sh      # builds, then copies to ~/.local/bin/securitai
@@ -315,176 +376,121 @@ target/release/securitai
 
 The installer uses no sudo and writes no system directories. Set `SECURITAI_PREFIX` to change the install path.
 
-## Usage
+---
 
-The general detection workflow:
-
-```mermaid
-flowchart LR
-    A[Event] --> B[Rule evaluation]
-    B --> C[AI analysis]
-    C --> D[Risk aggregation]
-    D --> E[Policy decision]
-    E --> F[Storage, dashboard, gateway]
-```
-
-All commands accept `--json`, `--db <PATH>`, `--models <DIR>`, `--no-ai` and `--ai-only`.
-
-```bash
-# Use a temporary database for a demo
-securitai --db /tmp/securitai-demo/demo.db status
-securitai --db /tmp/securitai-demo/demo.db scan README.md
-securitai --db /tmp/securitai-demo/demo.db events ingest examples/events/mixed-batch.json
-
-# Rules, decisions and logs
-securitai rules list
-securitai rules test examples/events/suspicious-process.json
-securitai events list --limit 10
-securitai dashboard tail --alerts-only
-
-# Observe this machine: files and process table
-securitai agent run --watch ~/Downloads --duration 60
-
-# Reverse proxy in observe mode: record blocks, forward every request
-securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
-  --upstream 127.0.0.1:8080 --observe
-
-# Reverse proxy with local app source context (explicit path, or omit
-# --app-source to discover the listener on the upstream port)
-securitai proxy run --listen 127.0.0.1:8787 --mode reverse \
-  --upstream 127.0.0.1:8080 --app-source ~/src/my-app
-
-# Plaintext TCP gateway: enforce by default, close blocked flows
-securitai tcp run --listen 127.0.0.1:9000 --upstream 127.0.0.1:6379
-
-# Opt-in containment: dry run, then review the journal
-securitai agent run --watch ~/Downloads --duration 120 \
-  --contain --contain-dry-run --contain-path ~/Downloads
-securitai contain list
-
-# Share blocked hashes between hosts (counters and hashes only)
-securitai fleet export --out fleet-a.json
-securitai fleet import fleet-a.json
-
-# Dashboard on loopback with a bearer token
-securitai dashboard run --listen 127.0.0.1:8788
-
-# Zero-day invariant posture and read-only self-check
-securitai zeroday posture
-securitai zeroday self-check
-
-# Attack surface review (read-only)
-securitai surface scan --path ~/Downloads --limit 200
-
-# Virtual patch with a 24 hour TTL
-securitai patch add examples/rules/custom-block.json --ttl-hours 24
-securitai patch list
-securitai patch expire
-
-# Offline CycloneDX SBOM
-securitai sbom --out sbom.json
-
-# Privileged control check and preview (apply needs administrator rights)
-securitai privileged status
-securitai privileged hosts-block malware.example --dry-run
-```
-
-Run `securitai --help` for the full command list. The default database path is under macOS Application Support. Pass `--db` to choose another location.
-
-### Deferred: Privileged Vault Daemon
-
-A root-owned vault daemon is not in this build. It cannot be built or verified safely from a normal user session:
-
-- it needs a privileged helper plus an install step (`launchd` on macOS, `systemd` on Linux);
-- macOS needs a Developer ID signature, notarisation and a hardened runtime; an ad-hoc binary cannot register a privileged helper;
-- the install flow asks an administrator for approval, and an agent must not trigger that prompt;
-- without those pieces, a test would only cover a non-root stub, not the real trust boundary.
-
-Verifiable alternatives that work today: keep the vault in a directory owned by a dedicated user, enable FileVault (or full-disk encryption), check `0700` on the directory and `0600` on the key, and use `SECURITAI_VAULT_PASSPHRASE` so no key file is written. The containment journal and release flow are unchanged by a future daemon, so its protocol can be tested as a normal user first and installed later with a signed package.
-
-## Security Limitations
+## Security model and limitations
 
 Securitai is an evolving project. Observe-only endpoint mode is not a replacement for a firewall, endpoint protection or any other established control.
 
-- **Detection is not prevention.** A recorded decision does not stop an action on the endpoint.
-- **Containment is not a boundary.** It runs with the user's permissions. The user can restore the file, and a process that is already running is not stopped.
-- **Containment has a race.** The agent acts after the file event. A file can execute before the copy completes.
-- **Download hold is narrow.** It needs `--hold-downloads`, a complete body and a hash that is already on the fleet blocklist. Event streams, upgrades and bodies above `--hold-max-mb` are forwarded. The gateway does not scan new files.
-- **The vault key is not a boundary in stored-key mode.** The key belongs to the same user, and a privileged root daemon is not implemented. Passphrase mode (`SECURITAI_VAULT_PASSPHRASE`) removes the key at rest, but the process environment and memory are still readable by the same user. A separate user or full-disk encryption is the stronger control.
-- **Approval is a local-account check, not an identity check.** `contain release` now requires `--by` and `--second` to resolve to two different accounts on this host, and stores those names and uids in the audit chain. It still cannot tell who typed the names when two people share one login, and it has no MFA.
+**Endpoint and containment**
+
+- **Detection is not prevention.** A recorded decision does not stop an action on the endpoint. Pre-execution blocking needs the macOS Endpoint Security entitlement, a notarised system extension and root.
+- **Containment is not a boundary and has a race.** It runs with the user's permissions, only file writes qualify, and a process is never stopped or moved. A running process keeps its open image, and a file can execute before the copy completes. The user can restore the file.
+- **Quarantine is opt-in.** It runs only with `--contain` and does not scan files for new malware.
+- **The vault key is not a boundary in stored-key mode.** The key belongs to the same user. Passphrase mode removes the key at rest, but the process environment and memory are still readable by that user. A privileged root daemon is not implemented.
 - **TTL release needs a running agent.** `agent run` (or the user LaunchAgent) expires due actions every 30 seconds. A one-shot run must use `contain expire`; nothing expires while no agent runs.
-- **Virtual patch expiry is not instant.** Expired patches are removed at engine start-up, every 30 seconds while `agent run` runs, and with `patch expire`. A long-running proxy or TCP gateway keeps the rule until it restarts or `patch expire` runs.
-- **The zero-day stage model is statistical, not an oracle.** It was trained on CAPEC HTTP events and safe synthetic stage events. On the fixed benchmark, held-out recall was 100% for unseen synthetic families (which share explicit cues with training) and 83.55% for two unseen CAPEC HTTP families; benign false positives were 3 of 2,250 (0.13%), up from 1 of 2,250 in the earlier single linear model. Its reliability is capped at 0.55 so a model-only hit holds but never blocks, and JSON API requests are not scored by it. Treat it as one signal next to rules, not proof that a new attack is caught.
-- **Attack surface scan is advice, not enforcement.** `surface scan` only reads metadata and lists risky file types and execute-bit mismatches. It does not delete, move or block a file.
-- **The SBOM lists build-time crates only.** `sbom` covers the Rust libraries recorded in the embedded `Cargo.lock`. It does not list other software on the host and it does not match libraries to advisories.
-- **Hosts blocking is DNS-level and needs an administrator.** `privileged hosts-block` edits the Unix hosts file through a marked, reversible block. It does not stop connections to a literal IP address, it is not a firewall, and Windows support is not implemented. Use `privileged hosts-unblock` to remove the block.
-- **Signed OS components are still missing for some controls.** Pre-execution blocking needs the macOS Endpoint Security entitlement plus a notarised system extension. System-wide network filtering needs a Network Extension. Memory mitigations (W^X, CFI, PAC, ASLR) belong to the OS and toolchain. `privileged status` and `zeroday posture` report these as unavailable gaps; they are not faked.
-- **AI can be wrong.** Models can produce false positives and false negatives. Measure your own traffic with `--observe` first.
-- **Pre-execution blocking is not implemented.** It needs the macOS endpoint security entitlement, a notarised system extension and root.
-- **Quarantine is copy-based and opt-in.** It runs only with `--contain`, and only for a block decision or a fleet hash match; it does not scan files for new malware.
-- **No system-wide network filter.** Only traffic that passes through the DNS proxy, HTTP proxy or TCP gateway is inspected.
-- **HTTPS needs opt-in interception.** Only hosts given to `--mitm-host` are decrypted. The CA is never installed or trusted automatically.
+- **Approval is a local-account check, not identity proof.** `--by` and `--second` must resolve to two different accounts on this host. This does not prove who typed them when two people share one login, and it has no per-user MFA. The shared Argon2id passphrase is an additional factor, not identity.
+
+**Network and gateways**
+
+- **No system-wide network filter.** Only traffic through the DNS, HTTP, TCP or SMB gateway paths is inspected. macOS Network Extension and memory-mitigation enforcement are not implemented and appear as gaps.
+- **HTTPS needs opt-in interception.** Only hosts passed to `--mitm-host` are decrypted; the CA is never installed or trusted automatically.
 - **TCP inspection is plaintext only.** TLS and binary protocols are not decoded; the AI abstains on those chunks.
-- **SMB inspection is opt-in.** Pass `--smb`. Encrypted SMB3 frames are counted as opaque and file bodies are not inspected.
+- **SMB inspection is opt-in.** Pass `--smb`. Encrypted SMB3 frames are opaque, and file bodies are not inspected.
+- **Download hold is narrow.** It needs `--hold-downloads`, a complete body and a hash already on the fleet blocklist. Event streams, upgrades and oversized bodies are forwarded. Gzip bodies are hashed as received.
+- **Virtual patch expiry is not instant.** Expired patches are removed at engine start-up, every 30 seconds while `agent run` is active, and with `patch expire`. A long-running proxy or TCP gateway keeps the rule until it restarts or `patch expire` runs.
+- **Hosts blocking is DNS-level and needs an administrator.** `privileged hosts-block` edits a marked block in the Unix hosts file. It cannot stop literal-IP connections, is not a firewall, and has no Windows implementation.
+- **Block gate is a local policy control.** It is disabled by default, requires dual approval to enable, and only promotes a hold when independent evidence and a deterministic anchor exist. It is not kernel enforcement.
+
+**Analysis, data and releases**
+
+- **AI can be wrong.** Models can produce false positives and false negatives. The zero-day model is statistical and held-out CAPEC recall was 83.55%; its reliability is capped so it cannot block alone. Measure your own traffic with `--observe`.
+- **Source analysis is heuristic.** Sinks are associated at file level and route extraction is pattern-based; unsupported languages and dynamic routing do not match. Auto-discovery failure is a warning.
+- **Attack surface scan is advice.** It only reads metadata and lists risky file types and execute-bit mismatches.
+- **The SBOM lists build-time crates only.** It does not enumerate other software on the host, and advisory matching needs an operator-supplied offline feed.
+- **Signals and advisories are local files.** There is no online CVE lookup, central signal server, automatic model replacement or automatic policy change.
+- **Dynamic evidence is not replayed.** Offline replay does not reconstruct canary, circuit, imported-signal, source-flow or model inputs; it reports analyzer differences instead.
+- **Database encryption is not implemented.** Sensitive values are redacted before storage. Vault bodies have their own AES-256-GCM layer.
 - **Benchmarks use synthetic corpora.** They do not guarantee results on real networks.
-- **Development keys are in this build.** Licences and update manifests are signed with development keys. Release builds must set `SECURITAI_LICENSE_PUBKEY` and `SECURITAI_UPDATE_PUBKEY`.
-- **Database encryption is not implemented.** Sensitive keys are redacted before storage.
-- **Windows runtime is not verified.** The CLI cross-builds for `x86_64-pc-windows-msvc`, but it was not run on a Windows host. The macOS desktop app was built, but not signed, notarised or run through a visual test.
+- **Development keys are in this build.** Licences and update manifests use development keys. Release builds must set `SECURITAI_LICENSE_PUBKEY` and `SECURITAI_UPDATE_PUBKEY`.
+- **Some platform checks are unverified.** The Windows CLI cross-builds but has not run on a Windows host. The macOS desktop app was built but not signed, notarised or visually tested. Endpoint Security/Network Extension entitlements and notarisation cannot be verified on a normal user host.
+- **Signed OS components are missing for some controls.** Pre-execution blocking, system-wide network filtering and memory mitigations (W^X, CFI, PAC, ASLR) remain unavailable gaps reported by `privileged status` and `zeroday posture`.
+
+---
+
+## Verification and performance
+
+Verified on this host (details in [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md)):
+
+| Check | Result |
+|---|---|
+| `bash scripts/ci-gates.sh` | Passes format, workspace check, runtime/integration/proxy-ops/dashboard tests, redteam, mutation fuzz and backup/restore |
+| Runtime library | 93 passed |
+| Integration pipeline + zero-day ops | 33 + 10 passed |
+| Proxy | 41 passed, 1 ignored |
+| Policy + enforcement | 26 + 24 passed |
+| Rules + security + performance | 51 + 5 + 13 passed |
+| Dashboard | 8 passed |
+
+Measured results from self-generated corpora:
+
+| Evaluation | Attack detection | False positives |
+|---|---:|---:|
+| HTTP proxy, 10,000 requests | 7,000 / 7,000 | 0 / 3,000 |
+| HTTP semantic model, held-out | 1,660 / 1,665 (99.70%) | 0 / 3,178 |
+
+The HTTP proxy run had p50 81.4 ms and p95 154.4 ms. These figures come from a self-generated corpus and local hardware; they are not an independent benchmark and do not prove attack prevention in a live network.
+
+A release microbenchmark of 100 benign HTTP events with a temporary SQLite database improved from a median of **71.9 ms to 14.6 ms** (about **4.9×**) after hot-path caching, single-pass rule evaluation and one-transaction event/detection/fingerprint persistence. This is a single-host microbenchmark, not a production throughput guarantee.
+
+---
 
 ## Roadmap
 
+Implemented:
+
 - [x] Rule-based detection
-- [x] AI semantic analysis for HTTP and TCP
-- [x] AI structural analysis for SMB
+- [x] On-device semantic AI for HTTP and TCP; structural AI for SMB
 - [x] NEXUS A–F ONNX bundles
-- [x] Observe-only endpoint monitoring
-- [x] Event logging with audit chain
-- [x] HTTP, TCP and SMB gateways with enforcement
-- [x] Decision replay and counterfactual analysis
-- [x] Benchmark reproduction and false-positive gate
+- [x] Observe-only endpoint monitoring and event logging with audit chain
+- [x] HTTP, TCP and SMB gateways with opt-in enforcement
+- [x] Decision replay, counterfactual analysis and benchmark gates
 - [x] Client reputation gate for request floods
-- [x] Opt-in endpoint containment with journal and tombstone
-- [x] Dry-run containment and TTL release
-- [x] Fleet hash sharing
-- [x] Proxy download hold for fleet-blocked bodies
-- [x] AES-256-GCM vault encryption
-- [x] Passphrase-derived vault key (Argon2id)
-- [x] Two-account release approval on the local host
-- [x] Automatic TTL release while the agent runs
-- [x] Chunked and large download hold (up to `--hold-max-mb`)
-- [x] Zero-day invariant posture and read-only self-check
-- [x] Attack surface inventory (`surface scan`)
-- [x] Virtual patches with TTL (`patch`)
-- [x] Offline CycloneDX SBOM (`sbom`)
-- [x] Administrator-gated resolver block (`privileged hosts-block`)
-- [x] Three-colour triage queue and analyst judgment cards (`zeroday triage/card`)
-- [x] Source API map, route priorities and canary routes (`zeroday map`)
-- [x] Virtual-patch shadow lab (`patch lab`)
-- [x] Behaviour circuit breaker and hybrid drift monitor (`zeroday drift`)
-- [x] Explicit corroborated block gate with dual-control enable/disable (`zeroday block-gate`)
-- [x] Hashed zero-day signal bundles with preview/apply and HMAC (`zeroday signals`)
-- [x] Dual-control patch/policy approval and elevated break-glass removal
-- [x] Read-only local red-team harness and defense survival budget (`zeroday redteam/survival`)
+- [x] Opt-in endpoint containment with journal, tombstone, dry run and TTL release
+- [x] Fleet hash sharing and proxy download hold
+- [x] AES-256-GCM vault encryption and Argon2id passphrase mode
+- [x] Two-account approval and automatic TTL release
+- [x] Chunked and large download hold
+- [x] Zero-day invariant posture, self-check, surface scan, TTL patches, offline SBOM and privileged hosts block
+- [x] Three-colour triage queue, judgment cards and analyst labels
+- [x] Source API map, tainted-flow evidence and canary routes
+- [x] Virtual-patch lab and live shadow evaluation
+- [x] Behaviour circuit breaker and hybrid drift monitor
+- [x] Explicit corroborated block gate with dual-control enable/disable
+- [x] Signed, expiring hash-only signal bundles with revocation
+- [x] Dual-control approval, elevated break-glass removal and response playbooks
+- [x] Read-only red-team harness, mutation fuzzing and survival budget
+- [x] Offline backup and restore with integrity and audit verification
+
+Planned or externally blocked:
+
 - [ ] Privileged vault daemon (root, signed and notarised)
 - [ ] MFA-backed dual approval
-- [ ] Detection accuracy evaluation on real traffic
-- [ ] False-positive reduction on real traffic
-- [ ] Expanded protocol analysis
+- [ ] Detection accuracy and false-positive evaluation on real traffic
+- [ ] Expanded protocol analysis (TLS/binary beyond opt-in decryption)
 - [ ] Controlled enforcement architecture for endpoints
-- [ ] Advanced monitoring and reporting
+- [ ] Advanced monitoring, reporting and external CI workflow integration
+
+---
 
 ## Contributing
 
-Contributions and technical discussions are welcome.
+Contributions and technical discussions are welcome. Before you open a pull request:
 
-Before you submit a change:
-
-1. Describe the proposed change.
-2. Explain the motivation and expected impact.
+1. Describe the proposed change and its motivation.
+2. Explain the expected impact and security implications.
 3. Include test or benchmark results.
-4. Identify security implications.
-
-Run these checks before you open a pull request:
+4. Run the checks:
 
 ```bash
 cargo fmt --all --check
@@ -492,7 +498,9 @@ cargo clippy --workspace --all-targets --no-deps
 cargo test --workspace
 ```
 
-Security changes must prioritise correctness, reliability and transparency.
+Security changes must prioritise correctness, reliability and transparency. Do not weaken the hold-first rules or test assertions to make a change pass.
+
+---
 
 ## Documentation
 
@@ -501,9 +509,11 @@ Security changes must prioritise correctness, reliability and transparency.
 - [docs/RULES.md](docs/RULES.md) — rule format, operators and integrity
 - [docs/API.md](docs/API.md) — Rust API, CLI and dashboard HTTP API
 - [docs/PHASES.md](docs/PHASES.md) — Phase 0–9 status
-- [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md) — zero-day operations implementation status and limits
+- [docs/ZERODAY_ROADMAP.md](docs/ZERODAY_ROADMAP.md) — zero-day operations status and limits
 - [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md) — verified CI gates and externally blocked platform checks
 - [models/README.md](models/README.md) — model files, serving paths and metrics
+
+---
 
 ## License
 

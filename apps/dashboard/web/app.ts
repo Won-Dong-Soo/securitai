@@ -212,9 +212,12 @@ type ProcessSummary = {
   id: string;
   action: string;
   command: string;
+  executable?: string | null;
   pid: number | null;
   started_at: number;
   status: string;
+  source?: string;
+  managed?: boolean;
   output_lines: number;
 };
 
@@ -971,26 +974,29 @@ async function loadProcesses(): Promise<void> {
     const view = document.createElement("button");
     view.type = "button";
     view.className = "link";
-    view.textContent = "출력";
+    view.textContent = process.managed === false ? "정보" : "출력";
     view.addEventListener("click", (event) => {
       event.stopPropagation();
       void showProcess(process.id);
     });
-    const stop = document.createElement("button");
-    stop.type = "button";
-    stop.className = "link";
-    stop.textContent = "중지";
-    stop.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      try {
-        await post(`/api/processes/${encodeURIComponent(process.id)}/stop`, {});
-        await loadProcesses();
-        await showProcess(process.id);
-      } catch (error) {
-        setBanner((error as Error).message, true);
-      }
-    });
-    actions.append(view, document.createTextNode("  "), stop);
+    actions.append(view);
+    if (process.managed !== false) {
+      const stop = document.createElement("button");
+      stop.type = "button";
+      stop.className = "link";
+      stop.textContent = "중지";
+      stop.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        try {
+          await post(`/api/processes/${encodeURIComponent(process.id)}/stop`, {});
+          await loadProcesses();
+          await showProcess(process.id);
+        } catch (error) {
+          setBanner((error as Error).message, true);
+        }
+      });
+      actions.append(document.createTextNode("  "), stop);
+    }
     row.append(actions);
     row.addEventListener("click", () => {
       void showProcess(process.id);
@@ -1005,11 +1011,18 @@ async function showProcess(id: string): Promise<void> {
   );
   const node = document.getElementById("process-output") as HTMLElement;
   const process = data.process;
+  const commandLine = [process.executable || "securitai", process.command]
+    .filter(Boolean)
+    .join(" ");
+  const detail =
+    process.managed === false
+      ? "대시보드가 시작하지 않은 프로세스라 출력은 캡처되지 않습니다."
+      : data.output.join("\n") || "(출력 없음)";
   node.hidden = false;
   node.textContent =
     `# ${process.action} (${process.status}, pid ${process.pid ?? "—"})\n` +
-    `$ securitai ${process.command}\n\n` +
-    (data.output.join("\n") || "(출력 없음)");
+    `$ ${commandLine}\n\n` +
+    detail;
 }
 
 type ActionResultEnvelope = {

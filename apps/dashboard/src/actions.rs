@@ -14,7 +14,7 @@
 use clap::{ArgAction, CommandFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,6 +226,7 @@ fn about_ko(name: &str) -> Option<&'static str> {
         "patch break-glass-review" => "사용한 브레이크글래스 토큰의 사후 검토를 기록합니다.",
         "zeroday posture" => "제로데이 불변 조건 6단계의 통제와 공백을 표시합니다.",
         "zeroday self-check" => "고정 프로브 10건을 읽기 전용으로 재생해 불변 조건을 확인합니다.",
+        "zeroday score" => "이벤트 JSON 한 건을 내장 제로데이 6단계 모델로 채점합니다.",
         "zeroday triage" => "최근 결정을 관찰·검토·결정적 3색으로 분류해 표시합니다.",
         "zeroday card" => "탐지 하나의 근거·규칙·감사·권고·피드백을 판결 카드로 표시합니다.",
         "zeroday map" => "소스 라우트·sink 우선순위·데이터 흐름·카나리 경로를 표시합니다.",
@@ -422,6 +423,8 @@ impl ManagedProcess {
             "pid": self.pid,
             "started_at": self.started_at,
             "status": self.status,
+            "managed": true,
+            "source": "dashboard",
             "output_lines": self.output.lock().map(|lines| lines.len()).unwrap_or(0),
         })
     }
@@ -515,12 +518,22 @@ impl ActionRunner {
     }
 
     pub fn list(&self) -> Vec<Value> {
-        let mut processes = self.processes.lock().unwrap();
-        let mut out = Vec::with_capacity(processes.len());
-        for process in processes.values_mut() {
-            refresh(process);
-            out.push(process.to_json());
+        let mut managed_pids = HashSet::new();
+        let mut out = Vec::new();
+        {
+            let mut processes = self.processes.lock().unwrap();
+            out.reserve(processes.len());
+            for process in processes.values_mut() {
+                refresh(process);
+                if process.status == "running" {
+                    if let Some(pid) = process.pid {
+                        managed_pids.insert(pid);
+                    }
+                }
+                out.push(process.to_json());
+            }
         }
+        out.extend(crate::processes::external_processes(&managed_pids));
         out.sort_by(|left, right| {
             right["started_at"]
                 .as_i64()
@@ -531,20 +544,34 @@ impl ActionRunner {
 
     pub fn describe(&self, id: &str) -> Result<Value, String> {
         let mut processes = self.processes.lock().unwrap();
-        let process = processes
-            .get_mut(id)
-            .ok_or_else(|| format!("no process '{id}'"))?;
-        refresh(process);
-        let summary = process.to_json();
-        let output: Vec<String> = process
-            .output
-            .lock()
-            .map(|lines| lines.iter().cloned().collect())
-            .unwrap_or_default();
-        Ok(json!({ "process": summary, "output": output }))
+        if let Some(process) = processes.get_mut(id) {
+            refresh(process);
+            let summary = process.to_json();
+            let output: Vec<String> = process
+                .output
+                .lock()
+                .map(|lines| lines.iter().cloned().collect())
+                .unwrap_or_default();
+            return Ok(json!({ "process": summary, "output": output }));
+        }
+        let managed_pids: HashSet<u32> = processes
+            .values()
+            .filter(|process| process.status == "running")
+            .filter_map(|process| process.pid)
+            .collect();
+        drop(processes);
+        if let Some(summary) = crate::processes::describe(id, &managed_pids) {
+            return Ok(json!({ "process": summary, "output": [] }));
+        }
+        Err(format!("no process '{id}'"))
     }
 
     pub async fn stop(&self, id: &str) -> Result<Value, String> {
+        if id.starts_with("os-") {
+            return Err(format!(
+                "external process '{id}' is not supervised by the dashboard; stop it from its own CLI or LaunchAgent"
+            ));
+        }
         let mut process = self
             .processes
             .lock()
