@@ -158,14 +158,12 @@ where
             next_poll = Instant::now() + options.process_poll;
             match agent.collect_processes() {
                 Ok(current) => {
-                    // Ignore our own PID and the snapshot tool itself: polling
-                    // `ps` creates short-lived children that would otherwise
-                    // show up as a permanent stream of self-made events.
+                    // Ignore only the snapshot helper itself (`ps`/`tasklist`).
+                    // The agent's own process is tracked too, whether it was
+                    // started by `securitai agent run` or the LaunchAgent.
                     let current: Vec<ProcessInfo> = current
                         .into_iter()
-                        .filter(|process| {
-                            process.pid != std::process::id() && !is_snapshot_tool(&process.command)
-                        })
+                        .filter(|process| !is_snapshot_tool(&process.command))
                         .collect();
                     let initial_scan = !diff.is_seeded();
                     let now = securitai_core::time::now_millis();
@@ -383,6 +381,11 @@ mod tests {
                     parent_pid: 1,
                     command: "/usr/bin/true".to_string(),
                 },
+                ProcessInfo {
+                    pid: std::process::id(),
+                    parent_pid: 1,
+                    command: "/Applications/Securitai.app/Contents/MacOS/securitai".to_string(),
+                },
             ],
         };
         let options = AgentOptions {
@@ -409,7 +412,7 @@ mod tests {
         .await;
         let _ = std::fs::remove_dir_all(&base);
         let seen = seen.lock().unwrap();
-        assert_eq!(summary.process_events, 2, "summary: {summary:?}");
+        assert_eq!(summary.process_events, 3, "summary: {summary:?}");
         assert_eq!(summary.stopped_by, "duration");
         assert!(
             seen.iter().any(|(pid, mode, decision)| *pid == 4242
@@ -421,6 +424,12 @@ mod tests {
             seen.iter()
                 .any(|(pid, mode, _)| *pid == 4243 && mode == "startup_scan"),
             "pre-existing benign process was not scanned: {seen:?}"
+        );
+        let self_pid = std::process::id();
+        assert!(
+            seen.iter()
+                .any(|(pid, mode, _)| *pid == self_pid && mode == "startup_scan"),
+            "the agent process itself was not scanned: {seen:?}"
         );
     }
 }

@@ -7,7 +7,8 @@
 //! * file events through the same `notify` watcher the other platforms use
 //!   (`adapters/file` is cross-platform),
 //! * process events from `tasklist /fo csv /nh`, including a startup scan of
-//!   processes that were already running when the agent started.
+//!   processes that were already running when the agent started and the
+//!   `securitai` agent process itself.
 //!
 //! ## Honest limits
 //!
@@ -120,7 +121,7 @@ impl PlatformAgent for WindowsAgent {
             system_network_filtering: false,
             manual_quarantine: true,
             notes: vec![
-                "file events use the cross-platform notify watcher; process events use `tasklist /fo csv`, with a startup scan of processes already running"
+                "file events use the cross-platform notify watcher; process events use `tasklist /fo csv`, with a startup scan of processes already running and the securitai process itself"
                     .to_string(),
                 "tasklist does not expose the parent PID, so process-tree context degrades to one bucket"
                     .to_string(),

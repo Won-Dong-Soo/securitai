@@ -47,7 +47,7 @@ impl PlatformAgent for MacosAgent {
             system_network_filtering: false,
             manual_quarantine: true,
             notes: vec![
-                "file events via FSEvents, process events via periodic `ps` polling; startup scan reports processes already running".to_string(),
+                "file events via FSEvents, process events via periodic `ps` polling; startup scan reports processes already running, including the securitai process started by the CLI or the LaunchAgent".to_string(),
                 "execution blocking needs com.apple.developer.endpoint-security.client (Apple approval) + notarised system extension; not present".to_string(),
                 "system-wide network filtering needs a Network Extension content filter; only traffic through the local DNS proxy / WAF can be controlled".to_string(),
                 "process polling can miss very short-lived processes; a real-time source requires the entitlement above".to_string(),
