@@ -11,7 +11,7 @@ pub mod entitlement;
 pub mod model;
 
 pub use decision::PolicyDecision;
-pub use engine::{is_smb_lsarpc_request, PolicyEngine, PolicyOutcome};
+pub use engine::{is_smb_afp_metadata_open, is_smb_lsarpc_request, PolicyEngine, PolicyOutcome};
 pub use entitlement::{Entitlement, FreeEntitlement, StaticEntitlement};
 pub use model::{
     default_failure_decision, AdvancedPolicy, BlockGatePolicy, DirectionPolicy, EventTypePolicy,

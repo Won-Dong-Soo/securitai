@@ -210,6 +210,22 @@ impl PolicyEngine {
             );
         }
 
+        // macOS opens this exact AFP metadata stream during ordinary SMB
+        // access. Keep an AI-only positive for a read-only open visible for
+        // review, but do not let it close the share; matched rules and
+        // requests with mutating or executable access retain their decision.
+        if outcome.decision == PolicyDecision::Block
+            && outcome.matched_rule_ids.is_empty()
+            && assessment.status == AnalysisStatus::Complete
+            && is_smb_afp_metadata_open(event)
+        {
+            outcome.decision = PolicyDecision::Hold;
+            outcome.reason = format!(
+                "{}; read-only SMB AFP_AfpInfo metadata open passed through for review",
+                outcome.reason
+            );
+        }
+
         // No hard-coded shape allow-list.  A single static-model view is not
         // enough to block a web request: after a domain shift it flags
         // ordinary business JSON (addresses, Korean HTML, telemetry, CSV) as
@@ -264,6 +280,82 @@ pub fn is_smb_lsarpc_request(event: &SecurityEvent) -> bool {
             .feature_str("smb_path")
             .is_some_and(|path| path.eq_ignore_ascii_case("lsarpc"));
     pipe || path
+}
+
+/// True only for a read-only SMB CREATE of macOS's AFP metadata stream on a
+/// normal share. This shape is passed through for review rather than blocked
+/// on an AI-only positive.
+pub fn is_smb_afp_metadata_open(event: &SecurityEvent) -> bool {
+    if !matches!(event.event_type, EventType::NetworkConnection)
+        || !event
+            .feature_str("protocol")
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+        || !event
+            .feature_str("smb_direction")
+            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
+        || !event
+            .feature_str("smb_command")
+            .is_some_and(|command| command.eq_ignore_ascii_case("create"))
+        || !event
+            .feature_str("smb_path")
+            .is_some_and(|path| path.eq_ignore_ascii_case(":AFP_AfpInfo"))
+        || event
+            .feature("smb_ads")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || event
+            .feature("smb_admin_share")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_executable")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_delete_on_close")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event.feature_i64("smb_create_disposition") != Some(1)
+        || event
+            .feature("smb_truncated")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_opaque")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return false;
+    }
+
+    let Some(share) = event.feature_str("smb_share") else {
+        return false;
+    };
+    if share.is_empty() || share.eq_ignore_ascii_case("IPC$") {
+        return false;
+    }
+
+    for feature in [
+        "smb_seq_admin",
+        "smb_seq_write",
+        "smb_seq_exec_write",
+        "smb_seq_shadow",
+        "smb_seq_service_pipe",
+        "smb_seq_rename_exec",
+    ] {
+        if event.feature(feature).and_then(serde_json::Value::as_bool) != Some(false) {
+            return false;
+        }
+    }
+
+    // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD,
+    // FILE_EXECUTE, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER,
+    // ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED, GENERIC_ALL/EXECUTE/WRITE.
+    const MUTATING_OR_EXECUTABLE_ACCESS: u32 = 0x730D_0176;
+    let Some(access) = event.feature_i64("smb_desired_access") else {
+        return false;
+    };
+    access >= 0 && (access as u32) & MUTATING_OR_EXECUTABLE_ACCESS == 0
 }
 
 /// The semantic bundle carries `block_threshold`, calibrated on a separate
@@ -536,6 +628,82 @@ mod tests {
             vec![],
         );
         assert_eq!(response.decision, PolicyDecision::Block);
+    }
+
+    #[test]
+    fn read_only_afp_metadata_open_only_softens_ai_only_blocks() {
+        let policy = Policy::free_default();
+        let afp = event(EventType::NetworkConnection)
+            .with_feature("protocol", "smb")
+            .with_feature("smb_direction", "request")
+            .with_feature("smb_command", "CREATE")
+            .with_feature("smb_share", "NAS")
+            .with_feature("smb_path", ":AFP_AfpInfo")
+            .with_feature("smb_ads", true)
+            .with_feature("smb_admin_share", false)
+            .with_feature("smb_executable", false)
+            .with_feature("smb_delete_on_close", false)
+            .with_feature("smb_create_disposition", 1)
+            .with_feature("smb_desired_access", 0x80)
+            .with_feature("smb_compound", true)
+            .with_feature("smb_truncated", false)
+            .with_feature("smb_opaque", false)
+            .with_feature("smb_seq_admin", false)
+            .with_feature("smb_seq_write", false)
+            .with_feature("smb_seq_exec_write", false)
+            .with_feature("smb_seq_shadow", false)
+            .with_feature("smb_seq_service_pipe", false)
+            .with_feature("smb_seq_rename_exec", false);
+        assert!(is_smb_afp_metadata_open(&afp));
+
+        let ai_only = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &afp,
+            &assessment(96.0, 0.9),
+            vec![],
+        );
+        assert_eq!(ai_only.decision, PolicyDecision::Hold);
+        assert!(ai_only.reason.contains("AFP_AfpInfo metadata open"));
+
+        let rule_block = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &afp,
+            &assessment(96.0, 0.9),
+            vec!["sec.smb.ads-executable".to_string()],
+        );
+        assert_eq!(rule_block.decision, PolicyDecision::Block);
+
+        let dangerous = [
+            afp.clone().with_feature("smb_desired_access", 0x82),
+            afp.clone().with_feature("smb_desired_access", 0x10000),
+            afp.clone().with_feature("smb_delete_on_close", true),
+            afp.clone().with_feature("smb_create_disposition", 4),
+            afp.clone()
+                .with_feature("smb_path", ":payload.exe")
+                .with_feature("smb_executable", true),
+            afp.clone()
+                .with_feature("smb_admin_share", true)
+                .with_feature("smb_share", "ADMIN$"),
+            afp.clone().with_feature("smb_seq_write", true),
+            afp.clone().with_feature("smb_desired_access", 0x0200_0000),
+        ];
+        for event in dangerous {
+            assert!(
+                !is_smb_afp_metadata_open(&event),
+                "dangerous neighboring request matched the AFP exception: {:?}",
+                event.features
+            );
+            let outcome = PolicyEngine::new().decide(
+                &policy,
+                &StaticEntitlement::free(),
+                &event,
+                &assessment(96.0, 0.9),
+                vec![],
+            );
+            assert_eq!(outcome.decision, PolicyDecision::Block);
+        }
     }
 
     #[test]

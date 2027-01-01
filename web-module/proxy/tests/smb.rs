@@ -118,11 +118,22 @@ fn create(name: &str, message_id: u64, tree_id: u32) -> Vec<u8> {
 }
 
 fn create_message(name: &str, message_id: u64, tree_id: u32, next: u32) -> Vec<u8> {
+    create_message_with_access(name, message_id, tree_id, 0x0012_019F, 1, next)
+}
+
+fn create_message_with_access(
+    name: &str,
+    message_id: u64,
+    tree_id: u32,
+    desired_access: u32,
+    disposition: u32,
+    next: u32,
+) -> Vec<u8> {
     let encoded = utf16(name);
     let mut body = vec![0u8; 56];
     body[0..2].copy_from_slice(&57u16.to_le_bytes());
-    body[24..28].copy_from_slice(&0x0012_019Fu32.to_le_bytes());
-    body[36..40].copy_from_slice(&1u32.to_le_bytes()); // FILE_OPEN
+    body[24..28].copy_from_slice(&desired_access.to_le_bytes());
+    body[36..40].copy_from_slice(&disposition.to_le_bytes());
     body[44..46].copy_from_slice(&120u16.to_le_bytes());
     body[46..48].copy_from_slice(&(encoded.len() as u16).to_le_bytes());
     body.extend_from_slice(&encoded);
@@ -279,6 +290,62 @@ async fn lsarpc_pipe_request_is_forwarded_not_blocked() {
         })
         .expect("the lsarpc CREATE should still be detected by the rule and AI");
     assert_eq!(detection.decision.as_str(), "hold");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_only_afp_metadata_create_in_compound_is_forwarded() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let tree = [tree_connect("\\\\server\\NAS"), tree_connect_response(5)];
+    let compound_create = compound(&[
+        create_message_with_access(":AFP_AfpInfo", 2, 5, 0x80, 1, 0),
+        create_message_with_access("notes.txt", 3, 5, 0x80, 1, 0),
+    ]);
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &tree {
+        client.write_all(frame).await.unwrap();
+    }
+    client.write_all(&compound_create).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(
+        upstream.received.load(Ordering::SeqCst),
+        tree.iter().map(Vec::len).sum::<usize>() + compound_create.len()
+    );
+    assert_eq!(handle.stats().blocked, 0);
+    assert_eq!(handle.stats().smb_frames, 4);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn executable_ads_write_on_normal_share_is_still_blocked() {
+    let upstream = upstream().await;
+    let (handle, _workspace) = start(upstream.addr, true).await;
+
+    let tree = [tree_connect("\\\\server\\NAS"), tree_connect_response(5)];
+    let create = create("payload.txt:payload.exe", 2, 5);
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &tree {
+        client.write_all(frame).await.unwrap();
+    }
+    client.write_all(&create).await.unwrap();
+
+    let mut response = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 0, "the dangerous ADS flow should be closed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        upstream.received.load(Ordering::SeqCst),
+        tree.iter().map(Vec::len).sum::<usize>()
+    );
+    assert_eq!(handle.stats().blocked, 1);
 
     handle.shutdown().await;
 }

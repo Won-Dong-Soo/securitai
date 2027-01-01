@@ -1123,6 +1123,16 @@ impl SecurityEngine {
                 "SMB lsarpc requests always pass; block-gate promotion suppressed".to_string(),
             );
         }
+        if block_gate.promoted
+            && outcome.matched_rule_ids.is_empty()
+            && securitai_policy::is_smb_afp_metadata_open(event)
+        {
+            block_gate.promoted = false;
+            block_gate.decision_after = PolicyDecision::Hold;
+            block_gate.reasons.push(
+                "read-only SMB AFP_AfpInfo metadata open passed through for review".to_string(),
+            );
+        }
         if block_gate.promoted {
             outcome.reason = promoted_reason(&block_gate, &outcome.reason);
             outcome.decision = PolicyDecision::Block;
