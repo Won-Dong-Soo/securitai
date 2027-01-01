@@ -317,9 +317,13 @@ securitai privileged hosts-block malware.example --dry-run
 
 # One-shot maintenance launcher outside the inspection gateway
 # (creates no listener, tunnel, scheduled task or background service)
-securitai set_admin_path linux --host 10.8.0.1 --user securitai-maint \
+# Generate a dedicated client key, then register its public key on the NAS:
+#   ssh-keygen -t ed25519 -N "" -C "securitai-maint@$(hostname -s)" \
+#     -f ~/.ssh/securitai-maint_ed25519
+#   /root/securitai/scripts/install-maintenance-endpoint.sh /path/to/key.pub
+securitai set_admin_path mac --host 10.8.0.1 --user securitai-maint \
   --identity ~/.ssh/securitai-maint_ed25519
-~/.local/bin/securitai-maintenance status
+"$HOME/Library/Application Support/Securitai/admin-path/securitai-maintenance" status
 ```
 
 #### Maintenance admin path
@@ -328,12 +332,30 @@ securitai set_admin_path linux --host 10.8.0.1 --user securitai-maint \
 one-shot launcher for the selected client OS. It never starts a tunnel, opens
 an admin port, registers a scheduled task or creates a background service.
 The launcher sends exactly one of three fixed operations over SSH to the locked
-`securitai-maint` account; the server-side forced command and root runner
-accept only `status`, `check` and `upgrade` and reject everything else. The
-optional `--dry-run` prints the launcher for any OS. Prepare the server side on
-the protected Linux host with `scripts/install-maintenance-endpoint.sh` and a
-dedicated public key; `upgrade` uses the official OMV flow with
-`--allow-unauthenticated` removed. Securitai rules and gateways are unchanged.
+`securitai-maint` account. The server-side forced command and root runner
+accept only `status`, `check` and `upgrade` and reject everything else;
+forwarding, agent forwarding, X11 and PTY requests are disabled.
+
+Prepare the server side on the protected Linux host with
+`scripts/install-maintenance-endpoint.sh <public-key-file>` and a dedicated
+client key. The installer creates the locked account, installs the forced
+command and root runner, writes the sudo allowlist, registers the public key
+and reloads SSH. It changes no Securitai rule, gateway or firewall setting.
+The optional `--dry-run` prints the launcher for any OS.
+
+Launcher paths:
+
+- macOS: `~/Library/Application Support/Securitai/admin-path/securitai-maintenance`
+- Linux: `~/.local/bin/securitai-maintenance`
+- Windows: `C:\ProgramData\Securitai\AdminPath\securitai-maintenance.cmd`
+
+Launcher operations:
+
+- `status` prints host, OS, OMV version, kernel, reboot flag and upgradable packages (read-only).
+- `check` refreshes repository metadata and simulates a dist-upgrade without installing packages.
+- `upgrade` runs `/usr/sbin/omv-upgrade` with signed repositories only; `--allow-unauthenticated` is removed.
+
+Verified on the NAS test setup (Debian 13, OMV 8.11.0-3): `status` reported 3 upgradable packages; `upgrade` exited 0 and upgraded `libcpupower1`, `linux-cpupower` and `linux-libc-dev` to `6.12.124-1`; the next `status` reported `upgradable_count=0`. Arbitrary commands, command chaining and empty commands returned exit 64, PTY requests returned 255, and SSH forwarding was rejected with `administratively prohibited`. After the dedicated client key was installed, the old test key was removed and rejected. Securitai HTTP/SMB gateways stayed active with the same 403 and forwarding behavior.
 
 Examples: `examples/rules/custom-block.json`, `examples/containment-policy.json`, `examples/policy-block-gate.json` and `examples/events/mixed-batch.json`.
 
