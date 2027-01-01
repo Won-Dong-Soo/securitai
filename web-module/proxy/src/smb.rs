@@ -140,6 +140,7 @@ pub(crate) struct SmbMessage {
     pub seq_shadow: bool,
     pub seq_service_pipe: bool,
     pub seq_rename_exec: bool,
+    pub seq_ipc_lsarpc_only: bool,
 
     /// The `path` came from a file operation rather than a tree path.
     file_path: bool,
@@ -647,10 +648,13 @@ struct SmbState {
     files: HashMap<[u8; 16], String>,
     pending_creates: HashMap<u64, String>,
     admin_tree: bool,
+    non_ipc_admin_tree: bool,
     write_seen: bool,
     exec_write: bool,
     shadow_seen: bool,
     service_pipe: bool,
+    lsarpc_pipe_seen: bool,
+    other_service_pipe: bool,
     rename_exec: bool,
 }
 
@@ -694,6 +698,11 @@ impl SmbSession {
         message.seq_shadow = state.shadow_seen;
         message.seq_service_pipe = state.service_pipe;
         message.seq_rename_exec = state.rename_exec;
+        message.seq_ipc_lsarpc_only = state.admin_tree
+            && state.service_pipe
+            && state.lsarpc_pipe_seen
+            && !state.non_ipc_admin_tree
+            && !state.other_service_pipe;
         message.classify();
     }
 
@@ -729,6 +738,13 @@ impl SmbSession {
         if !message.is_response {
             if message.command == COMMAND_TREE_CONNECT && message.admin_share {
                 state.admin_tree = true;
+                if !message
+                    .share
+                    .as_deref()
+                    .is_some_and(|share| share.eq_ignore_ascii_case("IPC$"))
+                {
+                    state.non_ipc_admin_tree = true;
+                }
             }
             if message.command == COMMAND_WRITE {
                 state.write_seen = true;
@@ -741,10 +757,15 @@ impl SmbSession {
             {
                 state.shadow_seen = true;
             }
-            if message.command == COMMAND_CREATE
-                && message.pipe.as_deref().is_some_and(is_service_pipe)
-            {
-                state.service_pipe = true;
+            if message.command == COMMAND_CREATE {
+                if let Some(pipe) = message.pipe.as_deref().filter(|pipe| is_service_pipe(pipe)) {
+                    state.service_pipe = true;
+                    if pipe.eq_ignore_ascii_case("lsarpc") {
+                        state.lsarpc_pipe_seen = true;
+                    } else {
+                        state.other_service_pipe = true;
+                    }
+                }
             }
             if message.command == COMMAND_SET_INFO
                 && message.rename_to.as_deref().is_some_and(is_executable_path)
@@ -924,5 +945,74 @@ mod tests {
         session.resolve(&mut write_request);
         assert_eq!(write_request.path.as_deref(), Some("payload.exe"));
         assert!(write_request.executable);
+    }
+
+    #[test]
+    fn finder_ipc_lsarpc_history_is_distinguished_from_dangerous_sequences() {
+        let session = SmbSession::default();
+        session.commit(&SmbMessage {
+            command: COMMAND_TREE_CONNECT,
+            share: Some("IPC$".into()),
+            admin_share: true,
+            ..SmbMessage::default()
+        });
+        session.commit(&SmbMessage {
+            command: COMMAND_CREATE,
+            pipe: Some("lsarpc".into()),
+            ..SmbMessage::default()
+        });
+
+        let mut afp = SmbMessage {
+            command: COMMAND_CREATE,
+            share: Some("NAS".into()),
+            path: Some(":AFP_AfpInfo".into()),
+            file_path: true,
+            ..SmbMessage::default()
+        };
+        session.resolve(&mut afp);
+        assert!(afp.seq_admin_tree);
+        assert!(afp.seq_service_pipe);
+        assert!(afp.seq_ipc_lsarpc_only);
+
+        session.commit(&SmbMessage {
+            command: COMMAND_CREATE,
+            pipe: Some("svcctl".into()),
+            ..SmbMessage::default()
+        });
+        let mut after_other_service_pipe = SmbMessage {
+            command: COMMAND_CREATE,
+            share: Some("NAS".into()),
+            path: Some(":AFP_AfpInfo".into()),
+            file_path: true,
+            ..SmbMessage::default()
+        };
+        session.resolve(&mut after_other_service_pipe);
+        assert!(after_other_service_pipe.seq_admin_tree);
+        assert!(after_other_service_pipe.seq_service_pipe);
+        assert!(!after_other_service_pipe.seq_ipc_lsarpc_only);
+
+        let other_session = SmbSession::default();
+        other_session.commit(&SmbMessage {
+            command: COMMAND_TREE_CONNECT,
+            share: Some("ADMIN$".into()),
+            admin_share: true,
+            ..SmbMessage::default()
+        });
+        other_session.commit(&SmbMessage {
+            command: COMMAND_CREATE,
+            pipe: Some("lsarpc".into()),
+            ..SmbMessage::default()
+        });
+        let mut after_admin_share = SmbMessage {
+            command: COMMAND_CREATE,
+            share: Some("NAS".into()),
+            path: Some(":AFP_AfpInfo".into()),
+            file_path: true,
+            ..SmbMessage::default()
+        };
+        other_session.resolve(&mut after_admin_share);
+        assert!(after_admin_share.seq_admin_tree);
+        assert!(after_admin_share.seq_service_pipe);
+        assert!(!after_admin_share.seq_ipc_lsarpc_only);
     }
 }

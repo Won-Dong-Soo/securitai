@@ -335,12 +335,27 @@ pub fn is_smb_afp_metadata_open(event: &SecurityEvent) -> bool {
         return false;
     }
 
+    let admin_tree = event
+        .feature("smb_seq_admin")
+        .and_then(serde_json::Value::as_bool);
+    let service_pipe = event
+        .feature("smb_seq_service_pipe")
+        .and_then(serde_json::Value::as_bool);
+    let ipc_lsarpc_only = event
+        .feature("smb_seq_ipc_lsarpc_only")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if admin_tree.is_none()
+        || service_pipe.is_none()
+        || ((admin_tree == Some(true) || service_pipe == Some(true)) && !ipc_lsarpc_only)
+    {
+        return false;
+    }
+
     for feature in [
-        "smb_seq_admin",
         "smb_seq_write",
         "smb_seq_exec_write",
         "smb_seq_shadow",
-        "smb_seq_service_pipe",
         "smb_seq_rename_exec",
     ] {
         if event.feature(feature).and_then(serde_json::Value::as_bool) != Some(false) {
@@ -644,15 +659,16 @@ mod tests {
             .with_feature("smb_executable", false)
             .with_feature("smb_delete_on_close", false)
             .with_feature("smb_create_disposition", 1)
-            .with_feature("smb_desired_access", 0x80)
+            .with_feature("smb_desired_access", 129)
             .with_feature("smb_compound", true)
             .with_feature("smb_truncated", false)
             .with_feature("smb_opaque", false)
-            .with_feature("smb_seq_admin", false)
+            .with_feature("smb_seq_admin", true)
             .with_feature("smb_seq_write", false)
             .with_feature("smb_seq_exec_write", false)
             .with_feature("smb_seq_shadow", false)
-            .with_feature("smb_seq_service_pipe", false)
+            .with_feature("smb_seq_service_pipe", true)
+            .with_feature("smb_seq_ipc_lsarpc_only", true)
             .with_feature("smb_seq_rename_exec", false);
         assert!(is_smb_afp_metadata_open(&afp));
 
@@ -687,6 +703,7 @@ mod tests {
                 .with_feature("smb_admin_share", true)
                 .with_feature("smb_share", "ADMIN$"),
             afp.clone().with_feature("smb_seq_write", true),
+            afp.clone().with_feature("smb_seq_ipc_lsarpc_only", false),
             afp.clone().with_feature("smb_desired_access", 0x0200_0000),
         ];
         for event in dangerous {

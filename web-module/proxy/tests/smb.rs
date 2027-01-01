@@ -297,15 +297,21 @@ async fn lsarpc_pipe_request_is_forwarded_not_blocked() {
 #[tokio::test]
 async fn read_only_afp_metadata_create_in_compound_is_forwarded() {
     let upstream = upstream().await;
-    let (handle, _workspace) = start(upstream.addr, true).await;
+    let (handle, workspace) = start(upstream.addr, true).await;
 
-    let tree = [tree_connect("\\\\server\\NAS"), tree_connect_response(5)];
+    let setup = [
+        tree_connect("\\\\server\\IPC$"),
+        tree_connect_response(1),
+        create("lsarpc", 2, 1),
+        tree_connect("\\\\server\\NAS"),
+        tree_connect_response(5),
+    ];
     let compound_create = compound(&[
-        create_message_with_access(":AFP_AfpInfo", 2, 5, 0x80, 1, 0),
-        create_message_with_access("notes.txt", 3, 5, 0x80, 1, 0),
+        create_message_with_access(":AFP_AfpInfo", 3, 5, 129, 1, 0),
+        create_message_with_access("notes.txt", 4, 5, 0x80, 1, 0),
     ]);
     let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
-    for frame in &tree {
+    for frame in &setup {
         client.write_all(frame).await.unwrap();
     }
     client.write_all(&compound_create).await.unwrap();
@@ -313,10 +319,18 @@ async fn read_only_afp_metadata_create_in_compound_is_forwarded() {
 
     assert_eq!(
         upstream.received.load(Ordering::SeqCst),
-        tree.iter().map(Vec::len).sum::<usize>() + compound_create.len()
+        setup.iter().map(Vec::len).sum::<usize>() + compound_create.len()
     );
     assert_eq!(handle.stats().blocked, 0);
-    assert_eq!(handle.stats().smb_frames, 4);
+    assert_eq!(handle.stats().smb_frames, 7);
+
+    let detections = workspace.engine().storage().list_detections(20).unwrap();
+    let afp_detection = detections
+        .iter()
+        .find(|detection| detection.reason.contains("AFP_AfpInfo metadata open"))
+        .expect("the exact AFP CREATE must be passed through by the narrow policy exception");
+    assert_eq!(afp_detection.decision.as_str(), "hold");
+    assert!(afp_detection.matched_rule_ids.is_empty());
 
     handle.shutdown().await;
 }

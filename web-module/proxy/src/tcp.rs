@@ -701,6 +701,7 @@ impl TcpProxy {
             .with_feature("smb_seq_shadow", message.seq_shadow)
             .with_feature("smb_seq_service_pipe", message.seq_service_pipe)
             .with_feature("smb_seq_rename_exec", message.seq_rename_exec)
+            .with_feature("smb_seq_ipc_lsarpc_only", message.seq_ipc_lsarpc_only)
             .with_context_id(format!("tcp:{}:{}", peer, upstream));
 
         if let Some(share) = &message.share {
