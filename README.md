@@ -314,7 +314,26 @@ securitai surface scan --path ~/Downloads --limit 200
 securitai sbom --out sbom.json
 securitai privileged status
 securitai privileged hosts-block malware.example --dry-run
+
+# One-shot maintenance launcher outside the inspection gateway
+# (creates no listener, tunnel, scheduled task or background service)
+securitai set_admin_path linux --host 10.8.0.1 --user securitai-maint \
+  --identity ~/.ssh/securitai-maint_ed25519
+~/.local/bin/securitai-maintenance status
 ```
+
+#### Maintenance admin path
+
+`securitai set_admin_path <win|linux|mac> --host <host>` writes only a
+one-shot launcher for the selected client OS. It never starts a tunnel, opens
+an admin port, registers a scheduled task or creates a background service.
+The launcher sends exactly one of three fixed operations over SSH to the locked
+`securitai-maint` account; the server-side forced command and root runner
+accept only `status`, `check` and `upgrade` and reject everything else. The
+optional `--dry-run` prints the launcher for any OS. Prepare the server side on
+the protected Linux host with `scripts/install-maintenance-endpoint.sh` and a
+dedicated public key; `upgrade` uses the official OMV flow with
+`--allow-unauthenticated` removed. Securitai rules and gateways are unchanged.
 
 Examples: `examples/rules/custom-block.json`, `examples/containment-policy.json`, `examples/policy-block-gate.json` and `examples/events/mixed-batch.json`.
 

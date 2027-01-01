@@ -157,6 +157,7 @@ securitai --json --db /tmp/demo.db scan ./README.md
 | `rules list/test/conflicts/install/enable/disable` | 내장·사용자 규칙 51종 조회, 이벤트 평가, 충돌 검사, 설치·활성화 |
 | `agent run --watch <dir> [--duration N]` | FSEvents + `ps`/`tasklist` 관찰 에이전트(관찰 모드). 시작 시 이미 실행 중인 프로세스와 `securitai-cli`·LaunchAgent가 실행한 자체 `securitai` 프로세스를 `mode=startup_scan`으로 모두 평가하고, 이후 새 PID는 `mode=process_poll`로 평가(`ps`/`tasklist.exe` 스냅샷 도구만 제외). `--json`은 `AgentSummary` |
 | `agent service install/status/uninstall` | macOS LaunchAgent plist 생성·확인·제거. 자동 로드하지 않음 |
+| `set_admin_path <win\|linux\|mac> --host HOST [--user securitai-maint] [--identity PATH] [--port 22] [--dry-run]` | Securitai 게이트웨이를 거치지 않는 **일회성** 유지보수 실행 런처(`securitai-maintenance`)를 선택한 OS 형식으로 생성. 상시 서비스·리스너·터널·예약 작업을 만들지 않음. 런처는 SSH로 NAS의 잠금 계정에 연결해 `status`, `check`, `upgrade` 세 작업만 원격의 강제 명령 실행기에 전달. 서버 설치는 `scripts/install-maintenance-endpoint.sh <공개키>` 사용 |
 | `quarantine add/list/restore/delete` | 수동 격리(복사 + 해시 검증), 복원, 폐기 |
 | `incidents [--limit N]`, `incidents list`, `incidents timeline <id>` | 사건 그룹 목록, 사건 하나의 context 타임라인 |
 | `zeroday [posture]` | 익스플로이트 체인 6단계 불변 조건별 통제·공백과 지표(내장 `ai-zeroday` 모델·로컬 `source-context` 활성 여부 포함)를 보고 |

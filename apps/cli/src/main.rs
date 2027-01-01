@@ -7,6 +7,7 @@
 
 use clap::Parser;
 use securitai_adapter_network::{collect_connections, DnsProxy, DnsProxyConfig};
+mod admin_path;
 mod ops;
 
 use securitai_cli_spec::{
@@ -241,6 +242,24 @@ async fn run(cli: Cli) -> Result<u8, Box<dyn std::error::Error>> {
         Command::Surface { command } => handle_surface(db.as_deref(), command, json),
         Command::Patch { command } => handle_patch(db.as_deref(), command, json),
         Command::Sbom { out } => handle_sbom(out.as_deref(), json),
+        Command::SetAdminPath {
+            os,
+            host,
+            user,
+            identity,
+            port,
+            dry_run,
+        } => admin_path::handle(
+            admin_path::Request {
+                os,
+                host,
+                user,
+                identity: identity.map(|path| path.display().to_string()),
+                port,
+                dry_run,
+            },
+            json,
+        ),
         Command::Privileged { command } => handle_privileged(db.as_deref(), command, json),
         Command::Decision { command } => ops::handle_decision(db.as_deref(), command, json),
         Command::Bench { command } => ops::handle_bench(db.as_deref(), command, json),

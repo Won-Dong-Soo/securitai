@@ -31,6 +31,29 @@ pub enum ColorMode {
     Never,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AdminPathOs {
+    /// Windows one-shot launcher.
+    #[value(name = "win")]
+    Win,
+    /// Linux one-shot launcher.
+    #[value(name = "linux")]
+    Linux,
+    /// macOS one-shot launcher.
+    #[value(name = "mac")]
+    Mac,
+}
+
+impl AdminPathOs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Win => "win",
+            Self::Linux => "linux",
+            Self::Mac => "mac",
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "securitai",
@@ -137,6 +160,28 @@ pub enum Command {
         /// Write the document here instead of stdout.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
+    },
+    /// Create a one-shot maintenance launcher outside the inspection gateway.
+    #[command(name = "set_admin_path")]
+    SetAdminPath {
+        /// Client OS for the launcher: win, linux or mac.
+        #[arg(value_enum, value_name = "OS")]
+        os: AdminPathOs,
+        /// SSH host running the Securitai maintenance endpoint.
+        #[arg(long, value_name = "HOST")]
+        host: String,
+        /// Locked SSH account on that host.
+        #[arg(long, default_value = "securitai-maint")]
+        user: String,
+        /// SSH private key for the maintenance account.
+        #[arg(long, value_name = "PATH")]
+        identity: Option<PathBuf>,
+        /// SSH port on the maintenance host.
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        /// Print the launcher without writing it.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
     /// Guarded system-level controls that need administrator rights.
     Privileged {

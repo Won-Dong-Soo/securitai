@@ -210,6 +210,9 @@ fn about_ko(name: &str) -> Option<&'static str> {
         "update sign-dev" => "개발 키로 매니페스트를 생성합니다(테스트 전용).",
         "policy set" => "정책 JSON을 두 계정(+패스프레이즈) 승인 후 저장합니다.",
         "sbom" => "내장 Cargo.lock에서 CycloneDX SBOM JSON을 생성합니다.",
+        "set_admin_path" => {
+            "Securitai를 거치지 않는 일회성 유지보수 실행 런처를 OS별로 생성합니다(상시 서비스·리스너 없음)."
+        }
         "surface scan" => "로컬 폴더의 읽기 전용 공격 표면 인벤토리를 만듭니다.",
         "privileged status" => "관리자 권한과 사용 가능한 시스템 제어를 표시합니다.",
         "privileged hosts-block" => "관리자 권한으로 hosts 파일에 표시된 도메인 차단을 추가합니다.",
