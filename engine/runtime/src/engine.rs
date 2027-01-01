@@ -1110,12 +1110,19 @@ impl SecurityEngine {
             &assessment,
             evaluation.rule_ids(),
         );
-        let block_gate = evaluate_block_gate(
+        let mut block_gate = evaluate_block_gate(
             policy.block_gate.as_ref(),
             &outcome,
             &assessment,
             &outcome.matched_rule_ids,
         );
+        if block_gate.promoted && securitai_policy::is_smb_lsarpc_request(event) {
+            block_gate.promoted = false;
+            block_gate.decision_after = PolicyDecision::Hold;
+            block_gate.reasons.push(
+                "SMB lsarpc requests always pass; block-gate promotion suppressed".to_string(),
+            );
+        }
         if block_gate.promoted {
             outcome.reason = promoted_reason(&block_gate, &outcome.reason);
             outcome.decision = PolicyDecision::Block;

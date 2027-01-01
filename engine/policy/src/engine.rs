@@ -197,6 +197,19 @@ impl PolicyEngine {
         outcome.decision = decision;
         outcome.reason = reason;
 
+        // macOS Finder opens the LSA pipe (\lsarpc) on IPC$ during every
+        // normal mount.  The SMB structural model scores that CREATE as an
+        // attack, so an lsarpc request must always reach the server.  Keep
+        // the event, its risk score and the matched rules for review, but
+        // never close the connection for it.
+        if outcome.decision == PolicyDecision::Block && is_smb_lsarpc_request(event) {
+            outcome.decision = PolicyDecision::Hold;
+            outcome.reason = format!(
+                "{}; SMB lsarpc request always passes through the SMB gateway",
+                outcome.reason
+            );
+        }
+
         // No hard-coded shape allow-list.  A single static-model view is not
         // enough to block a web request: after a domain shift it flags
         // ordinary business JSON (addresses, Korean HTML, telemetry, CSV) as
@@ -221,6 +234,36 @@ impl PolicyEngine {
 
         outcome
     }
+}
+
+/// True for an SMB client request that targets the LSA named pipe
+/// (`\lsarpc`) on IPC$.  The SMB proxy must forward these requests.
+pub fn is_smb_lsarpc_request(event: &SecurityEvent) -> bool {
+    if !matches!(event.event_type, EventType::NetworkConnection) {
+        return false;
+    }
+    if !event
+        .feature_str("protocol")
+        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+    {
+        return false;
+    }
+    if event
+        .feature_str("smb_direction")
+        .is_some_and(|direction| !direction.eq_ignore_ascii_case("request"))
+    {
+        return false;
+    }
+    let pipe = event
+        .feature_str("smb_pipe")
+        .is_some_and(|pipe| pipe.eq_ignore_ascii_case("lsarpc"));
+    let path = event
+        .feature_str("smb_share")
+        .is_some_and(|share| share.eq_ignore_ascii_case("IPC$"))
+        && event
+            .feature_str("smb_path")
+            .is_some_and(|path| path.eq_ignore_ascii_case("lsarpc"));
+    pipe || path
 }
 
 /// The semantic bundle carries `block_threshold`, calibrated on a separate
@@ -440,6 +483,59 @@ mod tests {
             vec![],
         );
         assert_eq!(file.decision, PolicyDecision::Block);
+    }
+
+    #[test]
+    fn smb_lsarpc_request_is_never_blocked() {
+        let policy = Policy::free_default();
+        let mut lsarpc = event(EventType::NetworkConnection)
+            .with_feature("protocol", "smb")
+            .with_feature("smb_direction", "request")
+            .with_feature("smb_share", "IPC$")
+            .with_feature("smb_path", "lsarpc")
+            .with_feature("smb_pipe", "lsarpc");
+        let outcome = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &lsarpc,
+            &assessment(96.0, 0.9),
+            vec!["sec.smb.service-pipe".to_string()],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(
+            outcome.reason.contains("SMB lsarpc request always passes"),
+            "{}",
+            outcome.reason
+        );
+
+        // Another service pipe keeps the normal block.
+        lsarpc = lsarpc
+            .with_feature("smb_path", "svcctl")
+            .with_feature("smb_pipe", "svcctl");
+        let other = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &lsarpc,
+            &assessment(96.0, 0.9),
+            vec!["sec.smb.service-pipe".to_string()],
+        );
+        assert_eq!(other.decision, PolicyDecision::Block);
+
+        // A response is not a request and keeps the normal block.
+        let response = event(EventType::NetworkConnection)
+            .with_feature("protocol", "smb")
+            .with_feature("smb_direction", "response")
+            .with_feature("smb_share", "IPC$")
+            .with_feature("smb_path", "lsarpc")
+            .with_feature("smb_pipe", "lsarpc");
+        let response = PolicyEngine::new().decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &response,
+            &assessment(96.0, 0.9),
+            vec![],
+        );
+        assert_eq!(response.decision, PolicyDecision::Block);
     }
 
     #[test]

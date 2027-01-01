@@ -245,6 +245,45 @@ async fn executable_on_admin_share_is_blocked_by_default() {
 }
 
 #[tokio::test]
+async fn lsarpc_pipe_request_is_forwarded_not_blocked() {
+    let upstream = upstream().await;
+    let (handle, workspace) = start(upstream.addr, true).await;
+
+    // A normal Finder mount opens \lsarpc on IPC$ before connecting the share.
+    let frames = [
+        tree_connect("\\\\server\\IPC$"),
+        tree_connect_response(5),
+        create("lsarpc", 2, 5),
+    ];
+    let expected: usize = frames.iter().map(Vec::len).sum();
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &frames {
+        client.write_all(frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().blocked, 0);
+    assert_eq!(handle.stats().smb_frames, 3);
+
+    let engine = workspace.engine();
+    let detections = engine.storage().list_detections(10).unwrap();
+    let detection = detections
+        .iter()
+        .find(|detection| {
+            detection.analysis_source.contains("ai-smb-structural")
+                && detection
+                    .matched_rule_ids
+                    .iter()
+                    .any(|rule| rule == "sec.smb.service-pipe")
+        })
+        .expect("the lsarpc CREATE should still be detected by the rule and AI");
+    assert_eq!(detection.decision.as_str(), "hold");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn ai_blocks_a_ransomware_rename_without_a_matching_rule() {
     let upstream = upstream().await;
     let (handle, workspace) = start(upstream.addr, true).await;
