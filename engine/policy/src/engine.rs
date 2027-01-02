@@ -210,27 +210,11 @@ impl PolicyEngine {
             );
         }
 
-        // macOS opens this exact AFP metadata stream during ordinary SMB
-        // access. Keep an AI-only positive for a read-only open visible for
-        // review, but do not let it close the share; matched rules and
-        // requests with mutating or executable access retain their decision.
-        if outcome.decision == PolicyDecision::Block
-            && outcome.matched_rule_ids.is_empty()
-            && assessment.status == AnalysisStatus::Complete
-            && is_smb_afp_metadata_open(event)
-        {
-            outcome.decision = PolicyDecision::Hold;
-            outcome.reason = format!(
-                "{}; read-only SMB AFP_AfpInfo metadata open passed through for review",
-                outcome.reason
-            );
-        }
-
-        // Finder also opens read-only `com.apple.*` metadata streams (for
-        // example the folder icon stream) while browsing an SMB share.
-        // Keep an AI-only positive for those read-only Apple metadata opens
-        // visible for review; matched rules, writes, executable streams,
-        // admin shares and IPC$ retain their decision.
+        // Finder opens `com.apple.*` metadata streams (folder icons,
+        // provenance) while browsing and copying files on an SMB share.
+        // Keep an AI-only positive for those Apple metadata stream opens
+        // visible for review; matched rules, executable streams,
+        // delete-on-close, admin shares and IPC$ retain their decision.
         if outcome.decision == PolicyDecision::Block
             && outcome.matched_rule_ids.is_empty()
             && assessment.status == AnalysisStatus::Complete
@@ -305,22 +289,51 @@ impl PolicyEngine {
     }
 }
 
+/// True for an SMB client request event.
+fn smb_is_request(event: &SecurityEvent) -> bool {
+    matches!(event.event_type, EventType::NetworkConnection)
+        && event
+            .feature_str("protocol")
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+        && event
+            .feature_str("smb_direction")
+            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
+}
+
+fn smb_feature_is(event: &SecurityEvent, feature: &str, expected: bool) -> bool {
+    event.feature(feature).and_then(serde_json::Value::as_bool) == Some(expected)
+}
+
+fn smb_command_is(event: &SecurityEvent, commands: &[&str]) -> bool {
+    event.feature_str("smb_command").is_some_and(|command| {
+        commands
+            .iter()
+            .any(|expected| command.eq_ignore_ascii_case(expected))
+    })
+}
+
+/// True for an SMB request on a normal (non-admin, non-IPC$) share with none
+/// of the explicit high-risk structural signs. Callers add the one shape that
+/// they want to pass through for review.
+fn is_smb_plain_share_request(event: &SecurityEvent) -> bool {
+    smb_is_request(event)
+        && event
+            .feature_str("smb_share")
+            .is_some_and(|share| !share.is_empty() && !share.eq_ignore_ascii_case("IPC$"))
+        && smb_feature_is(event, "smb_admin_share", false)
+        && smb_feature_is(event, "smb_executable", false)
+        && smb_feature_is(event, "smb_pass_the_hash", false)
+        && smb_feature_is(event, "smb_anonymous", false)
+        && smb_feature_is(event, "smb_fsrvp", false)
+        && smb_feature_is(event, "smb_seq_exec_write", false)
+        && smb_feature_is(event, "smb_seq_shadow", false)
+        && smb_feature_is(event, "smb_seq_rename_exec", false)
+}
+
 /// True for an SMB client request that targets the LSA named pipe
 /// (`\lsarpc`) on IPC$.  The SMB proxy must forward these requests.
 pub fn is_smb_lsarpc_request(event: &SecurityEvent) -> bool {
-    if !matches!(event.event_type, EventType::NetworkConnection) {
-        return false;
-    }
-    if !event
-        .feature_str("protocol")
-        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
-    {
-        return false;
-    }
-    if event
-        .feature_str("smb_direction")
-        .is_some_and(|direction| !direction.eq_ignore_ascii_case("request"))
-    {
+    if !smb_is_request(event) {
         return false;
     }
     let pipe = event
@@ -335,97 +348,6 @@ pub fn is_smb_lsarpc_request(event: &SecurityEvent) -> bool {
     pipe || path
 }
 
-/// True only for a read-only SMB CREATE of macOS's AFP metadata stream on a
-/// normal share. This shape is passed through for review rather than blocked
-/// on an AI-only positive.
-pub fn is_smb_afp_metadata_open(event: &SecurityEvent) -> bool {
-    if !matches!(event.event_type, EventType::NetworkConnection)
-        || !event
-            .feature_str("protocol")
-            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
-        || !event
-            .feature_str("smb_direction")
-            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
-        || !event
-            .feature_str("smb_command")
-            .is_some_and(|command| command.eq_ignore_ascii_case("create"))
-        || !event
-            .feature_str("smb_path")
-            .is_some_and(|path| path.eq_ignore_ascii_case(":AFP_AfpInfo"))
-        || event
-            .feature("smb_ads")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        || event
-            .feature("smb_admin_share")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_executable")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_delete_on_close")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event.feature_i64("smb_create_disposition") != Some(1)
-        || event
-            .feature("smb_truncated")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_opaque")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-    {
-        return false;
-    }
-
-    let Some(share) = event.feature_str("smb_share") else {
-        return false;
-    };
-    if share.is_empty() || share.eq_ignore_ascii_case("IPC$") {
-        return false;
-    }
-
-    let admin_tree = event
-        .feature("smb_seq_admin")
-        .and_then(serde_json::Value::as_bool);
-    let service_pipe = event
-        .feature("smb_seq_service_pipe")
-        .and_then(serde_json::Value::as_bool);
-    let ipc_lsarpc_only = event
-        .feature("smb_seq_ipc_lsarpc_only")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    if admin_tree.is_none()
-        || service_pipe.is_none()
-        || ((admin_tree == Some(true) || service_pipe == Some(true)) && !ipc_lsarpc_only)
-    {
-        return false;
-    }
-
-    for feature in [
-        "smb_seq_write",
-        "smb_seq_exec_write",
-        "smb_seq_shadow",
-        "smb_seq_rename_exec",
-    ] {
-        if event.feature(feature).and_then(serde_json::Value::as_bool) != Some(false) {
-            return false;
-        }
-    }
-
-    // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD,
-    // FILE_EXECUTE, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER,
-    // ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED, GENERIC_ALL/EXECUTE/WRITE.
-    const MUTATING_OR_EXECUTABLE_ACCESS: u32 = 0x730D_0176;
-    let Some(access) = event.feature_i64("smb_desired_access") else {
-        return false;
-    };
-    access >= 0 && (access as u32) & MUTATING_OR_EXECUTABLE_ACCESS == 0
-}
-
 /// True only for an SMB CREATE of a macOS Finder metadata stream
 /// (`com.apple.*` or `AFP_AfpInfo`) on a normal share. Finder reads these
 /// streams while browsing and writes them (for example
@@ -433,73 +355,14 @@ pub fn is_smb_afp_metadata_open(event: &SecurityEvent) -> bool {
 /// delete-on-close, admin shares, IPC$, anonymous sessions and the other
 /// high-risk structural signs never match.
 pub fn is_smb_apple_metadata_open(event: &SecurityEvent) -> bool {
-    if !matches!(event.event_type, EventType::NetworkConnection)
-        || !event
-            .feature_str("protocol")
-            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
-        || !event
-            .feature_str("smb_direction")
-            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
-        || !event
-            .feature_str("smb_command")
-            .is_some_and(|command| command.eq_ignore_ascii_case("create"))
-        || event
-            .feature("smb_ads")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        || event
-            .feature("smb_admin_share")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_executable")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_delete_on_close")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_pass_the_hash")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_anonymous")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_fsrvp")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_seq_exec_write")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_seq_shadow")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_seq_rename_exec")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
+    if !is_smb_plain_share_request(event)
+        || !smb_command_is(event, &["create"])
+        || !smb_feature_is(event, "smb_ads", true)
+        || !smb_feature_is(event, "smb_delete_on_close", false)
         || event.feature_i64("smb_create_disposition") != Some(1)
-        || event
-            .feature("smb_truncated")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_opaque")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
+        || !smb_feature_is(event, "smb_truncated", false)
+        || !smb_feature_is(event, "smb_opaque", false)
     {
-        return false;
-    }
-
-    let Some(share) = event.feature_str("smb_share") else {
-        return false;
-    };
-    if share.is_empty() || share.eq_ignore_ascii_case("IPC$") {
         return false;
     }
 
@@ -510,9 +373,8 @@ pub fn is_smb_apple_metadata_open(event: &SecurityEvent) -> bool {
         return false;
     };
     let stream = stream.split('#').next().unwrap_or(stream);
-    let apple_stream = stream.eq_ignore_ascii_case("AFP_AfpInfo")
-        || stream.to_ascii_lowercase().starts_with("com.apple.");
-    !stream.is_empty() && apple_stream
+    stream.eq_ignore_ascii_case("AFP_AfpInfo")
+        || stream.to_ascii_lowercase().starts_with("com.apple.")
 }
 
 /// True only for a normal SMB delete or overwrite request on a shared
@@ -522,65 +384,11 @@ pub fn is_smb_apple_metadata_open(event: &SecurityEvent) -> bool {
 /// anonymous or pass-the-hash sessions, FSRVP, shadow copies, rename
 /// sequences and rename requests with a target never match.
 pub fn is_smb_normal_delete_request(event: &SecurityEvent) -> bool {
-    if !matches!(event.event_type, EventType::NetworkConnection)
-        || !event
-            .feature_str("protocol")
-            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
-        || !event
-            .feature_str("smb_direction")
-            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
-        || !event.feature_str("smb_command").is_some_and(|command| {
-            command.eq_ignore_ascii_case("set_info") || command.eq_ignore_ascii_case("create")
-        })
-        || event
-            .feature("smb_delete_on_close")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        || event
-            .feature("smb_admin_share")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_ads")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_executable")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_pass_the_hash")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_anonymous")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_fsrvp")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_seq_exec_write")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_seq_shadow")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event
-            .feature("smb_seq_rename_exec")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
-        || event.feature_str("smb_rename_to").is_some()
-    {
-        return false;
-    }
-
-    let Some(share) = event.feature_str("smb_share") else {
-        return false;
-    };
-    !share.is_empty() && !share.eq_ignore_ascii_case("IPC$")
+    is_smb_plain_share_request(event)
+        && smb_command_is(event, &["set_info", "create"])
+        && smb_feature_is(event, "smb_delete_on_close", true)
+        && smb_feature_is(event, "smb_ads", false)
+        && event.feature_str("smb_rename_to").is_none()
 }
 
 /// Minimum SMB structural-model probability for an AI-only block on a live
@@ -636,8 +444,8 @@ fn is_smb_high_risk_structural_request(event: &SecurityEvent) -> bool {
         if event.feature(feature).and_then(serde_json::Value::as_bool) != Some(true) {
             continue;
         }
-        // A read-only macOS Finder metadata stream is the one ADS shape
-        // that normal browsing produces. Every other ADS keeps the block.
+        // A macOS Finder metadata stream is the one ADS shape that normal
+        // browsing and copying produce. Every other ADS keeps the block.
         if feature == "smb_ads" && is_smb_apple_metadata_open(event) {
             continue;
         }
@@ -673,42 +481,15 @@ pub fn is_smb_low_confidence_ai_positive(
     event: &SecurityEvent,
     assessment: &RiskAssessment,
 ) -> bool {
-    if !matches!(event.event_type, EventType::NetworkConnection) {
-        return false;
-    }
-    if !event
-        .feature_str("protocol")
-        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
-    {
-        return false;
-    }
-    if event.feature_str("smb_command").is_none() {
-        return false;
-    }
-    if event
-        .feature_str("smb_direction")
-        .is_some_and(|direction| !direction.eq_ignore_ascii_case("request"))
-    {
-        return false;
-    }
-    if event
-        .feature("smb_admin_share")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        return false;
-    }
-    if event
-        .feature_str("smb_share")
-        .is_some_and(|share| share.eq_ignore_ascii_case("IPC$"))
-    {
-        return false;
-    }
-    if is_smb_high_risk_structural_request(event) {
-        return false;
-    }
-    smb_structural_probability(assessment)
-        .is_some_and(|probability| probability < SMB_AI_ONLY_BLOCK_MIN_PROBABILITY)
+    smb_is_request(event)
+        && event.feature_str("smb_command").is_some()
+        && !smb_feature_is(event, "smb_admin_share", true)
+        && !event
+            .feature_str("smb_share")
+            .is_some_and(|share| share.eq_ignore_ascii_case("IPC$"))
+        && !is_smb_high_risk_structural_request(event)
+        && smb_structural_probability(assessment)
+            .is_some_and(|probability| probability < SMB_AI_ONLY_BLOCK_MIN_PROBABILITY)
 }
 
 /// The semantic bundle carries `block_threshold`, calibrated on a separate
@@ -983,84 +764,6 @@ mod tests {
         assert_eq!(response.decision, PolicyDecision::Block);
     }
 
-    #[test]
-    fn read_only_afp_metadata_open_only_softens_ai_only_blocks() {
-        let policy = Policy::free_default();
-        let afp = event(EventType::NetworkConnection)
-            .with_feature("protocol", "smb")
-            .with_feature("smb_direction", "request")
-            .with_feature("smb_command", "CREATE")
-            .with_feature("smb_share", "NAS")
-            .with_feature("smb_path", ":AFP_AfpInfo")
-            .with_feature("smb_ads", true)
-            .with_feature("smb_admin_share", false)
-            .with_feature("smb_executable", false)
-            .with_feature("smb_delete_on_close", false)
-            .with_feature("smb_create_disposition", 1)
-            .with_feature("smb_desired_access", 129)
-            .with_feature("smb_compound", true)
-            .with_feature("smb_truncated", false)
-            .with_feature("smb_opaque", false)
-            .with_feature("smb_seq_admin", true)
-            .with_feature("smb_seq_write", false)
-            .with_feature("smb_seq_exec_write", false)
-            .with_feature("smb_seq_shadow", false)
-            .with_feature("smb_seq_service_pipe", true)
-            .with_feature("smb_seq_ipc_lsarpc_only", true)
-            .with_feature("smb_seq_rename_exec", false);
-        assert!(is_smb_afp_metadata_open(&afp));
-
-        let ai_only = PolicyEngine::new().decide(
-            &policy,
-            &StaticEntitlement::free(),
-            &afp,
-            &assessment(96.0, 0.9),
-            vec![],
-        );
-        assert_eq!(ai_only.decision, PolicyDecision::Hold);
-        assert!(ai_only.reason.contains("AFP_AfpInfo metadata open"));
-
-        let rule_block = PolicyEngine::new().decide(
-            &policy,
-            &StaticEntitlement::free(),
-            &afp,
-            &assessment(96.0, 0.9),
-            vec!["sec.smb.ads-executable".to_string()],
-        );
-        assert_eq!(rule_block.decision, PolicyDecision::Block);
-
-        let dangerous = [
-            afp.clone().with_feature("smb_desired_access", 0x82),
-            afp.clone().with_feature("smb_desired_access", 0x10000),
-            afp.clone().with_feature("smb_delete_on_close", true),
-            afp.clone().with_feature("smb_create_disposition", 4),
-            afp.clone()
-                .with_feature("smb_path", ":payload.exe")
-                .with_feature("smb_executable", true),
-            afp.clone()
-                .with_feature("smb_admin_share", true)
-                .with_feature("smb_share", "ADMIN$"),
-            afp.clone().with_feature("smb_seq_write", true),
-            afp.clone().with_feature("smb_seq_ipc_lsarpc_only", false),
-            afp.clone().with_feature("smb_desired_access", 0x0200_0000),
-        ];
-        for event in dangerous {
-            assert!(
-                !is_smb_afp_metadata_open(&event),
-                "dangerous neighboring request matched the AFP exception: {:?}",
-                event.features
-            );
-            let outcome = PolicyEngine::new().decide(
-                &policy,
-                &StaticEntitlement::free(),
-                &event,
-                &assessment(96.0, 0.9),
-                vec![],
-            );
-            assert_eq!(outcome.decision, PolicyDecision::Block);
-        }
-    }
-
     fn finder_icon_stream_event() -> SecurityEvent {
         event(EventType::NetworkConnection)
             .with_feature("protocol", "smb")
@@ -1110,6 +813,22 @@ mod tests {
             "{}",
             outcome.reason
         );
+
+        // The AFP metadata stream shares the same exception.
+        let afp = icon
+            .clone()
+            .with_feature("smb_path", ":AFP_AfpInfo")
+            .with_feature("smb_desired_access", 129u32);
+        assert!(is_smb_apple_metadata_open(&afp));
+        let outcome = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &afp,
+            &smb_structural_assessment(96.0, 0.9, 0.90),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(outcome.reason.contains("Apple metadata stream open"));
 
         // macOS copies `com.apple.provenance` with write access.
         let provenance = icon

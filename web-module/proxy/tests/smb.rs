@@ -343,8 +343,8 @@ async fn read_only_afp_metadata_create_in_compound_is_forwarded() {
     let detections = workspace.engine().storage().list_detections(20).unwrap();
     let afp_detection = detections
         .iter()
-        .find(|detection| detection.reason.contains("AFP_AfpInfo metadata open"))
-        .expect("the exact AFP CREATE must be passed through by the narrow policy exception");
+        .find(|detection| detection.reason.contains("Apple metadata stream open"))
+        .expect("the AFP CREATE must be passed through by the Apple metadata stream exception");
     assert_eq!(afp_detection.decision.as_str(), "hold");
     assert!(afp_detection.matched_rule_ids.is_empty());
 
