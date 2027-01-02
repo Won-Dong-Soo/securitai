@@ -1139,9 +1139,19 @@ impl SecurityEngine {
         {
             block_gate.promoted = false;
             block_gate.decision_after = PolicyDecision::Hold;
-            block_gate.reasons.push(
-                "read-only SMB Apple metadata stream open passed through for review".to_string(),
-            );
+            block_gate
+                .reasons
+                .push("SMB Apple metadata stream open passed through for review".to_string());
+        }
+        if block_gate.promoted
+            && outcome.matched_rule_ids.is_empty()
+            && securitai_policy::is_smb_normal_delete_request(event)
+        {
+            block_gate.promoted = false;
+            block_gate.decision_after = PolicyDecision::Hold;
+            block_gate
+                .reasons
+                .push("normal SMB delete request passed through for review".to_string());
         }
         if block_gate.promoted
             && outcome.matched_rule_ids.is_empty()

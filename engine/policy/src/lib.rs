@@ -13,7 +13,7 @@ pub mod model;
 pub use decision::PolicyDecision;
 pub use engine::{
     is_smb_afp_metadata_open, is_smb_apple_metadata_open, is_smb_low_confidence_ai_positive,
-    is_smb_lsarpc_request, PolicyEngine, PolicyOutcome,
+    is_smb_lsarpc_request, is_smb_normal_delete_request, PolicyEngine, PolicyOutcome,
 };
 pub use entitlement::{Entitlement, FreeEntitlement, StaticEntitlement};
 pub use model::{

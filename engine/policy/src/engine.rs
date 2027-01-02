@@ -238,7 +238,24 @@ impl PolicyEngine {
         {
             outcome.decision = PolicyDecision::Hold;
             outcome.reason = format!(
-                "{}; read-only SMB Apple metadata stream open passed through for review",
+                "{}; SMB Apple metadata stream open passed through for review",
+                outcome.reason
+            );
+        }
+
+        // Finder overwrites, moves and deletes files with delete-disposition
+        // SET_INFO and delete-on-close CREATE requests. The structural model
+        // scores every delete near 1.0. Keep the request visible for review
+        // instead of closing the share when no rule matched and no other
+        // high-risk sign is present.
+        if outcome.decision == PolicyDecision::Block
+            && outcome.matched_rule_ids.is_empty()
+            && assessment.status == AnalysisStatus::Complete
+            && is_smb_normal_delete_request(event)
+        {
+            outcome.decision = PolicyDecision::Hold;
+            outcome.reason = format!(
+                "{}; normal SMB delete request on a shared folder passed through for review",
                 outcome.reason
             );
         }
@@ -409,9 +426,10 @@ pub fn is_smb_afp_metadata_open(event: &SecurityEvent) -> bool {
     access >= 0 && (access as u32) & MUTATING_OR_EXECUTABLE_ACCESS == 0
 }
 
-/// True only for a read-only SMB CREATE of a macOS Finder metadata stream
-/// (`com.apple.*` or `AFP_AfpInfo`) on a normal share. Finder opens these
-/// streams while browsing and drawing icons. Writes, executable streams,
+/// True only for an SMB CREATE of a macOS Finder metadata stream
+/// (`com.apple.*` or `AFP_AfpInfo`) on a normal share. Finder reads these
+/// streams while browsing and writes them (for example
+/// `com.apple.provenance`) while copying files. Executable streams,
 /// delete-on-close, admin shares, IPC$, anonymous sessions and the other
 /// high-risk structural signs never match.
 pub fn is_smb_apple_metadata_open(event: &SecurityEvent) -> bool {
@@ -494,18 +512,75 @@ pub fn is_smb_apple_metadata_open(event: &SecurityEvent) -> bool {
     let stream = stream.split('#').next().unwrap_or(stream);
     let apple_stream = stream.eq_ignore_ascii_case("AFP_AfpInfo")
         || stream.to_ascii_lowercase().starts_with("com.apple.");
-    if stream.is_empty() || !apple_stream {
+    !stream.is_empty() && apple_stream
+}
+
+/// True only for a normal SMB delete or overwrite request on a shared
+/// folder: a `SET_INFO` delete-disposition request or a `CREATE` with
+/// FILE_DELETE_ON_CLOSE. Finder sends these while it overwrites or removes
+/// files on a share. Rules, admin shares, IPC$, ADS, executable paths,
+/// anonymous or pass-the-hash sessions, FSRVP, shadow copies, rename
+/// sequences and rename requests with a target never match.
+pub fn is_smb_normal_delete_request(event: &SecurityEvent) -> bool {
+    if !matches!(event.event_type, EventType::NetworkConnection)
+        || !event
+            .feature_str("protocol")
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+        || !event
+            .feature_str("smb_direction")
+            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
+        || !event.feature_str("smb_command").is_some_and(|command| {
+            command.eq_ignore_ascii_case("set_info") || command.eq_ignore_ascii_case("create")
+        })
+        || event
+            .feature("smb_delete_on_close")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || event
+            .feature("smb_admin_share")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_ads")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_executable")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_pass_the_hash")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_anonymous")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_fsrvp")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_seq_exec_write")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_seq_shadow")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_seq_rename_exec")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event.feature_str("smb_rename_to").is_some()
+    {
         return false;
     }
 
-    // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD,
-    // FILE_EXECUTE, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER,
-    // ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED, GENERIC_ALL/EXECUTE/WRITE.
-    const MUTATING_OR_EXECUTABLE_ACCESS: u32 = 0x730D_0176;
-    let Some(access) = event.feature_i64("smb_desired_access") else {
+    let Some(share) = event.feature_str("smb_share") else {
         return false;
     };
-    access >= 0 && (access as u32) & MUTATING_OR_EXECUTABLE_ACCESS == 0
+    !share.is_empty() && !share.eq_ignore_ascii_case("IPC$")
 }
 
 /// Minimum SMB structural-model probability for an AI-only block on a live
@@ -564,6 +639,12 @@ fn is_smb_high_risk_structural_request(event: &SecurityEvent) -> bool {
         // A read-only macOS Finder metadata stream is the one ADS shape
         // that normal browsing produces. Every other ADS keeps the block.
         if feature == "smb_ads" && is_smb_apple_metadata_open(event) {
+            continue;
+        }
+        // Finder's normal delete and overwrite requests carry a delete
+        // disposition. They stay eligible for the review guard below only
+        // when no other high-risk sign is present.
+        if feature == "smb_delete_on_close" && is_smb_normal_delete_request(event) {
             continue;
         }
         return true;
@@ -1009,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_apple_metadata_stream_open_passes_for_review() {
+    fn apple_metadata_stream_open_passes_for_review() {
         let policy = Policy::free_default();
         let engine = PolicyEngine::new();
         let icon = finder_icon_stream_event();
@@ -1030,6 +1111,27 @@ mod tests {
             outcome.reason
         );
 
+        // macOS copies `com.apple.provenance` with write access.
+        let provenance = icon
+            .clone()
+            .with_feature("smb_path", "blob.bin:com.apple.provenance")
+            .with_feature("smb_desired_access", 1114240u32);
+        assert!(is_smb_apple_metadata_open(&provenance));
+        assert!(!is_smb_high_risk_structural_request(&provenance));
+        let outcome = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &provenance,
+            &smb_structural_assessment(92.0, 0.61, 0.5413),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(
+            outcome.reason.contains("Apple metadata stream open"),
+            "{}",
+            outcome.reason
+        );
+
         let ruled = engine.decide(
             &policy,
             &StaticEntitlement::free(),
@@ -1040,8 +1142,6 @@ mod tests {
         assert_eq!(ruled.decision, PolicyDecision::Block);
 
         let dangerous = [
-            icon.clone().with_feature("smb_desired_access", 0x82),
-            icon.clone().with_feature("smb_desired_access", 0x10000),
             icon.clone().with_feature("smb_delete_on_close", true),
             icon.clone().with_feature("smb_executable", true),
             icon.clone()
@@ -1051,7 +1151,11 @@ mod tests {
                 .with_feature("smb_path", "tool.exe:com.apple.icon.folder")
                 .with_feature("smb_executable", true),
             icon.clone().with_feature("smb_anonymous", true),
+            icon.clone().with_feature("smb_pass_the_hash", true),
+            icon.clone().with_feature("smb_fsrvp", true),
+            icon.clone().with_feature("smb_seq_exec_write", true),
             icon.clone().with_feature("smb_seq_shadow", true),
+            icon.clone().with_feature("smb_seq_rename_exec", true),
             icon.clone()
                 .with_feature("smb_admin_share", true)
                 .with_feature("smb_share", "ADMIN$"),
@@ -1069,6 +1173,116 @@ mod tests {
                 &StaticEntitlement::free(),
                 &event,
                 &smb_structural_assessment(92.0, 0.61, 0.70),
+                vec![],
+            );
+            assert_eq!(outcome.decision, PolicyDecision::Block);
+        }
+    }
+
+    fn finder_delete_event() -> SecurityEvent {
+        event(EventType::NetworkConnection)
+            .with_feature("protocol", "smb")
+            .with_feature("smb_version", 2)
+            .with_feature("smb_direction", "request")
+            .with_feature("smb_command", "SET_INFO")
+            .with_feature("smb_share", "NAS")
+            .with_feature("smb_admin_share", false)
+            .with_feature("smb_ads", false)
+            .with_feature("smb_executable", false)
+            .with_feature("smb_delete_on_close", true)
+            .with_feature("smb_compound", true)
+            .with_feature("smb_truncated", false)
+            .with_feature("smb_opaque", false)
+            .with_feature("smb_pass_the_hash", false)
+            .with_feature("smb_anonymous", false)
+            .with_feature("smb_fsrvp", false)
+            .with_feature("smb_seq_admin", true)
+            .with_feature("smb_seq_write", true)
+            .with_feature("smb_seq_exec_write", false)
+            .with_feature("smb_seq_shadow", false)
+            .with_feature("smb_seq_service_pipe", true)
+            .with_feature("smb_seq_ipc_lsarpc_only", true)
+            .with_feature("smb_seq_rename_exec", false)
+    }
+
+    #[test]
+    fn normal_delete_request_passes_for_review() {
+        let policy = Policy::free_default();
+        let engine = PolicyEngine::new();
+        let delete = finder_delete_event();
+        assert!(is_smb_normal_delete_request(&delete));
+        assert!(!is_smb_high_risk_structural_request(&delete));
+
+        let outcome = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &delete,
+            &smb_structural_assessment(92.0, 0.65, 0.9975),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(
+            outcome.reason.contains("normal SMB delete request"),
+            "{}",
+            outcome.reason
+        );
+
+        // smbclient deletes with CREATE FILE_DELETE_ON_CLOSE.
+        let create = delete
+            .clone()
+            .with_feature("smb_command", "CREATE")
+            .with_feature("smb_path", "notes.txt")
+            .with_feature("smb_desired_access", 65536u32)
+            .with_feature("smb_create_options", 4096)
+            .with_feature("smb_create_disposition", 1);
+        assert!(is_smb_normal_delete_request(&create));
+        let outcome = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &create,
+            &smb_structural_assessment(92.0, 0.61, 0.9969),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+
+        let ruled = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &delete,
+            &smb_structural_assessment(92.0, 0.65, 0.9975),
+            vec!["sec.smb.mass-delete".to_string()],
+        );
+        assert_eq!(ruled.decision, PolicyDecision::Block);
+
+        let dangerous = [
+            delete
+                .clone()
+                .with_feature("smb_admin_share", true)
+                .with_feature("smb_share", "ADMIN$"),
+            delete.clone().with_feature("smb_share", "IPC$"),
+            delete.clone().with_feature("smb_ads", true),
+            delete.clone().with_feature("smb_executable", true),
+            delete.clone().with_feature("smb_anonymous", true),
+            delete.clone().with_feature("smb_pass_the_hash", true),
+            delete.clone().with_feature("smb_fsrvp", true),
+            delete.clone().with_feature("smb_seq_exec_write", true),
+            delete.clone().with_feature("smb_seq_shadow", true),
+            delete.clone().with_feature("smb_seq_rename_exec", true),
+            delete
+                .clone()
+                .with_feature("smb_rename_to", "finance\\q3.docx.locked"),
+        ];
+        for event in dangerous {
+            assert!(
+                !is_smb_normal_delete_request(&event),
+                "dangerous delete matched the normal-delete exception: {:?}",
+                event.features
+            );
+            let outcome = engine.decide(
+                &policy,
+                &StaticEntitlement::free(),
+                &event,
+                &smb_structural_assessment(92.0, 0.65, 0.70),
                 vec![],
             );
             assert_eq!(outcome.decision, PolicyDecision::Block);
