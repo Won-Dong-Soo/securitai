@@ -1133,6 +1133,26 @@ impl SecurityEngine {
                 "read-only SMB AFP_AfpInfo metadata open passed through for review".to_string(),
             );
         }
+        if block_gate.promoted
+            && outcome.matched_rule_ids.is_empty()
+            && securitai_policy::is_smb_apple_metadata_open(event)
+        {
+            block_gate.promoted = false;
+            block_gate.decision_after = PolicyDecision::Hold;
+            block_gate.reasons.push(
+                "read-only SMB Apple metadata stream open passed through for review".to_string(),
+            );
+        }
+        if block_gate.promoted
+            && outcome.matched_rule_ids.is_empty()
+            && securitai_policy::is_smb_low_confidence_ai_positive(event, &assessment)
+        {
+            block_gate.promoted = false;
+            block_gate.decision_after = PolicyDecision::Hold;
+            block_gate
+                .reasons
+                .push("low-confidence AI-only SMB positive passed through for review".to_string());
+        }
         if block_gate.promoted {
             outcome.reason = promoted_reason(&block_gate, &outcome.reason);
             outcome.decision = PolicyDecision::Block;

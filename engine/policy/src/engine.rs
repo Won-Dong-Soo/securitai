@@ -226,6 +226,42 @@ impl PolicyEngine {
             );
         }
 
+        // Finder also opens read-only `com.apple.*` metadata streams (for
+        // example the folder icon stream) while browsing an SMB share.
+        // Keep an AI-only positive for those read-only Apple metadata opens
+        // visible for review; matched rules, writes, executable streams,
+        // admin shares and IPC$ retain their decision.
+        if outcome.decision == PolicyDecision::Block
+            && outcome.matched_rule_ids.is_empty()
+            && assessment.status == AnalysisStatus::Complete
+            && is_smb_apple_metadata_open(event)
+        {
+            outcome.decision = PolicyDecision::Hold;
+            outcome.reason = format!(
+                "{}; read-only SMB Apple metadata stream open passed through for review",
+                outcome.reason
+            );
+        }
+
+        // The SMB structural model is trained on synthetic attack traces.
+        // Ordinary Finder sequences (a metadata write followed by a folder
+        // open or SET_INFO) land just above its 0.5 decision threshold.
+        // An AI-only positive at that probability must stay visible for
+        // review, not close a live SMB session.  Only high-confidence
+        // structural positives keep the block when no rule matched.
+        if outcome.decision == PolicyDecision::Block
+            && outcome.matched_rule_ids.is_empty()
+            && assessment.status == AnalysisStatus::Complete
+            && is_smb_low_confidence_ai_positive(event, assessment)
+        {
+            let probability = smb_structural_probability(assessment).unwrap_or(0.0);
+            outcome.decision = PolicyDecision::Hold;
+            outcome.reason = format!(
+                "{}; AI-only SMB positive (p={probability:.2}) is below the {SMB_AI_ONLY_BLOCK_MIN_PROBABILITY:.2} block bar on a normal share and passed through for review",
+                outcome.reason
+            );
+        }
+
         // No hard-coded shape allow-list.  A single static-model view is not
         // enough to block a web request: after a domain shift it flags
         // ordinary business JSON (addresses, Korean HTML, telemetry, CSV) as
@@ -371,6 +407,227 @@ pub fn is_smb_afp_metadata_open(event: &SecurityEvent) -> bool {
         return false;
     };
     access >= 0 && (access as u32) & MUTATING_OR_EXECUTABLE_ACCESS == 0
+}
+
+/// True only for a read-only SMB CREATE of a macOS Finder metadata stream
+/// (`com.apple.*` or `AFP_AfpInfo`) on a normal share. Finder opens these
+/// streams while browsing and drawing icons. Writes, executable streams,
+/// delete-on-close, admin shares, IPC$, anonymous sessions and the other
+/// high-risk structural signs never match.
+pub fn is_smb_apple_metadata_open(event: &SecurityEvent) -> bool {
+    if !matches!(event.event_type, EventType::NetworkConnection)
+        || !event
+            .feature_str("protocol")
+            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+        || !event
+            .feature_str("smb_direction")
+            .is_some_and(|direction| direction.eq_ignore_ascii_case("request"))
+        || !event
+            .feature_str("smb_command")
+            .is_some_and(|command| command.eq_ignore_ascii_case("create"))
+        || event
+            .feature("smb_ads")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || event
+            .feature("smb_admin_share")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_executable")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_delete_on_close")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_pass_the_hash")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_anonymous")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_fsrvp")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_seq_exec_write")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_seq_shadow")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_seq_rename_exec")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event.feature_i64("smb_create_disposition") != Some(1)
+        || event
+            .feature("smb_truncated")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || event
+            .feature("smb_opaque")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return false;
+    }
+
+    let Some(share) = event.feature_str("smb_share") else {
+        return false;
+    };
+    if share.is_empty() || share.eq_ignore_ascii_case("IPC$") {
+        return false;
+    }
+
+    let Some(path) = event.feature_str("smb_path") else {
+        return false;
+    };
+    let Some((_, stream)) = path.rsplit_once(':') else {
+        return false;
+    };
+    let stream = stream.split('#').next().unwrap_or(stream);
+    let apple_stream = stream.eq_ignore_ascii_case("AFP_AfpInfo")
+        || stream.to_ascii_lowercase().starts_with("com.apple.");
+    if stream.is_empty() || !apple_stream {
+        return false;
+    }
+
+    // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD,
+    // FILE_EXECUTE, FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER,
+    // ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED, GENERIC_ALL/EXECUTE/WRITE.
+    const MUTATING_OR_EXECUTABLE_ACCESS: u32 = 0x730D_0176;
+    let Some(access) = event.feature_i64("smb_desired_access") else {
+        return false;
+    };
+    access >= 0 && (access as u32) & MUTATING_OR_EXECUTABLE_ACCESS == 0
+}
+
+/// Minimum SMB structural-model probability for an AI-only block on a live
+/// SMB session. Normal Finder and SMB client traffic after a write scores up
+/// to about 0.97 in the structural model (for example an IPC$ DFS referral
+/// followed by seq_admin_tree + seq_write + SET_INFO), while the model's
+/// dangerous combinations score 0.98 or higher. Without a deterministic rule,
+/// only those high-confidence positives should close the connection.
+const SMB_AI_ONLY_BLOCK_MIN_PROBABILITY: f64 = 0.98;
+
+/// Extensions that the SMB structural model treats as a ransomware rename.
+const SMB_RANSOM_EXTENSIONS: &[&str] = &[
+    "locked",
+    "encrypted",
+    "crypt",
+    "ransom",
+    "pay",
+    "enc",
+    "zepto",
+    "locky",
+    "wncry",
+    "cerber",
+];
+
+/// Extensions that the SMB structural model and proxy treat as executable or
+/// script payloads.
+const SMB_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "scr", "msi", "com", "pif", "bat", "cmd", "ps1", "vbs", "js", "hta", "jar", "py",
+    "sh", "lnk",
+];
+
+fn smb_extension(path: &str) -> Option<String> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    let (_, extension) = name.rsplit_once('.')?;
+    Some(extension.to_ascii_lowercase())
+}
+
+/// True when an SMB request carries an explicit high-risk structural sign.
+/// Such a request keeps its block even when the model probability is below the
+/// AI-only bar, so a benign-looking score cannot weaken these signals.
+fn is_smb_high_risk_structural_request(event: &SecurityEvent) -> bool {
+    for feature in [
+        "smb_delete_on_close",
+        "smb_ads",
+        "smb_executable",
+        "smb_pass_the_hash",
+        "smb_anonymous",
+        "smb_fsrvp",
+        "smb_seq_exec_write",
+        "smb_seq_shadow",
+        "smb_seq_rename_exec",
+    ] {
+        if event.feature(feature).and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        // A read-only macOS Finder metadata stream is the one ADS shape
+        // that normal browsing produces. Every other ADS keeps the block.
+        if feature == "smb_ads" && is_smb_apple_metadata_open(event) {
+            continue;
+        }
+        return true;
+    }
+    event.feature_str("smb_rename_to").is_some_and(|target| {
+        smb_extension(target).is_some_and(|extension| {
+            SMB_RANSOM_EXTENSIONS.contains(&extension.as_str())
+                || SMB_EXECUTABLE_EXTENSIONS.contains(&extension.as_str())
+        })
+    })
+}
+
+fn smb_structural_probability(assessment: &RiskAssessment) -> Option<f64> {
+    assessment
+        .contributions
+        .iter()
+        .find(|contribution| contribution.analyzer == "ai-smb-structural")
+        .and_then(|contribution| contribution.detail.as_ref())
+        .and_then(|detail| detail.get("probability"))
+        .and_then(serde_json::Value::as_f64)
+}
+
+/// True for an SMB request on a normal (non-admin) share whose block comes
+/// only from a low-confidence SMB structural model positive.
+pub fn is_smb_low_confidence_ai_positive(
+    event: &SecurityEvent,
+    assessment: &RiskAssessment,
+) -> bool {
+    if !matches!(event.event_type, EventType::NetworkConnection) {
+        return false;
+    }
+    if !event
+        .feature_str("protocol")
+        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("smb"))
+    {
+        return false;
+    }
+    if event.feature_str("smb_command").is_none() {
+        return false;
+    }
+    if event
+        .feature_str("smb_direction")
+        .is_some_and(|direction| !direction.eq_ignore_ascii_case("request"))
+    {
+        return false;
+    }
+    if event
+        .feature("smb_admin_share")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return false;
+    }
+    if event
+        .feature_str("smb_share")
+        .is_some_and(|share| share.eq_ignore_ascii_case("IPC$"))
+    {
+        return false;
+    }
+    if is_smb_high_risk_structural_request(event) {
+        return false;
+    }
+    smb_structural_probability(assessment)
+        .is_some_and(|probability| probability < SMB_AI_ONLY_BLOCK_MIN_PROBABILITY)
 }
 
 /// The semantic bundle carries `block_threshold`, calibrated on a separate
@@ -721,6 +978,227 @@ mod tests {
             );
             assert_eq!(outcome.decision, PolicyDecision::Block);
         }
+    }
+
+    fn finder_icon_stream_event() -> SecurityEvent {
+        event(EventType::NetworkConnection)
+            .with_feature("protocol", "smb")
+            .with_feature("smb_direction", "request")
+            .with_feature("smb_command", "CREATE")
+            .with_feature("smb_share", "NAS")
+            .with_feature("smb_path", "00-문서:com.apple.icon.folder#S")
+            .with_feature("smb_ads", true)
+            .with_feature("smb_admin_share", false)
+            .with_feature("smb_executable", false)
+            .with_feature("smb_delete_on_close", false)
+            .with_feature("smb_create_disposition", 1)
+            .with_feature("smb_desired_access", 129)
+            .with_feature("smb_compound", true)
+            .with_feature("smb_truncated", false)
+            .with_feature("smb_opaque", false)
+            .with_feature("smb_pass_the_hash", false)
+            .with_feature("smb_anonymous", false)
+            .with_feature("smb_fsrvp", false)
+            .with_feature("smb_seq_admin", true)
+            .with_feature("smb_seq_write", true)
+            .with_feature("smb_seq_exec_write", false)
+            .with_feature("smb_seq_shadow", false)
+            .with_feature("smb_seq_service_pipe", true)
+            .with_feature("smb_seq_ipc_lsarpc_only", true)
+            .with_feature("smb_seq_rename_exec", false)
+    }
+
+    #[test]
+    fn read_only_apple_metadata_stream_open_passes_for_review() {
+        let policy = Policy::free_default();
+        let engine = PolicyEngine::new();
+        let icon = finder_icon_stream_event();
+        assert!(is_smb_apple_metadata_open(&icon));
+        assert!(!is_smb_high_risk_structural_request(&icon));
+
+        let outcome = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &icon,
+            &smb_structural_assessment(92.0, 0.61, 0.8258),
+            vec![],
+        );
+        assert_eq!(outcome.decision, PolicyDecision::Hold);
+        assert!(
+            outcome.reason.contains("Apple metadata stream open"),
+            "{}",
+            outcome.reason
+        );
+
+        let ruled = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &icon,
+            &smb_structural_assessment(92.0, 0.61, 0.8258),
+            vec!["sec.smb.ads-executable".to_string()],
+        );
+        assert_eq!(ruled.decision, PolicyDecision::Block);
+
+        let dangerous = [
+            icon.clone().with_feature("smb_desired_access", 0x82),
+            icon.clone().with_feature("smb_desired_access", 0x10000),
+            icon.clone().with_feature("smb_delete_on_close", true),
+            icon.clone().with_feature("smb_executable", true),
+            icon.clone()
+                .with_feature("smb_path", "secret.txt:payload")
+                .with_feature("smb_executable", false),
+            icon.clone()
+                .with_feature("smb_path", "tool.exe:com.apple.icon.folder")
+                .with_feature("smb_executable", true),
+            icon.clone().with_feature("smb_anonymous", true),
+            icon.clone().with_feature("smb_seq_shadow", true),
+            icon.clone()
+                .with_feature("smb_admin_share", true)
+                .with_feature("smb_share", "ADMIN$"),
+            icon.clone().with_feature("smb_share", "IPC$"),
+            icon.clone().with_feature("smb_create_disposition", 4),
+        ];
+        for event in dangerous {
+            assert!(
+                !is_smb_apple_metadata_open(&event),
+                "dangerous neighboring request matched the Apple metadata exception: {:?}",
+                event.features
+            );
+            let outcome = engine.decide(
+                &policy,
+                &StaticEntitlement::free(),
+                &event,
+                &smb_structural_assessment(92.0, 0.61, 0.70),
+                vec![],
+            );
+            assert_eq!(outcome.decision, PolicyDecision::Block);
+        }
+    }
+
+    fn smb_request(command: &str) -> SecurityEvent {
+        event(EventType::NetworkConnection)
+            .with_feature("protocol", "smb")
+            .with_feature("smb_version", 2)
+            .with_feature("smb_command", command)
+            .with_feature("smb_direction", "request")
+            .with_feature("smb_share", "NAS")
+            .with_feature("smb_admin_share", false)
+            .with_feature("smb_seq_admin", true)
+            .with_feature("smb_seq_service_pipe", true)
+            .with_feature("smb_seq_write", true)
+    }
+
+    fn smb_structural_assessment(risk: f32, confidence: f32, probability: f64) -> RiskAssessment {
+        let mut assessment = assessment(risk, confidence);
+        assessment.contributions.push(AnalyzerContribution {
+            analyzer: "ai-smb-structural".to_string(),
+            risk_score: 100.0,
+            confidence: 0.9,
+            weight: 0.92,
+            status: AnalysisStatus::Complete,
+            error: None,
+            detail: Some(serde_json::json!({
+                "probability": probability,
+                "prediction": "attack"
+            })),
+        });
+        assessment
+    }
+
+    #[test]
+    fn low_confidence_ai_only_smb_blocks_pass_through_for_review() {
+        let policy = Policy::free_default();
+        let engine = PolicyEngine::new();
+
+        for (command, probability) in [
+            ("CREATE", 0.7072),
+            ("SET_INFO", 0.7262),
+            ("CREATE", 0.9157),
+            ("SET_INFO", 0.9670),
+        ] {
+            let outcome = engine.decide(
+                &policy,
+                &StaticEntitlement::free(),
+                &smb_request(command),
+                &smb_structural_assessment(92.0, 0.61, probability),
+                vec![],
+            );
+            assert_eq!(outcome.decision, PolicyDecision::Hold, "{command}");
+            assert!(
+                outcome.reason.contains("AI-only SMB positive"),
+                "{}",
+                outcome.reason
+            );
+        }
+
+        let high = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &smb_request("SET_INFO").with_feature("smb_rename_to", "finance\\q3.docx.locked"),
+            &smb_structural_assessment(96.0, 0.95, 0.998),
+            vec![],
+        );
+        assert_eq!(high.decision, PolicyDecision::Block);
+
+        // Explicit dangerous signs keep the block even at a lower probability.
+        let dangerous = [
+            (
+                smb_request("SET_INFO").with_feature("smb_rename_to", "finance\\q3.docx.locked"),
+                0.50,
+            ),
+            (
+                smb_request("SET_INFO").with_feature("smb_rename_to", "tools\\run.exe"),
+                0.60,
+            ),
+            (
+                smb_request("CREATE").with_feature("smb_delete_on_close", true),
+                0.70,
+            ),
+            (smb_request("CREATE").with_feature("smb_ads", true), 0.70),
+            (
+                smb_request("CREATE").with_feature("smb_executable", true),
+                0.70,
+            ),
+            (
+                smb_request("CREATE").with_feature("smb_seq_shadow", true),
+                0.70,
+            ),
+        ];
+        for (event, probability) in dangerous {
+            let outcome = engine.decide(
+                &policy,
+                &StaticEntitlement::free(),
+                &event,
+                &smb_structural_assessment(92.0, 0.61, probability),
+                vec![],
+            );
+            assert_eq!(
+                outcome.decision,
+                PolicyDecision::Block,
+                "dangerous SMB request was softened: {:?}",
+                event.features
+            );
+        }
+
+        let ruled = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &smb_request("CREATE"),
+            &smb_structural_assessment(92.0, 0.61, 0.7072),
+            vec!["sec.smb.service-pipe".to_string()],
+        );
+        assert_eq!(ruled.decision, PolicyDecision::Block);
+
+        let admin = engine.decide(
+            &policy,
+            &StaticEntitlement::free(),
+            &smb_request("CREATE")
+                .with_feature("smb_share", "ADMIN$")
+                .with_feature("smb_admin_share", true),
+            &smb_structural_assessment(92.0, 0.61, 0.7072),
+            vec![],
+        );
+        assert_eq!(admin.decision, PolicyDecision::Block);
     }
 
     #[test]

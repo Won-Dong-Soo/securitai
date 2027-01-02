@@ -26,6 +26,10 @@ struct Upstream {
 }
 
 async fn upstream() -> Upstream {
+    upstream_with_idle(Duration::from_millis(400)).await
+}
+
+async fn upstream_with_idle(idle: Duration) -> Upstream {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received = Arc::new(AtomicUsize::new(0));
@@ -36,7 +40,7 @@ async fn upstream() -> Upstream {
         };
         let mut buffer = [0u8; 8192];
         loop {
-            match tokio::time::timeout(Duration::from_millis(400), socket.read(&mut buffer)).await {
+            match tokio::time::timeout(idle, socket.read(&mut buffer)).await {
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(read)) => {
                     count.fetch_add(read, Ordering::SeqCst);
@@ -181,6 +185,18 @@ fn set_info_rename(file_id: [u8; 16], new_name: &str, message_id: u64, tree_id: 
     body[8..10].copy_from_slice(&96u16.to_le_bytes());
     body[16..32].copy_from_slice(&file_id);
     body.extend_from_slice(&rename);
+    transport(&smb2(COMMAND_SET_INFO, 0, message_id, tree_id, &body))
+}
+
+fn set_info_basic(file_id: [u8; 16], message_id: u64, tree_id: u32) -> Vec<u8> {
+    let mut body = vec![0u8; 32];
+    body[0..2].copy_from_slice(&33u16.to_le_bytes());
+    body[2] = 1; // SMB2_0_INFO_FILE
+    body[3] = 0x04; // FileBasicInformation
+    body[4..8].copy_from_slice(&40u32.to_le_bytes());
+    body[8..10].copy_from_slice(&96u16.to_le_bytes());
+    body[16..32].copy_from_slice(&file_id);
+    body.extend_from_slice(&[0u8; 40]);
     transport(&smb2(COMMAND_SET_INFO, 0, message_id, tree_id, &body))
 }
 
@@ -412,6 +428,108 @@ async fn ai_blocks_a_ransomware_rename_without_a_matching_rule() {
         "the ransomware rename unexpectedly matched a rule: {:?}",
         detection.matched_rule_ids
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn finder_metadata_sequence_after_write_is_forwarded_not_blocked() {
+    let upstream = upstream_with_idle(Duration::from_secs(3)).await;
+    let (handle, workspace) = start(upstream.addr, true).await;
+    let file_id = [8u8; 16];
+
+    // Finder opens \lsarpc on IPC$, opens a normal share, writes a file,
+    // then opens a folder and updates file metadata.
+    let setup = [
+        tree_connect("\\\\server\\IPC$"),
+        tree_connect_response(1),
+        create("lsarpc", 2, 1),
+        tree_connect("\\\\server\\NAS"),
+        tree_connect_response(5),
+        create("q3.docx", 10, 5),
+        create_response(file_id, 10, 5),
+        write(file_id, 11, 5),
+    ];
+    let follow_up = [
+        transport(&create_message_with_access("DATA", 12, 5, 1_048_704, 1, 0)),
+        set_info_basic(file_id, 13, 5),
+    ];
+    let expected: usize = setup.iter().chain(follow_up.iter()).map(Vec::len).sum();
+
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in setup.iter().chain(follow_up.iter()) {
+        client.write_all(frame).await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while upstream.received.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().blocked, 0);
+
+    let detections = workspace.engine().storage().list_detections(50).unwrap();
+    let softened: Vec<_> = detections
+        .iter()
+        .filter(|detection| detection.reason.contains("AI-only SMB positive"))
+        .collect();
+    assert_eq!(
+        softened.len(),
+        2,
+        "folder open and SET_INFO must be held for review"
+    );
+    assert!(softened
+        .iter()
+        .all(|detection| detection.decision.as_str() == "hold"));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_open_after_write_without_lsarpc_is_forwarded_not_blocked() {
+    let upstream = upstream_with_idle(Duration::from_secs(3)).await;
+    let (handle, workspace) = start(upstream.addr, true).await;
+    let dir_id = [6u8; 16];
+    let file_id = [7u8; 16];
+
+    // An SMB client can open IPC$ for DFS referrals and then a normal share on
+    // the same connection without opening the lsarpc pipe.  The structural
+    // model then scores a read-only folder open after a write about 0.92.
+    let frames = [
+        tree_connect("\\\\server\\IPC$"),
+        tree_connect_response(1),
+        tree_connect("\\\\server\\NAS"),
+        tree_connect_response(5),
+        create(".securitai-gw-check", 10, 5),
+        create_response(dir_id, 10, 5),
+        create("check.txt", 11, 5),
+        create_response(file_id, 11, 5),
+        write(file_id, 12, 5),
+        transport(&create_message_with_access("DATA", 13, 5, 1_048_704, 1, 0)),
+    ];
+    let expected: usize = frames.iter().map(Vec::len).sum();
+
+    let mut client = TcpStream::connect(handle.local_addr).await.unwrap();
+    for frame in &frames {
+        client.write_all(frame).await.unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while upstream.received.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(upstream.received.load(Ordering::SeqCst), expected);
+    assert_eq!(handle.stats().blocked, 0);
+
+    let detections = workspace.engine().storage().list_detections(50).unwrap();
+    let softened: Vec<_> = detections
+        .iter()
+        .filter(|detection| detection.reason.contains("AI-only SMB positive (p=0.92)"))
+        .collect();
+    assert_eq!(
+        softened.len(),
+        1,
+        "the read-only folder open after write must be held for review"
+    );
+    assert_eq!(softened[0].decision.as_str(), "hold");
 
     handle.shutdown().await;
 }
